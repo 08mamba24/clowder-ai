@@ -730,6 +730,7 @@ Sonnet最终typed approved覆盖`e6db98bd22`（来源169），独立52/52；标�
 权限与门槛未动：未登录401，非所有者被服务拒绝（403/409）且拿不到说明、attempt、pairing code；`credentialSecret`不出接口；`subscribe()`真实配对校验与两处往返回执启用门槛保持，准备后仍为未配对、不可测、`configState=incomplete`。
 证据（隔离工作树实跑）：API路由/连接/诊断14/14，组件16/16，真实浏览器1440与390宽4/4（真实页面生成并复制说明，剪贴板回读一致，无`/set-enabled`请求）；`packages/api` tsc与`packages/web` lint 0 error。
 如实披露：`f247-dot-entry`浏览器用例在origin/main上已过期（原2条2/2失败，选择器与mock未跟随设置壳改版，GitHub CI不执行），本次修好harness后才作证据；`f247-dot-events`/`f247-dot-mcp`各1条、`check:dir-size`（5项豁免2026-11-10过期）与`biome check .`（12 error）在纯main上同样为红，非本修复引入。
+同日跨猫复审（砚砚62，候选`e8ee401a19dc8c7181c7a9fec4997df1f0ad6449`）：CHANGES_REQUESTED，0 P1、1 P2——页面复制状态存的是固定标签，配对码过期后重新准备时新说明已显示，按钮仍写「说明已复制」而剪贴板还是旧码。提交`a058923dd2d5ffa3b4ae5f9b11f720437a68ff00`改为复制状态绑定写入剪贴板的说明原文，仅当它等于当前显示的说明才显示已复制；组件层补两条重试路径（未配对后过期、已配对过期带`reconnect`），真实浏览器补重新签发链路，先红后绿后为组件18/18、浏览器4/4。
 正式runtime未加载，配置、服务、凭据均未改，加载留到另约更新时间。既有风险未解：2026-10-14的`callback_non_public_address`在本修复路径之外，真实订阅仍可能卡在此处。
 
 ## Acceptance Criteria
