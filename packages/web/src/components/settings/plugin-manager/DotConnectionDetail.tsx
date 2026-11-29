@@ -45,6 +45,7 @@ export function DotConnectionDetail({
   const [setup, setSetup] = useState<DotStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The exact instructions last written to the clipboard, so the label stays true across re-issued attempts.
   const [copied, setCopied] = useState<string | null>(null);
   const [tests, setTests] = useState<DotTest[]>([]);
   const observedAttempt = useRef<string | null | undefined>(undefined);
@@ -117,10 +118,10 @@ export function DotConnectionDetail({
       setBusy(false);
     }
   };
-  const copy = async (value: string, label: string) => {
+  const copy = async (value: string) => {
     try {
       await navigator.clipboard.writeText(value);
-      setCopied(label);
+      setCopied(value);
     } catch {
       setError('复制失败，请在当前设备允许剪贴板访问后重试。');
     }
@@ -143,7 +144,7 @@ export function DotConnectionDetail({
     <button
       type="button"
       className={`${secondaryAction ? 'console-button-secondary' : 'console-button-primary'} min-h-8 !font-medium disabled:opacity-50`}
-      disabled={busy || !status?.endpointUrl}
+      disabled={busy}
       onClick={() => void prepare()}
     >
       {busy ? '准备中…' : status?.paired ? '查看订阅说明' : '准备订阅说明'}
@@ -234,11 +235,6 @@ export function DotConnectionDetail({
               你的召唤仅读取来源对话。Pro 会话与 dot 会话共用一个连接，名字和头像分别显示。断开 dot 订阅不影响 Pro。
             </SettingsText>
           )}
-          {!status.endpointUrl && (
-            <SettingsText as="p" variant="sm" tone="muted">
-              云端连接地址尚未配置，连接资料准备好后会显示在这里。
-            </SettingsText>
-          )}
           {compact ? (
             <>
               <SettingsText as="p" variant="sm" tone="muted">
@@ -254,7 +250,7 @@ export function DotConnectionDetail({
           ) : (
             prepareAction
           )}
-          {setup?.endpointUrl && (
+          {setup?.instructions && (
             <div className="space-y-3 rounded-lg border border-cafe p-3">
               <SettingsText as="p" variant="sm" tone="secondary">
                 只为目标 dot 准备订阅，无需重新添加猫咖插件或更换 Pro 的连接口令。把下面的说明发给你的 dot。
@@ -268,8 +264,8 @@ export function DotConnectionDetail({
                 若 ChatGPT 尚未连接猫咖，先按猫咖插件原有流程连接；不要另装一份 dot 连接。
               </SettingsText>
               <p className="break-words text-sm text-cafe-secondary">{setup.instructions}</p>
-              <SettingsSecondaryButton onClick={() => void copy(setup.instructions ?? '', '说明')}>
-                {copied === '说明' ? '说明已复制' : '复制订阅说明'}
+              <SettingsSecondaryButton onClick={() => void copy(setup.instructions ?? '')}>
+                {copied === setup.instructions ? '说明已复制' : '复制订阅说明'}
               </SettingsSecondaryButton>
             </div>
           )}

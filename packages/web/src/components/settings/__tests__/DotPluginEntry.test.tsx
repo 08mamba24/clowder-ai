@@ -304,6 +304,64 @@ describe('F247 default plugin owner and recovery entry', () => {
     expect(container.textContent).not.toContain('在 ChatGPT 添加猫咖插件');
   });
 
+  it('keeps the settings entry usable without a public address: enable stays gated, instructions prepare and copy', async () => {
+    const connection = {
+      installed: true,
+      endpointUrl: null,
+      paired: false,
+      subscription: 'absent',
+      replyAt: null,
+      imageAt: null,
+      revoked: false,
+    };
+    const instructions = `订阅猫咖的 dot.summoned 事件，attempt_id 为 7f0f4d6c-1f3e-4c9a-9a3b-2d4e6f8a0b1c，pairing_code 为 ${'b2'.repeat(16)}。收到召唤后读取原消息，并在原对话回复；不另行通知我。`;
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const bodies: Record<string, unknown> = {
+      '/api/plugin-manager/plugins': response(),
+      '/api/plugin-manager/plugins/official.chatgpt-dot': detail(),
+      '/api/plugins': { plugins: [] },
+      '/api/plugins/official': { plugins: [] },
+      '/api/cats': { cats: [] },
+      '/api/plugins/chatgpt-dot/connection': connection,
+    };
+    mockApiFetch.mockImplementation(async (url, init) => {
+      if (url === '/api/plugins/chatgpt-dot/prepare' && init?.method === 'POST')
+        return json({ ...connection, instructions });
+      return json(bodies[url] ?? {}, url in bodies ? 200 : 404);
+    });
+    try {
+      await act(async () => root.render(<PluginsContent />));
+      await flushEffects();
+      // The enable switch still refuses: subscription and two round trips are what make it ready.
+      const toggle = container.querySelector<HTMLButtonElement>('[aria-label="启用dot协作"]');
+      await act(async () => toggle?.click());
+      await flushEffects();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain('验证通过后才能启用 dot 协作');
+      const prepare = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((button) =>
+        button.textContent?.includes('准备订阅说明'),
+      );
+      expect(prepare?.disabled).toBe(false);
+      expect(container.textContent).not.toContain('云端连接地址尚未配置');
+      await act(async () => prepare?.click());
+      await flushEffects();
+      expect(container.textContent).toContain(instructions);
+      const copy = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((button) =>
+        button.textContent?.includes('复制订阅说明'),
+      );
+      await act(async () => copy?.click());
+      expect(writeText).toHaveBeenCalledWith(instructions);
+      expect(container.textContent).toContain('说明已复制');
+      expect(container.textContent).toContain('等待目标 dot 订阅');
+      expect(container.textContent).not.toContain('复制插件地址');
+      expect(mockApiFetch.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => url)).toEqual([
+        '/api/plugins/chatgpt-dot/prepare',
+      ]);
+    } finally {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
   it('opens the exact dot recovery detail after delayed catalog discovery', async () => {
     window.history.replaceState({}, '', '/settings?s=plugins#chatgpt-dot');
     let publish: (value: Response) => void = () => {};
