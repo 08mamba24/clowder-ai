@@ -171,6 +171,9 @@ for (const width of [1440, 390])
 
 const instructionsWithoutAddress =
   '订阅猫咖的 dot.summoned 事件，attempt_id 为 9d0c3b7a-5e2f-4c1d-8a6b-3f2e1d0c9b8a，pairing_code 为 0123456789abcdef0123456789abcdef。收到召唤后读取原消息，并在原对话回复；不另行通知我。';
+// The second attempt issued after the first pairing code expires.
+const reissuedWithoutAddress =
+  '订阅猫咖的 dot.summoned 事件，attempt_id 为 4e7a2c90-6b1d-4f83-a5c2-9d0e3f6a8b1c，pairing_code 为 fedcba9876543210fedcba9876543210。收到召唤后读取原消息，并在原对话回复；不另行通知我。';
 
 for (const width of [1440, 390])
   test(`installed owner prepares and copies dot instructions without a public address at ${width}px`, async () => {
@@ -186,9 +189,13 @@ for (const width of [1440, 390])
       revoked: false,
       ownerUserId: 'owner-1',
     });
+    let issued = 0;
     const proof = await openDotEntry(
       width,
-      dotEntryApi(state, { status, instructions: () => instructionsWithoutAddress }),
+      dotEntryApi(state, {
+        status,
+        instructions: () => (issued++ === 0 ? instructionsWithoutAddress : reissuedWithoutAddress),
+      }),
       ['clipboard-read', 'clipboard-write'],
     );
     const { page, row } = proof;
@@ -217,8 +224,29 @@ for (const width of [1440, 390])
         'enable stays blocked until the subscription and both round trips are verified',
       );
       assert.equal(proof.requests.filter((request) => request === 'POST /api/plugins/chatgpt-dot/prepare').length, 1);
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       await screenshot(page, `no-address-setup-${width}.png`);
+      // The pairing code expires and the service issues a second attempt. The copied label must not
+      // carry over: the clipboard still holds the expired code until the operator copies again.
+      await prepare.click();
+      await page.getByText(reissuedWithoutAddress, { exact: true }).waitFor();
+      assert.equal(
+        await page.getByRole('button', { name: '说明已复制', exact: true }).count(),
+        0,
+        'the re-issued instructions still need copying',
+      );
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), instructionsWithoutAddress);
+      await screenshot(page, `no-address-reissued-uncopied-${width}.png`);
+      await copy.click();
+      await page.getByRole('button', { name: '说明已复制', exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), reissuedWithoutAddress);
+      assert.equal(proof.requests.filter((request) => request === 'POST /api/plugins/chatgpt-dot/prepare').length, 2);
+      assert.equal(
+        proof.requests.some((request) => request.endsWith('/set-enabled')),
+        false,
+        'a re-issued attempt does not change Host intent either',
+      );
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await screenshot(page, `no-address-reissued-${width}.png`);
       assert.deepEqual(proof.errors, []);
       assert.deepEqual(proof.unexpected, []);
     } catch (error) {

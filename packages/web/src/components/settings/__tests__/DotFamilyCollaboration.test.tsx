@@ -282,4 +282,95 @@ describe('dot family collaboration settings', () => {
       delete (navigator as { clipboard?: unknown }).clipboard;
     }
   });
+
+  it.each([
+    {
+      path: 'a never-paired attempt expires',
+      paired: false,
+      subscription: 'absent',
+      prepare: '准备订阅说明',
+      reconnect: false,
+    },
+    {
+      path: 'a paired subscription expires',
+      paired: true,
+      subscription: 'expired',
+      prepare: '查看订阅说明',
+      reconnect: true,
+    },
+  ] as const)('requires a fresh copy when re-issued instructions replace the copied ones: $path', async ({
+    paired,
+    subscription,
+    prepare,
+    reconnect,
+  }) => {
+    const issued = [
+      `订阅猫咖的 dot.summoned 事件，attempt_id 为 5b1e7c30-9a2d-4f6b-8e3d-1c0a9f7e2b44，pairing_code 为 ${'a1'.repeat(16)}。收到召唤后读取原消息，并在原对话回复；不另行通知我。`,
+      `订阅猫咖的 dot.summoned 事件，attempt_id 为 0d4c8f62-3e7a-4b15-9c6f-7a2e5d8b1f30，pairing_code 为 ${'b2'.repeat(16)}。收到召唤后读取原消息，并在原对话回复；不另行通知我。`,
+    ];
+    let generation = 0;
+    let clipboard = '';
+    const writeText = vi.fn(async (text: string) => {
+      clipboard = text;
+    });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    mockApiFetch.mockImplementation(async (url) => {
+      if (url === '/api/plugins/chatgpt-dot/test') return json({ tests: [] });
+      if (url === '/api/plugins/chatgpt-dot/prepare') {
+        generation += 1;
+        return json({
+          installed: true,
+          paired,
+          subscription,
+          endpointUrl: null,
+          revoked: false,
+          replyAt: null,
+          imageAt: null,
+          attemptId: `attempt-${generation}`,
+          instructions: issued[generation - 1],
+        });
+      }
+      // A re-issued attempt is unpaired again until the dot subscribes.
+      return json({
+        installed: true,
+        endpointUrl: null,
+        revoked: false,
+        replyAt: null,
+        imageAt: null,
+        ...(generation >= 2 ? { paired: false, subscription: 'absent' } : { paired, subscription }),
+        attemptId: generation ? `attempt-${generation}` : null,
+      });
+    });
+    const button = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((item) => item.textContent === label);
+    const click = async (label: string) => {
+      const element = button(label);
+      expect(element, label).toBeDefined();
+      await act(async () => element?.click());
+      await flushEffects();
+    };
+    try {
+      await act(async () => root.render(<DotConnectionDetail installed compact secondaryAction />));
+      await flushEffects();
+      await click(prepare);
+      await click('复制订阅说明');
+      expect(clipboard).toBe(issued[0]);
+      expect(button('说明已复制')).toBeDefined();
+      // The pairing code expires and the service issues a second attempt.
+      await click(prepare);
+      expect(container.textContent).toContain(issued[1]);
+      const prepares = mockApiFetch.mock.calls.filter(([url]) => url === '/api/plugins/chatgpt-dot/prepare');
+      expect(prepares).toHaveLength(2);
+      expect(prepares[1]?.[1]?.body).toBe(JSON.stringify({ reconnect }));
+      // The clipboard still holds the expired code; the label must not claim otherwise.
+      expect(clipboard).toBe(issued[0]);
+      expect(button('说明已复制'), 'the re-issued instructions were never copied').toBeUndefined();
+      await click('复制订阅说明');
+      expect(clipboard).toBe(issued[1]);
+      expect(writeText).toHaveBeenCalledTimes(2);
+      expect(button('说明已复制')).toBeDefined();
+    } finally {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
 });

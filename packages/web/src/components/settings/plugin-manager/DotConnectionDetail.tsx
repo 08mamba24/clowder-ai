@@ -45,6 +45,7 @@ export function DotConnectionDetail({
   const [setup, setSetup] = useState<DotStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The exact instructions last written to the clipboard, so the label stays true across re-issued attempts.
   const [copied, setCopied] = useState<string | null>(null);
   const [tests, setTests] = useState<DotTest[]>([]);
   const observedAttempt = useRef<string | null | undefined>(undefined);
@@ -117,10 +118,10 @@ export function DotConnectionDetail({
       setBusy(false);
     }
   };
-  const copy = async (value: string, label: string) => {
+  const copy = async (value: string) => {
     try {
       await navigator.clipboard.writeText(value);
-      setCopied(label);
+      setCopied(value);
     } catch {
       setError('复制失败，请在当前设备允许剪贴板访问后重试。');
     }
@@ -263,8 +264,8 @@ export function DotConnectionDetail({
                 若 ChatGPT 尚未连接猫咖，先按猫咖插件原有流程连接；不要另装一份 dot 连接。
               </SettingsText>
               <p className="break-words text-sm text-cafe-secondary">{setup.instructions}</p>
-              <SettingsSecondaryButton onClick={() => void copy(setup.instructions ?? '', '说明')}>
-                {copied === '说明' ? '说明已复制' : '复制订阅说明'}
+              <SettingsSecondaryButton onClick={() => void copy(setup.instructions ?? '')}>
+                {copied === setup.instructions ? '说明已复制' : '复制订阅说明'}
               </SettingsSecondaryButton>
             </div>
           )}
