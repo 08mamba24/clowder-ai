@@ -127,8 +127,17 @@ describe('dot family collaboration settings', () => {
       endpointUrl: null,
       revoked: false,
       count: 1,
-      prepareDisabled: true,
+      prepareDisabled: false,
       testDisabled: undefined,
+    },
+    {
+      paired: true,
+      subscription: 'expired',
+      endpointUrl: null,
+      revoked: false,
+      count: 3,
+      prepareDisabled: false,
+      testDisabled: true,
     },
     {
       paired: true,
@@ -191,5 +200,86 @@ describe('dot family collaboration settings', () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toBe('Prepare failed');
     expect(container.textContent).toContain('已验证');
     expect(buttons.every((button) => !button.disabled)).toBe(true);
+  });
+
+  it('prepares and copies dot instructions when no public address is configured', async () => {
+    const state = {
+      installed: true,
+      paired: false,
+      subscription: 'absent',
+      endpointUrl: null,
+      revoked: false,
+      replyAt: null,
+      imageAt: null,
+    };
+    const instructions = `订阅猫咖的 dot.summoned 事件，attempt_id 为 7f0f4d6c-1f3e-4c9a-9a3b-2d4e6f8a0b1c，pairing_code 为 ${'a1'.repeat(16)}。收到召唤后读取原消息，并在原对话回复；不另行通知我。`;
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    mockApiFetch.mockImplementation(async (url) =>
+      url === '/api/plugins/chatgpt-dot/prepare' ? json({ ...state, instructions }) : json(state),
+    );
+    try {
+      await act(async () => root.render(<DotConnectionDetail installed compact secondaryAction />));
+      await flushEffects();
+      const buttons = [...container.querySelectorAll<HTMLButtonElement>('[role="group"] button')];
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]?.textContent).toBe('准备订阅说明');
+      expect(buttons[0]?.disabled).toBe(false);
+      expect(container.textContent).not.toContain('云端连接地址尚未配置');
+      await act(async () => buttons[0]?.click());
+      await flushEffects();
+      expect(mockApiFetch).toHaveBeenCalledWith(
+        '/api/plugins/chatgpt-dot/prepare',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ reconnect: false }) }),
+      );
+      expect(container.textContent).toContain(instructions);
+      expect(container.textContent).not.toContain('复制插件地址');
+      const copy = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((button) =>
+        button.textContent?.includes('复制订阅说明'),
+      );
+      await act(async () => copy?.click());
+      expect(writeText).toHaveBeenCalledWith(instructions);
+      expect(container.textContent).toContain('说明已复制');
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      // Holding instructions changes neither the pairing state nor the round-trip gate.
+      expect(container.textContent).toContain('等待目标 dot 订阅');
+      expect(container.querySelectorAll('[role="group"] button')).toHaveLength(1);
+    } finally {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  it('reports a refused copy instead of claiming the instructions were copied', async () => {
+    const state = {
+      installed: true,
+      paired: false,
+      subscription: 'absent',
+      endpointUrl: null,
+      revoked: false,
+      replyAt: null,
+      imageAt: null,
+    };
+    const writeText = vi.fn(async () => {
+      throw new DOMException('denied', 'NotAllowedError');
+    });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    mockApiFetch.mockImplementation(async (url) =>
+      url === '/api/plugins/chatgpt-dot/prepare' ? json({ ...state, instructions: '被拒绝复制的说明' }) : json(state),
+    );
+    try {
+      await act(async () => root.render(<DotConnectionDetail installed compact secondaryAction />));
+      await flushEffects();
+      await act(async () => container.querySelector<HTMLButtonElement>('[role="group"] button')?.click());
+      const copy = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((button) =>
+        button.textContent?.includes('复制订阅说明'),
+      );
+      await act(async () => copy?.click());
+      expect(container.textContent).not.toContain('说明已复制');
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+        '复制失败，请在当前设备允许剪贴板访问后重试。',
+      );
+    } finally {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
   });
 });

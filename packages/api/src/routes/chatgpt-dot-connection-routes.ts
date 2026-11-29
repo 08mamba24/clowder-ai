@@ -10,6 +10,8 @@ export function registerDotConnectionRoutes(
     publicBaseUrl: () => string | undefined;
   },
 ) {
+  // Display metadata only. The dot subscribes through the ChatGPT connection that is already
+  // installed, so an absent or unusable address is reported as absent and never blocks preparation.
   const endpoint = () => {
     const base = options.publicBaseUrl();
     if (!base) return null;
@@ -39,14 +41,12 @@ export function registerDotConnectionRoutes(
       .strict()
       .safeParse(request.body ?? {});
     if (!body.success) return reply.code(400).send({ error: 'Invalid dot connection request' });
-    const url = endpoint();
-    if (!url) return reply.code(409).send({ error: '云端连接地址尚未配置', code: 'DOT_ENDPOINT_UNAVAILABLE' });
     try {
       const setup = await options.connection.begin(access.operator, body.data.reconnect);
       reply.header('cache-control', 'no-store');
       // Reuse the account's existing ChatGPT connection. Its token is never rotated or copied here.
       const { credentialSecret: _credential, ...safe } = setup;
-      return { ...safe, endpointUrl: url };
+      return { ...safe, endpointUrl: endpoint() };
     } catch {
       return reply
         .code(409)
