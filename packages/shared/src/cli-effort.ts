@@ -37,6 +37,9 @@ const OPENAI_MAX_ULTRA_MODELS = new Set([
   'gpt-6-sol',
   'gpt-6.1-sol',
   'gpt-6.1-terra',
+  // Codex 0.171.0 model metadata (2026-12-08): exact 6.2 Sol/Astra slugs include ultra.
+  'gpt-6.2-sol',
+  'gpt-6.2-astra',
 ]);
 
 const CLI_EFFORT_DEFAULT_BY_PROVIDER: Record<CliEffortProvider, CliEffortPreset> = {
