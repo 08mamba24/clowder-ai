@@ -116,8 +116,14 @@ export async function openProof({
   api = () => null,
   session = { userId: 'owner-1', csrfToken: 'fixture-browser-csrf' },
   ready = '待办，暂无',
+  // Browser permissions for this proof's own context only, e.g. clipboard access for a copy journey.
+  permissions = [],
 } = {}) {
-  const page = await browser.newPage({ viewport });
+  // One context per proof so an opted-in permission never reaches the shared browser or another proof;
+  // closing the page releases its context.
+  const context = await browser.newContext({ viewport, permissions });
+  const page = await context.newPage();
+  page.on('close', () => void context.close().catch(() => {}));
   page.setDefaultTimeout(5_000);
   const errors = [],
     requests = [],
@@ -215,6 +221,12 @@ export async function openProof({
           ],
         },
         '/api/config/cat-order': { catOrder: [] },
+        '/api/config/chat-background': { threads: {} },
+        // The v2 conversation header also reads the collective connector roster.
+        '/api/plugins/official.collective-connector/connections': {
+          runtimeStatus: 'active',
+          connections: [],
+        },
         '/api/config/conversation-view': {
           stored: null,
           effective: { mode: 'group' },

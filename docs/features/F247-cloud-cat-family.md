@@ -725,6 +725,15 @@ Sonnet最终typed approved覆盖`e6db98bd22`（来源169），独立52/52；标�
 01:45只读系统DNS返回保留`198.18.0.0/15`答案，实际编译resolver再次拒绝；不是昨日invalid_parameters，原请求地址值未留而不补造。新attempt在请求时有效，Host record revision8仍未配对/无订阅；目标dot报告随后完整list仅4项旧任务且无新订阅、未重试。
 下一步需本人授权仅这个精确hostname的真实DNS例外并保持既有代理路由，先核全公网解析再继续有效授权的真实订阅；本轮未改网络/服务/凭据或创建callback，不要求再次Refresh或立即重配。真实G1仍未验。
 
+**2026-11-29 无公网地址时不能准备订阅说明的缺口已修复、跨猫复审放行并合入 main，待正式加载**：根因是`POST /api/plugins/chatgpt-dot/prepare`在`CAT_CAFE_REMOTE_PUBLIC_BASE_URL`未配置时先返回409 `DOT_ENDPOINT_UNAVAILABLE`，页面同时以`endpointUrl`为空禁用「准备订阅说明」；而dot实际订阅沿用ChatGPT已连接的猫咖插件，不依赖该地址。
+修复提交`abbfd3848d1724408383015ac76cbba75d1291df`（分支`fix/f247-dot-prepare-without-public-url`，基线`a5dc804a9`）：地址降为可选展示字段，缺失或非干净HTTPS基址时`endpointUrl`为`null`且不再阻断prepare；不造占位地址，不以隧道自检表示就绪，页面未新增地址入口。
+权限与门槛未动：未登录401，非所有者被服务拒绝（403/409）且拿不到说明、attempt、pairing code；`credentialSecret`不出接口；`subscribe()`真实配对校验与两处往返回执启用门槛保持，准备后仍为未配对、不可测、`configState=incomplete`。
+证据（隔离工作树实跑）：API路由/连接/诊断14/14，组件16/16，真实浏览器1440与390宽4/4（真实页面生成并复制说明，剪贴板回读一致，无`/set-enabled`请求）；`packages/api` tsc与`packages/web` lint 0 error。
+如实披露：`f247-dot-entry`浏览器用例在origin/main上已过期（原2条2/2失败，选择器与mock未跟随设置壳改版，GitHub CI不执行），本次修好harness后才作证据；`f247-dot-events`/`f247-dot-mcp`各1条、`check:dir-size`（5项豁免2026-11-10过期）与`biome check .`（12 error）在纯main上同样为红，非本修复引入。
+同日跨猫复审（砚砚62，候选`e8ee401a19dc8c7181c7a9fec4997df1f0ad6449`）：CHANGES_REQUESTED，0 P1、1 P2——页面复制状态存的是固定标签，配对码过期后重新准备时新说明已显示，按钮仍写「说明已复制」而剪贴板还是旧码。提交`a058923dd2d5ffa3b4ae5f9b11f720437a68ff00`改为复制状态绑定写入剪贴板的说明原文，仅当它等于当前显示的说明才显示已复制；组件层补两条重试路径（未配对后过期、已配对过期带`reconnect`），真实浏览器补重新签发链路，先红后绿后为组件18/18、浏览器4/4。
+砚砚62独立复审 `50f6f8866b8aa5f6d64663df04c3d4e5e84c5cf3` 后放行，P1、P2 均已清零。PR #83 于 2026-11-29 以 squash 合入 main，提交为 `b02ee5aec8c8db6205f479b81427b75a6e4e4f0a`。合入前定向验证与 fork compatibility 158/158 通过，GitHub 对该提交的检查记录为空。合入后用 Alpha 检出复跑 API 14/14、组件 18/18、桌面和窄屏浏览器 4/4。 [PR #83](https://github.com/08mamba24/clowder-ai/pull/83)
+正式runtime未加载，配置、服务、凭据均未改，加载留到另约更新时间。既有风险未解：2026-10-14的`callback_non_public_address`在本修复路径之外，真实订阅仍可能卡在此处。
+
 ## Acceptance Criteria
 
 ### Phase A（Design Gate） ✅ done 2026-06-21

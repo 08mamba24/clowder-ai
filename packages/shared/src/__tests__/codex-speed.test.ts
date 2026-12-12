@@ -40,6 +40,14 @@ describe('F291 Codex speed contract', () => {
     ['gpt-6.1-pro', false],
     ['gpt-6.1-luna', false],
     ['gpt-6.1-sol-unknown', false],
+    ['gpt-6.2-sol', true],
+    ['gpt-6.2-astra', true],
+    [' OpenAI/GPT-6.2-SOL ', true],
+    ['openai/gpt-6.2-astra', true],
+    ['gpt-6.2', false],
+    ['gpt-6.2-pro', false],
+    ['gpt-6.2-terra', false],
+    ['gpt-6.2-sol-unknown', false],
     ['', false],
   ])('classifies the v1 Fast model family %s', (model, expected) => {
     expect(supportsCodexFastModel(model)).toBe(expected);
@@ -65,12 +73,16 @@ describe('F291 Codex speed contract', () => {
     });
   });
 
-  it('allows a GPT-6.1 thread Fast request over an inherited Standard default', () => {
+  it.each([
+    'gpt-6.1-sol',
+    'gpt-6.2-sol',
+    'gpt-6.2-astra',
+  ])('allows a %s thread Fast request over an inherited Standard default', (model) => {
     expect(
       resolveCodexSpeed({
         clientId: 'openai',
         authType: 'oauth',
-        model: 'gpt-6.1-sol',
+        model,
         memberDefault: 'standard',
         threadOverride: 'fast',
       }),

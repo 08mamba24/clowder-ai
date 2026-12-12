@@ -25,7 +25,8 @@ export const ENV_DEFINITIONS_1: readonly EnvDefinition[] = [
   {
     name: 'CAT_CAFE_REMOTE_PUBLIC_BASE_URL',
     defaultValue: '(未配置)',
-    description: '当前部署受管 Remote MCP 的 HTTPS 地址；dot 协作据此准备订阅说明，必须指向本部署',
+    description:
+      '可选。本部署受管 Remote MCP 的 HTTPS 地址，配置后 dot 连接接口随状态返回该地址；未配置也可准备 dot 订阅说明，订阅沿用 ChatGPT 已连接的猫咖插件',
     category: 'server',
     sensitive: false,
     maskMode: 'url',
