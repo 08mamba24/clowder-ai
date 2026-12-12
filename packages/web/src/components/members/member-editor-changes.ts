@@ -44,6 +44,7 @@ const fields: Record<FormKey, MemberFieldLabels> = {
   acpMaxLiveProcesses: ['最多进程数', 'Maximum processes', 'ACP Max Processes'],
   acpIdleTtlMinutes: ['闲置时限（分钟）', 'Idle timeout (minutes)', 'ACP Idle TTL (min)'],
   mcpSupport: ['Clowder AI 工具', 'Clowder AI tools', 'MCP Support'],
+  mcpSupportExplicit: ['家庭 MCP 工具选择', 'Family MCP tools decision'],
   sessionChain: ['会话链', 'Session chain', 'Session State / Chain'],
   contextWindow: ['上下文窗口', 'Context window', 'Context Window'],
   voiceVoice: ['声音', 'Voice'],

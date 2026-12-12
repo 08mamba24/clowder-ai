@@ -861,6 +861,11 @@ async function toCatResponse(
         isDefaultVariant: cat.isDefaultVariant ?? undefined,
         breedDisplayName: cat.breedDisplayName ?? undefined,
         mcpSupport: cat.mcpSupport,
+        // Upgrade provenance for the pre-parity `mcpSupport: false` seed. The
+        // activation runbook needs to read back whether a human recorded the
+        // decision, and the member editor must show the explicit choice instead
+        // of silently treating the legacy default as an opt-out.
+        ...(cat.mcpSupportExplicit === true ? { mcpSupportExplicit: true } : {}),
         ...(acpConfig ? { acp: acpConfig } : {}),
         ...(cat.agyProfile ? { agyProfile: publicAgyProfile(cat.agyProfile) } : {}),
         ...(identityProtection ? { identityProtection } : {}),

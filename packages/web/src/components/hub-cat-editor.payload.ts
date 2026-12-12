@@ -342,24 +342,22 @@ export function buildMemberPatchPayload(form: HubCatEditorFormState, cat: CatDat
       delete payload[key];
     }
   }
-  // Qoder upgrade check: a pre-parity controlled member stores
-  // `mcpSupport: false` without provenance, and the service factory fails
-  // closed until a human records the decision. Saving the member settings while
-  // the MCP switch is visibly off is that decision — keep the unchanged value so
-  // the PATCH actually writes it. Without this, false→false produced `{}` and
-  // the editor skipped the PATCH, leaving the only documented opt-out
-  // unreachable (Astra 6.3 review, 2026-12-12).
-  if (recordsLegacyQoderOptOut(payload, form, cat)) payload.mcpSupport = false;
+  // A pre-parity member stores `mcpSupport: false` without provenance, and the
+  // Qoder factory fails closed until a human records the decision. The stored
+  // boolean alone cannot distinguish "never decided" from "decided off", so
+  // only the visible explicit choice writes it: an ordinary nickname edit must
+  // never send mcpSupport (Astra 6.3 review, 2026-12-12). Re-added after the
+  // baseline diff because false equals the stored legacy seed.
+  if (recordsExplicitMcpOff(form, cat)) payload.mcpSupport = false;
   return payload;
 }
 
-/** True when saving a legacy Qoder member must persist its unchanged MCP off. */
-function recordsLegacyQoderOptOut(
-  payload: Record<string, unknown>,
-  form: HubCatEditorFormState,
-  cat: CatData,
-): boolean {
+/** True when this save records an unchanged explicit "keep family MCP off" decision. */
+function recordsExplicitMcpOff(form: HubCatEditorFormState, cat: CatData): boolean {
   return (
-    !('mcpSupport' in payload) && form.mcpSupport === false && cat.mcpSupport === false && cat.clientId === 'qoder'
+    form.mcpSupportExplicit === true &&
+    !form.mcpSupport &&
+    cat.mcpSupport === false &&
+    cat.mcpSupportExplicit !== true
   );
 }

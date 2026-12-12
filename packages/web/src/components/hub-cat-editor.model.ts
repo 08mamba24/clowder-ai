@@ -70,6 +70,12 @@ export interface HubCatEditorFormState {
   acpMaxLiveProcesses: string;
   acpIdleTtlMinutes: string;
   mcpSupport: boolean;
+  /**
+   * True once a human explicitly recorded the MCP on/off decision for an
+   * existing member. Optional so hand-built test forms and pre-upgrade stored
+   * drafts keep their shape; absence means "no recorded decision".
+   */
+  mcpSupportExplicit?: boolean;
   sessionChain: SessionChainValue;
   /** clowder-ai#1208: single context window cap; empty = Auto. */
   contextWindow: string;
@@ -450,6 +456,10 @@ export function initialState(cat?: CatData | null, draft?: HubCatEditorDraft | n
     acpIdleTtlMinutes:
       acpConfig?.pool?.idleTtlMs !== undefined ? String(Math.round(acpConfig.pool.idleTtlMs / 60_000)) : '',
     mcpSupport: cat?.mcpSupport ?? defaultMcpSupportForClient(clientId),
+    // A new member is explicitly on by product default. An existing member is
+    // explicit only when the catalog recorded a human decision; a stored false
+    // without provenance is the pre-parity seed, not an opt-out.
+    mcpSupportExplicit: cat ? cat.mcpSupportExplicit === true : true,
     sessionChain: String(cat?.sessionChain ?? true) as SessionChainValue,
     contextWindow: cat?.contextWindow ? String(cat.contextWindow) : '',
     voiceVoice: voiceStr(voiceConfig?.voice),

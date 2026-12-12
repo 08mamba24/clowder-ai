@@ -578,3 +578,29 @@ test('slice2 r4: registerQoderAgentService seeds the WORKSPACE profile; runtime 
     rmSync(runtime, { recursive: true, force: true });
   }
 });
+
+test('parity upgrade check: an explicit MCP off does not depend on the family MCP dist', () => {
+  const root = mkdtempSync(join(tmpdir(), 'qoder-mcp-off-no-dist-'));
+  const auth = makeAuthSource(root, 'token-A');
+  const missingDist = join(root, 'missing-packages', 'mcp-server', 'dist', 'memory.js');
+  const construct = (suffix, config) =>
+    createQoderAgentService({
+      catId: 'cat_qoder_s2',
+      config: { defaultModel: 'Auto', clientId: 'qoder', ...config },
+      dataRoot: join(root, `data-${suffix}`),
+      authSourceDir: auth,
+      mcpServerPath: missingDist,
+      modelResolver: () => 'Auto',
+    });
+  try {
+    const explicitOff = construct('explicit-off', { mcpSupport: false, mcpSupportExplicit: true });
+    assert.ok(explicitOff, 'an explicit off mounts no family MCP, so the dist is not a registration dependency');
+    assert.equal(explicitOff.config.mcpSupport, false);
+    assert.equal(explicitOff.config.toolAccess, 'full', 'MCP off never narrows Shell/file/Git tools');
+
+    const enabled = construct('enabled', { mcpSupport: true });
+    assert.equal(enabled, null, 'enabled still fails closed when the family MCP dist is missing');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -83,20 +83,131 @@ test('parity: ZCode keeps an isolated HOME and restores host git/gh through PATH
   }
 });
 
-test('parity: a tool missing from the host PATH gets no broken shim', () => {
+test('parity: a tool missing from one preparation PATH fails loudly instead of baking a broken exec target', () => {
   const root = mkdtempSync(join(tmpdir(), 'zcode-no-tool-'));
   const hostHome = join(root, 'host');
   const isolated = join(root, 'isolated');
+  const nowhere = join(root, 'nowhere-bin');
   mkdirSync(hostHome, { recursive: true });
   try {
-    ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: join(root, 'nowhere-bin') });
-    assert.equal(existsSync(join(isolated, 'host-home-bin', 'git')), false, 'no wrapper without a real tool');
-    const env = zcodeAppServerEnv({ HOME: hostHome, PATH: join(root, 'nowhere-bin') }, isolated);
+    ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: nowhere });
+    const shim = join(isolated, 'host-home-bin', 'git');
+    assert.ok(existsSync(shim), 'a later PATH may contain the tool, so preparation must not delete the shim');
+    const body = readFileSync(shim, 'utf8');
+    assert.ok(!body.includes(nowhere), 'the shim carries no preparation-time tool path');
+    const env = zcodeAppServerEnv({ HOME: hostHome, PATH: nowhere }, isolated);
     assert.equal(
       env.PATH,
-      `${join(isolated, 'host-home-bin')}:${join(root, 'nowhere-bin')}`,
-      'the shim dir stays first even when it holds no wrapper',
+      `${join(isolated, 'host-home-bin')}:${nowhere}`,
+      'the shim dir stays first even when its PATH has no real tool',
     );
+    const out = spawnSync(shim, [], { env, encoding: 'utf8' });
+    assert.equal(out.status, 127, 'a missing tool exits like a command-not-found, not silently');
+    assert.match(out.stderr, /no real git on PATH/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parity: a later preparation with another PATH cannot redirect a member already running', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-repeat-prepare-'));
+  const hostHome = join(root, 'host');
+  const isolated = join(root, 'isolated');
+  const guardBin = join(root, 'guarded-bin');
+  const rawBin = join(root, 'raw-bin');
+  const probe = join(root, 'probe');
+  mkdirSync(hostHome, { recursive: true });
+  mkdirSync(guardBin, { recursive: true });
+  mkdirSync(rawBin, { recursive: true });
+  // The host gh is a guarded wrapper: it drops its own directory and delegates
+  // through PATH. The probe reports which gh the next resolution would pick.
+  writeFileSync(join(guardBin, 'gh'), `#!/bin/sh\nexec ${JSON.stringify(probe)} "$@"\n`, { mode: 0o755 });
+  writeFileSync(join(rawBin, 'gh'), '#!/bin/sh\necho REALGH\n', { mode: 0o755 });
+  writeFileSync(
+    probe,
+    '#!/bin/sh\ncase "$(command -v gh)" in *host-home-bin*) echo NEXT_IS_SHIM ;; *) echo NEXT_IS_GUARD_OR_TOOL ;; esac\n',
+    { mode: 0o755 },
+  );
+  writeFileSync(join(guardBin, 'git'), '#!/bin/sh\necho GUARDGIT\n', { mode: 0o755 });
+  writeFileSync(join(rawBin, 'git'), '#!/bin/sh\necho RAWGIT\n', { mode: 0o755 });
+  const spawnPath = `${guardBin}:${rawBin}:/usr/bin:/bin`;
+  try {
+    ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: spawnPath });
+    const env = zcodeAppServerEnv({ HOME: hostHome, PATH: spawnPath }, isolated);
+    const shim = join(isolated, 'host-home-bin', 'gh');
+    const before = lstatSync(shim);
+    // Registration preparation sees the API process PATH, which has no guarded
+    // gh. It must neither bake that PATH nor rewrite the in-use shim.
+    ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: `${rawBin}:/usr/bin:/bin` });
+    const after = lstatSync(shim);
+    assert.equal(after.ino, before.ino, 'an identical shim is not republished');
+    assert.equal(after.mtimeMs, before.mtimeMs, 'an in-use shim keeps its inode and mtime');
+    const out = spawnSync(shim, [], { env, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(out.stdout.trim(), 'NEXT_IS_GUARD_OR_TOOL', 'the running member still resolves through its own PATH');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parity: the shim replaces a planted symlink instead of writing through it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-shim-link-'));
+  const hostHome = join(root, 'host');
+  const isolated = join(root, 'isolated');
+  const shimDir = join(isolated, 'host-home-bin');
+  const outside = join(root, 'outside-gh');
+  mkdirSync(hostHome, { recursive: true });
+  mkdirSync(shimDir, { recursive: true });
+  writeFileSync(join(hostHome, 'gh'), '#!/bin/sh\necho HOSTGH\n', { mode: 0o755 });
+  writeFileSync(outside, 'SENTINEL');
+  symlinkSync(outside, join(shimDir, 'gh'));
+  try {
+    ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: `${hostHome}:/usr/bin:/bin` });
+    assert.equal(readFileSync(outside, 'utf8'), 'SENTINEL', 'the link target is never written through');
+    assert.equal(lstatSync(join(shimDir, 'gh')).isSymbolicLink(), false, 'the planted link is replaced');
+    const env = zcodeAppServerEnv({ HOME: hostHome, PATH: `${hostHome}:/usr/bin:/bin` }, isolated);
+    const out = spawnSync(join(shimDir, 'gh'), [], { env, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(out.stdout.trim(), 'HOSTGH');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parity: npm scripts keep the guarded gh instead of recursing into the shim', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-npm-delegate-'));
+  const hostHome = join(root, 'host');
+  const isolated = join(root, 'isolated');
+  const guardBin = join(root, 'guarded-bin');
+  const rawBin = join(root, 'raw-bin');
+  const probe = join(root, 'probe');
+  const repo = join(root, 'repo');
+  for (const dir of [hostHome, guardBin, rawBin, repo]) mkdirSync(dir, { recursive: true });
+  // The guarded wrapper delegates by re-resolving `gh` through PATH after
+  // dropping its own directory. If the shim survives anywhere in PATH, that
+  // lookup lands on the shim and re-enters the wrapper forever.
+  writeFileSync(
+    join(guardBin, 'gh'),
+    `#!/bin/sh\nself_dir=\${0%/*}\nnew_path=\nfor item in $(printf %s "$PATH" | tr ':' ' '); do [ "$item" = "$self_dir" ] || new_path=\${new_path:+$new_path:}$item; done\nPATH=$new_path exec ${JSON.stringify(probe)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    probe,
+    '#!/bin/sh\ncase "$(command -v gh)" in *host-home-bin*) echo NEXT_IS_SHIM ;; *) echo NEXT_IS_TERMINAL_TOOL ;; esac\n',
+    { mode: 0o755 },
+  );
+  writeFileSync(join(rawBin, 'gh'), '#!/bin/sh\necho REALGH\n', { mode: 0o755 });
+  writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'shim-npm', private: true, scripts: { whichgh: 'gh --version' } }));
+  const nodeBin = dirname(process.execPath);
+  const parent = { HOME: hostHome, PATH: `${guardBin}:${rawBin}:${nodeBin}:/usr/bin:/bin` };
+  try {
+    ensureZcodeIsolatedHome(isolated, parent);
+    const env = zcodeAppServerEnv(parent, isolated);
+    const direct = spawnSync(join(isolated, 'host-home-bin', 'gh'), [], { env, encoding: 'utf8' });
+    assert.equal(direct.stdout.trim(), 'NEXT_IS_TERMINAL_TOOL', 'direct invocation delegates once');
+    const out = spawnSync('npm', ['run', '--silent', 'whichgh'], { cwd: repo, env, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(out.stdout.trim(), 'NEXT_IS_TERMINAL_TOOL', 'npm prepends node_modules/.bin; the shim must still be gone');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

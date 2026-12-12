@@ -231,6 +231,9 @@ export function MemberSettingsPage({
                   patch={editor.patch}
                   t={t}
                   editing={Boolean(cat)}
+                  mcpDecisionPending={
+                    cat?.mcpSupport === false && cat.mcpSupportExplicit !== true && !form.mcpSupportExplicit
+                  }
                   strategy={draft.strategy}
                   patchStrategy={editor.patchStrategy}
                   onUploadingChange={setUploading}

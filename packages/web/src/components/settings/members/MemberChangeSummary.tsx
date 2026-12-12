@@ -37,6 +37,7 @@ const labels: Record<keyof HubCatEditorFormState, [string, string]> = {
   carrier: ['接入方式', 'Carrier'],
   provider: ['供应商', 'Provider'],
   mcpSupport: ['MCP 工具', 'MCP tools'],
+  mcpSupportExplicit: ['家庭 MCP 工具选择', 'Family MCP tools decision'],
   acpTransport: ['ACP 传输', 'ACP transport'],
   acpAgentProvider: ['插件 ACP client', 'Connection'],
   acpCommand: ['ACP 程序', 'ACP command'],

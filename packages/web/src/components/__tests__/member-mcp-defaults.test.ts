@@ -9,8 +9,10 @@ import { defaultMcpSupportForClient } from '../hub-cat-editor.protocols';
  * Hub create form, the create payload and the API route must all seed family
  * MCP as enabled. Astra 6.3's review also found the explicit off-switch
  * unreachable: a legacy `mcpSupport: false` without provenance was rejected by
- * the service factory, but saving the member with the switch still off produced
- * an empty payload and no PATCH.
+ * the service factory. The follow-up review found the opposite failure: the
+ * payload builder recorded that seed as a decision on any ordinary save. The
+ * decision is now a visible action in the member editor, and only that action
+ * writes the unchanged `false`.
  */
 
 function qoderCat(overrides: Partial<CatData> = {}): CatData {
@@ -49,19 +51,22 @@ describe('Qoder member MCP defaults', () => {
     expect(payload.mcpSupport).toBe(false);
   });
 
-  it('makes the legacy explicit-off operation reachable without enabling anything', () => {
+  it('makes the legacy explicit-off operation reachable only through the visible choice', () => {
     const cat = qoderCat();
-    const form = initialState(cat);
-    expect(form.mcpSupport).toBe(false);
-    const payload = buildMemberPatchPayload(form, cat) as Record<string, unknown>;
-    expect(payload).toEqual({ mcpSupport: false });
+    const untouched = initialState(cat);
+    expect(untouched.mcpSupport).toBe(false);
+    expect(untouched.mcpSupportExplicit).toBe(false);
+    // An ordinary save of an undecided legacy member is not a decision.
+    expect(buildMemberPatchPayload(untouched, cat)).toEqual({});
+    const chosen = { ...untouched, mcpSupportExplicit: true };
+    expect(buildMemberPatchPayload(chosen, cat)).toEqual({ mcpSupport: false });
   });
 
-  it('keeps a persisted explicit off off on later saves', () => {
-    const cat = qoderCat({ mcpSupport: false });
+  it('does not rewrite an already recorded explicit off on later saves', () => {
+    const cat = qoderCat({ mcpSupport: false, mcpSupportExplicit: true });
     const form = initialState(cat);
-    const payload = buildMemberPatchPayload(form, cat) as Record<string, unknown>;
-    expect(payload.mcpSupport).toBe(false);
+    expect(form.mcpSupportExplicit).toBe(true);
+    expect(buildMemberPatchPayload(form, cat)).toEqual({});
   });
 
   it('does not turn an unchanged off into an explicit decision for non-Qoder members', () => {

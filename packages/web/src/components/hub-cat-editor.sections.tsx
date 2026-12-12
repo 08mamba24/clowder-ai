@@ -780,7 +780,7 @@ export function AccountSection({
             { value: 'true', label: '开启' },
             { value: 'false', label: '关闭' },
           ]}
-          onChange={(value) => onChange({ mcpSupport: value === 'true' })}
+          onChange={(value) => onChange({ mcpSupport: value === 'true', mcpSupportExplicit: true })}
         />
         <p className="-mt-1 text-micro leading-4 text-cafe-muted">
           {page

@@ -66,9 +66,12 @@ export async function resolveProviderMcpConfigResolution(input: {
    * Managed cat-cafe family servers the member/project policy enabled for this
    * invocation. Capabilities mode derives this from the same `resolveServersForCat`
    * pass that produced `servers` (a project `blockedCats` entry removes the
-   * server here too); fallback mode can only report what the compiled runtime
-   * offers. Callers reconcile this set with `servers` instead of guessing from
-   * name prefixes — a missing dist entrypoint silently drops one server.
+   * server here too). Fallback mode reports the shared default family set from
+   * `CAT_CAFE_SPLIT_ENTRYPOINTS`, the same constant
+   * `resolveConfiguredMemberMcpFamilies` expects, while `servers` only carries
+   * the entrypoints that exist. Callers reconcile the two instead of guessing
+   * from name prefixes — a missing dist entrypoint must stay visible, never
+   * silently shrink both sides.
    */
   familyServerNames: string[];
 }> {
@@ -164,6 +167,12 @@ export async function resolveProviderMcpConfigResolution(input: {
   assertMappedCapabilitySource(resolved, binaryProjectRoot, capabilitiesProjectRoot);
   if (!resolved) {
     for (const [name, ep] of CAT_CAFE_SPLIT_ENTRYPOINTS) {
+      // The expected set comes from the shared constant, not from what happens
+      // to be compiled. `resolveConfiguredMemberMcpFamilies` falls back to the
+      // same constant, so recording only existing files here would hide a
+      // missing entrypoint from the reconciliation and the member would start
+      // silently short one collaboration tool.
+      familyServerNames.add(name);
       const epPath = join(distDir, ep);
       if (existsSync(epPath)) {
         mcpServers[name] = {
@@ -171,7 +180,6 @@ export async function resolveProviderMcpConfigResolution(input: {
           args: [epPath],
           env: catCafeEnvEntries,
         };
-        familyServerNames.add(name);
       }
     }
   }

@@ -102,10 +102,14 @@ export function createQoderAgentService(input: QoderServiceFactoryInput): QoderA
   // Full mode mounts the ordinary family MCP surface, so the only required
   // runtime asset is the compiled MCP dist entrypoint. Missing dist → no family
   // collaboration tools at all: fail closed instead of starting a half member.
-  const familyMcp = validateQoderFamilyMcpEntrypoint(mcpServerPath);
-  if (!familyMcp.ok) {
-    warn(`[qoder-factory] family MCP runtime asset invalid: ${familyMcp.reason}. Cat not registered (fail closed).`);
-    return null;
+  // An explicit opt-out mounts no family MCP at all, so the dist file is not a
+  // dependency of that member and must not block registration.
+  if (familyMcpState === 'enabled') {
+    const familyMcp = validateQoderFamilyMcpEntrypoint(mcpServerPath);
+    if (!familyMcp.ok) {
+      warn(`[qoder-factory] family MCP runtime asset invalid: ${familyMcp.reason}. Cat not registered (fail closed).`);
+      return null;
+    }
   }
   // P2 硬验收：构造期 ensure（custody + seed/swap + realpath containment 断言）
   const resolved = ensureQoderRuntimeProfile({
