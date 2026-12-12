@@ -88,6 +88,18 @@ export interface HubCatEditorFormState {
   voiceTemperature: string;
 }
 
+/**
+ * The MCP switch and its provenance are one human decision, so two forms hold
+ * the same decision only when both halves match. Comparing the halves separately
+ * split one choice into two changes and let one half move without the other.
+ */
+export function sameMcpDecision(
+  a: Pick<HubCatEditorFormState, 'mcpSupport' | 'mcpSupportExplicit'>,
+  b: Pick<HubCatEditorFormState, 'mcpSupport' | 'mcpSupportExplicit'>,
+): boolean {
+  return a.mcpSupport === b.mcpSupport && (a.mcpSupportExplicit === true) === (b.mcpSupportExplicit === true);
+}
+
 export interface HubCatEditorDraft {
   clientId: ClientId;
   accountRef?: string;

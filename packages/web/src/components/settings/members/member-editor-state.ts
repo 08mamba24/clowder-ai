@@ -6,6 +6,7 @@ import {
   type HubCatEditorFormState,
   initialState,
   type StrategyFormState,
+  sameMcpDecision,
 } from '../../hub-cat-editor.model';
 import { normalizeMemberDraftBaseline, normalizeMemberDraftForm } from './member-carrier-compat';
 import type { RuntimeDrafts } from './member-runtime-draft';
@@ -27,6 +28,9 @@ export function changedFields(form: HubCatEditorFormState, baseline: CatData | n
   const original = initialState(baseline);
   return Object.keys(form).filter((key) => {
     const field = key as keyof HubCatEditorFormState;
+    // One MCP decision is one change, however many of its two halves moved.
+    if (field === 'mcpSupportExplicit') return false;
+    if (field === 'mcpSupport') return !sameMcpDecision(form, original);
     return JSON.stringify(form[field]) !== JSON.stringify(original[field]);
   }).length;
 }
@@ -46,9 +50,7 @@ export function rebaseMemberDraft(draft: MemberDraft, latest: CatData): MemberDr
       Object.assign(form, { [key]: draft.form[key] });
     }
   }
-  const localMcp = [draft.form.mcpSupport, draft.form.mcpSupportExplicit];
-  const beforeMcp = [before.mcpSupport, before.mcpSupportExplicit];
-  if (JSON.stringify(localMcp) !== JSON.stringify(beforeMcp)) {
+  if (!sameMcpDecision(draft.form, before)) {
     form.mcpSupport = draft.form.mcpSupport;
     form.mcpSupportExplicit = draft.form.mcpSupportExplicit;
   }

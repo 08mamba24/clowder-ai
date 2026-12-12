@@ -1,4 +1,4 @@
-import { type HubCatEditorFormState, initialState } from '../../hub-cat-editor.model';
+import { type HubCatEditorFormState, initialState, sameMcpDecision } from '../../hub-cat-editor.model';
 import type { MemberText } from './MemberRuntimeFields';
 import type { MemberDraft } from './member-editor-state';
 
@@ -69,11 +69,24 @@ function display(key: keyof HubCatEditorFormState, value: unknown, t: MemberText
   return String(value);
 }
 
+/** The MCP row shows the whole decision: the switch and whether a human confirmed it. */
+function mcpDecisionText(form: HubCatEditorFormState, t: MemberText): string {
+  if (form.mcpSupport) return t('开启', 'On');
+  return form.mcpSupportExplicit === true
+    ? t('关闭（已确认）', 'Off (confirmed)')
+    : t('关闭（未确认）', 'Off (not confirmed)');
+}
+
 export function MemberChangeSummary({ draft, count, t }: { draft: MemberDraft; count: number; t: MemberText }) {
   const original = initialState(draft.baseline);
-  const changed = (Object.keys(draft.form) as (keyof HubCatEditorFormState)[]).filter(
-    (key) => JSON.stringify(draft.form[key]) !== JSON.stringify(original[key]),
-  );
+  // One MCP decision is one row, however many of its two halves moved.
+  const changed = (Object.keys(draft.form) as (keyof HubCatEditorFormState)[]).filter((key) => {
+    if (key === 'mcpSupportExplicit') return false;
+    if (key === 'mcpSupport') return !sameMcpDecision(draft.form, original);
+    return JSON.stringify(draft.form[key]) !== JSON.stringify(original[key]);
+  });
+  const text = (key: keyof HubCatEditorFormState, form: HubCatEditorFormState) =>
+    key === 'mcpSupport' ? mcpDecisionText(form, t) : display(key, form[key], t);
   return (
     <details className="min-w-0 flex-1 text-sm">
       <summary className="cursor-pointer py-2">
@@ -83,8 +96,7 @@ export function MemberChangeSummary({ draft, count, t }: { draft: MemberDraft; c
         {changed.map((key) => (
           <li key={key} className="break-words">
             <span className="font-medium">{labels[key] ? t(...labels[key]) : key}</span>：
-            <span className="text-cafe-secondary">{display(key, original[key], t)}</span> →{' '}
-            {display(key, draft.form[key], t)}
+            <span className="text-cafe-secondary">{text(key, original)}</span> → {text(key, draft.form)}
           </li>
         ))}
         {JSON.stringify(draft.strategy) !== JSON.stringify(draft.strategyBaseline) && (

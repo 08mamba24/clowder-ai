@@ -95,4 +95,25 @@ describe('MCP value and provenance travel together', () => {
     expect(mcp(rebased)).toEqual([true, true]);
     expect(buildMemberPatchPayload(rebased.form, latest)).toEqual({ mcpSupport: true });
   });
+
+  it('carries a recorded explicit decision into a binding opened for the first time', () => {
+    const stored = { ...legacyQoder, mcpSupport: false, mcpSupportExplicit: true } as CatData;
+    const claude = switchMemberRuntime(draft(stored), choice('anthropic'));
+    // The new-member default is on, but the human already decided off for this member.
+    expect(mcp(claude)).toEqual([false, true]);
+    expect(buildMemberPatchPayload(claude.form, stored)).not.toHaveProperty('mcpSupport');
+  });
+
+  it('carries an in-draft decision too and keeps each binding on return', () => {
+    const stored = { ...legacyQoder, mcpSupport: true, mcpSupportExplicit: true } as CatData;
+    const turnedOff = patchMemberRuntime(draft(stored), { mcpSupport: false, mcpSupportExplicit: true });
+    const claude = switchMemberRuntime(turnedOff, choice('anthropic'));
+    expect(mcp(claude)).toEqual([false, true]);
+    expect(mcp(switchMemberRuntime(claude, choice('qoder')))).toEqual([false, true]);
+  });
+
+  it('leaves an undecided legacy member on the product default for a new binding', () => {
+    // Nothing recorded means nothing to carry: the binding opens on its own default.
+    expect(mcp(switchMemberRuntime(draft(), choice('anthropic')))).toEqual([true, true]);
+  });
 });
