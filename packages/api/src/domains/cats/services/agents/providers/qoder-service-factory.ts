@@ -91,7 +91,8 @@ export function createQoderAgentService(input: QoderServiceFactoryInput): QoderA
     warn(
       `[qoder-factory] cat "${catId}" carries the legacy controlled mcpSupport=false (no explicit Hub decision). ` +
         'Enabling Clowder AI tools for this member in Hub → Members and reading back /api/cats is required before restart; ' +
-        'if the member should stay without family MCP, save the switch off once so the explicit choice is recorded. ' +
+        'if the member should stay without family MCP, open the member settings and save with the MCP switch off once — ' +
+        'that save writes the explicit choice (or PATCH /api/cats/<id> {"mcpSupport":false}). ' +
         'Cat not registered (fail closed: refusing to silently drop family tools).',
     );
     return null;

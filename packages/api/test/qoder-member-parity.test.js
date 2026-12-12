@@ -177,13 +177,41 @@ async function runInvoke(svc, prompt, options) {
   return out;
 }
 
-function writeFamilyMcpDist(root) {
+const FAMILY_ENTRIES = ['audio', 'collab', 'finance', 'limb', 'memory', 'signals'];
+
+function writeFamilyMcpDist(root, entries = FAMILY_ENTRIES) {
   const dist = join(root, 'packages', 'mcp-server', 'dist');
   mkdirSync(dist, { recursive: true });
-  for (const entry of ['audio', 'collab', 'finance', 'limb', 'memory', 'signals']) {
+  for (const entry of entries) {
     writeFileSync(join(dist, `${entry}.js`), `// ${entry}\n`);
   }
   return { root, mcpServerPath: join(dist, 'memory.js') };
+}
+
+/** Project capabilities.json with the six managed family splits. */
+function writeFamilyCapabilities(workspace, { blockedCat, entries = FAMILY_ENTRIES } = {}) {
+  const dir = join(workspace, '.cat-cafe');
+  mkdirSync(dir, { recursive: true });
+  const capabilities = entries.map((entry) => ({
+    id: `cat-cafe-${entry}`,
+    type: 'mcp',
+    enabled: true,
+    source: 'cat-cafe',
+    ...(blockedCat ? { blockedCats: [blockedCat] } : {}),
+    mcpServer: { command: 'node', args: [join(workspace, 'packages', 'mcp-server', 'dist', `${entry}.js`)] },
+  }));
+  writeFileSync(join(dir, 'capabilities.json'), JSON.stringify({ version: 1, capabilities }));
+}
+
+function familyCallbackEnv() {
+  return {
+    CAT_CAFE_API_URL: 'http://127.0.0.1:3004',
+    CAT_CAFE_INVOCATION_ID: 'inv-parity-family',
+    CAT_CAFE_CALLBACK_TOKEN: 'secret-token',
+    CAT_CAFE_USER_ID: 'user-parity',
+    CAT_CAFE_CAT_ID: CAT,
+    CAT_CAFE_THREAD_ID: 'thread-parity',
+  };
 }
 
 test('parity: full argv exposes the complete built-in tool set and bypasses prompts', () => {
@@ -436,10 +464,102 @@ test('parity: member MCP off switch removes servers without touching the built-i
     try {
       assert.deepEqual(runtime.mcpServerNames, []);
       assert.deepEqual(JSON.parse(readFileSync(runtime.mcpConfigPath, 'utf8')), { mcpServers: {} });
+      assert.deepEqual(runtime.expectedFamilyServerNames, []);
+      assert.equal(runtime.familySource, 'disabled');
     } finally {
       runtime.dispose();
     }
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parity: project policy that blocks every family server leaves the ordinary tools usable', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'qoder-blocked-family-'));
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace, { recursive: true });
+  const { mcpServerPath } = writeFamilyMcpDist(root);
+  writeFamilyCapabilities(workspace, { blockedCat: CAT });
+  const savedEnv = {
+    CAT_CAFE_CONFIG_ROOT: process.env.CAT_CAFE_CONFIG_ROOT,
+    CAT_CAFE_RUNTIME_ROOT: process.env.CAT_CAFE_RUNTIME_ROOT,
+    CAT_CAFE_WORKSPACE_ROOT: process.env.CAT_CAFE_WORKSPACE_ROOT,
+  };
+  delete process.env.CAT_CAFE_CONFIG_ROOT;
+  delete process.env.CAT_CAFE_RUNTIME_ROOT;
+  delete process.env.CAT_CAFE_WORKSPACE_ROOT;
+  let mcpConfig;
+  try {
+    const svc = service({
+      mcpServerPath,
+      spawnFn: (_command, args) => {
+        mcpConfig = JSON.parse(readFileSync(args[args.indexOf('--mcp-config') + 1], 'utf8'));
+        return fakeChild(fullFixture([]));
+      },
+    });
+    const out = await runInvoke(svc, 'pwd', {
+      workingDirectory: workspace,
+      callbackEnv: familyCallbackEnv(),
+    });
+    assert.ok(
+      out.some((message) => message.type === 'done'),
+      `an explicit project block is policy, not a broken install: ${JSON.stringify(out)}`,
+    );
+    assert.deepEqual(Object.keys(mcpConfig.mcpServers), []);
+    assert.ok(
+      out.every((message) => message.type !== 'error'),
+      'the member still starts with Shell/files/Git; it only loses the blocked family servers',
+    );
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parity: a policy-enabled family server missing from dist fails closed instead of half-mounting', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'qoder-missing-family-'));
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace, { recursive: true });
+  // Project policy enables all six, but the compiled collab entrypoint is absent.
+  const { mcpServerPath } = writeFamilyMcpDist(
+    root,
+    FAMILY_ENTRIES.filter((entry) => entry !== 'collab'),
+  );
+  writeFamilyCapabilities(workspace);
+  const savedEnv = {
+    CAT_CAFE_CONFIG_ROOT: process.env.CAT_CAFE_CONFIG_ROOT,
+    CAT_CAFE_RUNTIME_ROOT: process.env.CAT_CAFE_RUNTIME_ROOT,
+    CAT_CAFE_WORKSPACE_ROOT: process.env.CAT_CAFE_WORKSPACE_ROOT,
+  };
+  delete process.env.CAT_CAFE_CONFIG_ROOT;
+  delete process.env.CAT_CAFE_RUNTIME_ROOT;
+  delete process.env.CAT_CAFE_WORKSPACE_ROOT;
+  let spawned = 0;
+  try {
+    const svc = service({
+      mcpServerPath,
+      spawnFn: () => {
+        spawned += 1;
+        return fakeChild(fullFixture());
+      },
+    });
+    const out = await runInvoke(svc, 'pwd', {
+      workingDirectory: workspace,
+      callbackEnv: familyCallbackEnv(),
+    });
+    assert.equal(spawned, 0, 'a half-mounted member must not spawn');
+    const error = out.find((message) => message.type === 'error');
+    assert.ok(error, JSON.stringify(out));
+    assert.match(error.error, /cat-cafe-collab/);
+    assert.match(error.error, /not materialized/);
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -293,7 +293,16 @@ describe('ZCode ACP adapter contract (fake app-server)', () => {
       '/tmp/zcode-isolated',
     );
     assert.equal(spawned.ANTHROPIC_BASE_URL, 'https://api.z.ai/api/anthropic/v1');
+    // 2026-12-12 parity: the app-server HOME stays isolated, because that is
+    // the only thing keeping it out of the host `~/.zcode/cli/config.json` (the
+    // CLI resolves it from `homedir()`; no env var redirects it), and that host
+    // file holds the operator's desktop MCP servers. git/gh still run with the
+    // host HOME through PATH shims, so credentials match every other member.
     assert.equal(spawned.HOME, '/tmp/zcode-isolated');
+    assert.equal(spawned.USERPROFILE, '/tmp/zcode-isolated');
+    assert.equal(spawned.PATH, '/tmp/zcode-isolated/host-home-bin');
+    assert.equal(spawned.ZCODE_DATA_BASE_DIR, '/tmp/zcode-isolated');
+    assert.equal(spawned.ZCODE_HOME, '/tmp/zcode-isolated/.zcode');
 
     const leaked = formatZcodeTurnFailure({
       code: 'MISSING_CREDENTIAL',

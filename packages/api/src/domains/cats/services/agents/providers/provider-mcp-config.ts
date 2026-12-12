@@ -59,7 +59,19 @@ export async function resolveProviderMcpConfigResolution(input: {
   childEnv: Readonly<Record<string, string | undefined>>;
   /** Native clients may inherit a Git-root MCP file while executing in a child directory. */
   projectMcpRoot?: string;
-}): Promise<{ servers: Record<string, Record<string, unknown>>; source: 'capabilities.json' | 'fallback' }> {
+}): Promise<{
+  servers: Record<string, Record<string, unknown>>;
+  source: 'capabilities.json' | 'fallback';
+  /**
+   * Managed cat-cafe family servers the member/project policy enabled for this
+   * invocation. Capabilities mode derives this from the same `resolveServersForCat`
+   * pass that produced `servers` (a project `blockedCats` entry removes the
+   * server here too); fallback mode can only report what the compiled runtime
+   * offers. Callers reconcile this set with `servers` instead of guessing from
+   * name prefixes — a missing dist entrypoint silently drops one server.
+   */
+  familyServerNames: string[];
+}> {
   const distDir = dirname(input.mcpServerPath);
   const binaryProjectRoot = resolve(distDir, '../../..');
   const capabilitiesProjectRoot = await resolveInvokeCapabilityRoot(binaryProjectRoot);
@@ -85,6 +97,7 @@ export async function resolveProviderMcpConfigResolution(input: {
 
   const mcpServers: Record<string, Record<string, unknown>> = {};
   const managedMcpServerNames = new Set<string>();
+  const familyServerNames = new Set<string>();
   let resolved = false;
   try {
     // F249: Project config is the single truth source for MCP resolution.
@@ -106,6 +119,9 @@ export async function resolveProviderMcpConfigResolution(input: {
         managedMcpServerNames.add(s.name);
         if (!s.enabled) continue;
         if (isManagedCatCafeSplit(s)) {
+          // Policy-enabled managed family server. Record it before the dist
+          // existence check so a missing entrypoint stays visible to the caller.
+          familyServerNames.add(s.name);
           const ep = CAT_CAFE_SPLIT_ENTRYPOINTS.get(s.name)!;
           const epPath = join(distDir, ep);
           if (existsSync(epPath)) {
@@ -155,6 +171,7 @@ export async function resolveProviderMcpConfigResolution(input: {
           args: [epPath],
           env: catCafeEnvEntries,
         };
+        familyServerNames.add(name);
       }
     }
   }
@@ -217,6 +234,7 @@ export async function resolveProviderMcpConfigResolution(input: {
       { ...input.callbackEnv, ...(input.credentialFile ? { CAT_CAFE_CREDENTIAL_FILE: input.credentialFile } : {}) },
     ),
     source: resolved ? 'capabilities.json' : 'fallback',
+    familyServerNames: [...familyServerNames],
   };
 }
 

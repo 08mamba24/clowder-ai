@@ -743,6 +743,14 @@ export function validateQoderFamilyMcpEntrypoint(mcpServerPath: string): { ok: t
 export type QoderFamilyMcpRuntime = {
   readonly mcpConfigPath: string;
   readonly mcpServerNames: readonly string[];
+  /**
+   * Managed cat-cafe family servers the member/project policy enabled for this
+   * run. This is what *should* be mounted; `mcpServerNames` is what actually
+   * materialized. A missing compiled entrypoint only shows up in the latter.
+   */
+  readonly expectedFamilyServerNames: readonly string[];
+  /** `disabled` = the member opted out of family MCP for this invocation. */
+  readonly familySource: 'capabilities.json' | 'fallback' | 'disabled';
   dispose(): void;
 };
 
@@ -773,16 +781,19 @@ export async function createQoderFamilyMcpRuntime(input: {
   // mcpSupport=false is the member's own MCP off switch, not a sandbox: the
   // CLI still keeps its full built-in tool surface.
   let servers: Record<string, Record<string, unknown>> = {};
+  let expectedFamilyServerNames: readonly string[] = [];
+  let familySource: QoderFamilyMcpRuntime['familySource'] = 'disabled';
   if (input.mcpSupport) {
-    servers = (
-      await resolveProviderMcpConfigResolution({
-        callbackEnv: input.callbackEnv ?? {},
-        workingDirectory: input.workingDirectory,
-        mcpServerPath: input.mcpServerPath,
-        provider: 'qoder',
-        childEnv,
-      })
-    ).servers;
+    const resolution = await resolveProviderMcpConfigResolution({
+      callbackEnv: input.callbackEnv ?? {},
+      workingDirectory: input.workingDirectory,
+      mcpServerPath: input.mcpServerPath,
+      provider: 'qoder',
+      childEnv,
+    });
+    servers = resolution.servers;
+    expectedFamilyServerNames = resolution.familyServerNames;
+    familySource = resolution.source;
   }
   const dir = mkdtempSync(join(tmpdir(), 'cat-cafe-qoder-mcp-'));
   const mcpConfigPath = join(dir, 'mcp.json');
@@ -798,6 +809,8 @@ export async function createQoderFamilyMcpRuntime(input: {
   return {
     mcpConfigPath,
     mcpServerNames: Object.keys(servers),
+    expectedFamilyServerNames,
+    familySource,
     dispose: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -1184,15 +1197,32 @@ export class QoderAgentService implements AgentService {
           yield this.error(`qoder invoke rejected: family MCP config unavailable: ${String(err)}`);
           return;
         }
-        // Enabled family MCP must actually materialize a cat-cafe capability;
-        // an empty resolver result would spawn a member with no collaboration
-        // surface and the init gate would have nothing to require.
-        if (
-          this.config.mcpSupport !== false &&
-          !fullRuntime.mcpServerNames.some((name) => name.startsWith('cat-cafe-'))
-        ) {
-          yield this.error('qoder invoke rejected: family MCP is enabled but no cat-cafe server was materialized');
-          return;
+        // Reconcile "should be mounted" (member + project policy from the same
+        // resolver pass) with "actually mounted". The resolver silently skips a
+        // managed split whose compiled entrypoint is missing, so a prefix check
+        // on the final name list would report a half-mounted member as healthy.
+        // A project that explicitly blocks every family capability yields an
+        // empty expected set: that is policy, not a broken install, so the
+        // member still runs (shell/files/Git keep working).
+        if (this.config.mcpSupport !== false) {
+          const materialized = new Set(fullRuntime.mcpServerNames);
+          const missing = fullRuntime.expectedFamilyServerNames.filter((name) => !materialized.has(name));
+          if (missing.length > 0) {
+            yield this.error(
+              `qoder invoke rejected: family MCP capability ${missing.map((name) => `"${name}"`).join(', ')} ` +
+                'is enabled by the member/project policy but was not materialized (missing compiled entrypoint?)',
+            );
+            return;
+          }
+          // Fallback resolution has no project policy to explain an empty set;
+          // zero compiled family servers means the install is incomplete and the
+          // member would run without any collaboration surface.
+          if (fullRuntime.familySource === 'fallback' && fullRuntime.expectedFamilyServerNames.length === 0) {
+            yield this.error(
+              'qoder invoke rejected: family MCP is enabled but the runtime has no compiled family server',
+            );
+            return;
+          }
         }
       }
       const expectedInit: QoderInitExpectation =
@@ -1204,7 +1234,7 @@ export class QoderAgentService implements AgentService {
                 mcpServerNames: fullRuntime.mcpServerNames,
                 toolsMode: 'required',
                 permissionMode: FULL_TOOL_ACCESS_PERMISSION_MODE,
-                requiredMcpServerNames: fullRuntime.mcpServerNames.filter((name) => name.startsWith('cat-cafe-')),
+                requiredMcpServerNames: fullRuntime.expectedFamilyServerNames,
               }
             : githubReadLease
               ? GITHUB_READ_INIT_EXPECTATION

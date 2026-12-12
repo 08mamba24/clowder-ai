@@ -8,9 +8,13 @@
 
 - Qoder 生产工厂固定 `toolAccess:'full'`：`--tools default` + `--dangerously-skip-permissions`；家族 MCP 由共享 resolver 写入 invocation 级 0600 配置；宿主 HOME/PATH/guarded gh/git 凭据沿用；per-cat `--config-dir` 仅隔离模型账号。
 - Qoder full 模式保留 `--setting-sources user`：项目/本地 `.qoder/settings.json` 的 SessionStart hook 不会在 init 门之前执行；不影响内置工具、Git/gh 或显式 `--mcp-config` 家族面。
-- Qoder init 门除 `connected` 外还要求每个启用的家庭 server 在 `init.tools` 里至少暴露一个 `mcp__<server>__*` 工具；启用 MCP 却解析不到任何 `cat-cafe-*` server 时在 spawn 前拒绝。
+- Qoder MCP 核对分两层：resolver 在同一次成员+项目策略解析里给出“应挂的受管家庭 server 集合”，Qoder 在 spawn 前把它与实际生成结果逐名核对（缺编译入口 → 整体拒绝，不再悄悄少挂一个）；init 门再对每个应挂 server 要求 `connected` 且 `init.tools` 里至少一个 `mcp__<server>__*` 工具。项目 `blockedCats` 明确禁用全部家庭 server 时，应挂集合为空，成员仍以 Shell/文件/Git 正常启动（项目策略，不是坏安装）。
+- Hub / `POST /api/cats` 创建 Qoder 成员时，省略 `mcpSupport` 与模板一致按启用处理；显式 `false` 原样保留并写入 `mcpSupportExplicit: true`（不会被默认值冒名成主动关闭）。
 - Qoder 普通运行不再把 `toolExecutionPolicy` 记为 `workspace_write`（与 Claude/Codex 普通模式一致；仅只读/受控模式保留显式策略）。
-- ZCode `session/new` / `session/load` 携带家庭 MCP；Git/gh 跟随宿主配置查找语义（含自定义 `XDG_CONFIG_HOME`）；隔离 HOME 只链接 macOS 默认 login keychain 文件，不再整目录映射 Keychains；旧的整目录链接会迁移成真实目录 + 单文件链接。
+- ZCode `session/new` / `session/load` 携带家庭 MCP。**app-server 必须保留隔离 `HOME`**：CLI 的用户配置与会话库只按 `homedir()` 解析（`$HOME/.zcode/cli/config.json`、`$HOME/.zcode/cli/db/db.sqlite`），`ZCODE_DATA_BASE_DIR` 与 `ZCODE_HOME` 都不参与该解析（`ZCODE_HOME` 在 bundle 里只用于 telemetry device id）。若继承宿主 `HOME`，成员会读到并**真的 spawn** 宿主 `~/.zcode/cli/config.json` 里的桌面 MCP（`computer-use`、`node_repl`），已实测命中——这是权限面泄漏，不是洁癖。
+- ZCode 的 Git/gh 宿主凭据改由 PATH shim 提供：`<isolated>/host-home-bin/{git,gh}` 以宿主 `HOME` 执行，因此 `includeIf "gitdir:~/..."`、`~/.gitconfig`、自定义 XDG、双全局配置、macOS login keychain 与宿主 shell 逐字一致（hosts.yml 不含 token，token 在 keychain，所以 gh 必须真拿到宿主 HOME）。shim 会把自身从 `PATH` 摘掉再 exec：宿主 `gh` 本身是 guarded wrapper，它会按 `PATH` 再解析 `gh`，不摘就会无限递归、静默挂死（已复现）。ZCode 生成 shell 快照时把 `PATH` 钉成 spawn 时的 `env.PATH`（`export PATH=...` 是快照最后一行），所以 shim 在工具 shell 内继续生效；`ZCODE_PREINSTALLED_TOOLS_AVAILABLE` 被显式清空，避免 CLI 把自己的工具目录前置插队。
+- 旧版写入隔离 HOME 的 Keychains 整目录链接/单文件链接会被清理，只移除精确指向宿主 Keychains 的本仓库链接，外来目录和数据不动。
+- 已知边界（有意不覆盖）：`/opt/homebrew/bin/git` 这类绝对路径调用绕过 shim；`ssh` 不在 shim 面内（本仓 remote 全为 https，走 gh credential helper）。
 - 模板 `mcpSupport` 已为 true；现有成员存储值不会被代码自动改写。
 
 ## 为什么需要激活步骤
@@ -35,7 +39,9 @@ Hub 在成员设置里实际保存 `mcpSupport` 时会写入 `mcpSupportExplicit
 5. 重启 API（若第 2 步发生在新 API 进程启动之后，这一步是必须的，member 配置变更不保证即时重建 Qoder service）。启动后确认银线、谱谱都在 registry 中，且日志没有上述 qoder-factory 拒绝行。
 6. 执行真实入口验收（见下）。
 
-> 如果某只 Qoder 确实要关闭家庭 MCP：在 Hub 里把开关保存为关一次，写入显式来源后它仍会以完整工具面注册。不要再依赖历史 false 值。
+> 如果某只 Qoder 确实要关闭家庭 MCP：**不需要先打开权限**。打开该成员的设置页，保持「MCP」开关为关并保存——对 Qoder 成员，这次保存会写入 `mcpSupport:false`（此前不变值会被 diff 删掉，导致 PATCH 根本不发生）。也可以直接
+> `curl -s -X PATCH http://127.0.0.1:<API_PORT>/api/cats/qoder -H 'Content-Type: application/json' -d '{"mcpSupport":false}'`，
+> 然后回读该成员 `mcpSupportExplicit` 为 `true`（`/api/cats` 或 catalog）。写入后它仍以完整内置工具面注册，只是没有家庭 MCP。不要再依赖历史 false 值。
 
 ## 真实入口验收（银线 / 谱谱本人在隔离 checkout）
 
@@ -43,8 +49,9 @@ Hub 在成员设置里实际保存 `mcpSupport` 时会写入 `mcpSupportExplicit
 
 - Shell：执行一条只读命令（如 `pwd`、`git status`）。
 - 文件：在隔离 worktree 读一个文件、写一个临时文件并删除。
-- Git：`git fetch` / `git ls-remote`（宿主凭据）。
-- gh：`gh pr list` 或 `gh auth status`（宿主 guarded gh）。
+- Git：`git fetch` / `git ls-remote`（宿主凭据）；再跑一次 `git var GIT_AUTHOR_IDENT`，确认宿主 `includeIf "gitdir:~/..."` 身份在成员环境里同样生效。
+- gh：`gh pr list` 或 `gh auth status`（宿主 guarded gh 经 PATH shim 拿到宿主 HOME，login keychain 因此可用）。
+- 隔离反证：确认成员环境里 `$HOME/.zcode/cli/config.json` **不可达**（`test ! -f "$HOME/.zcode/cli/config.json"`），否则说明 HOME 又漏回宿主。
 - 家庭协作：通过 MCP 调 `cat_cafe_list_tasks` 或 `cat_cafe_post_message`。
 - 外部写：按现有授权推测试分支、开测试 PR；明确区分“已实测”与“待验”。
 

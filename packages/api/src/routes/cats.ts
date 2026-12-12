@@ -1295,7 +1295,11 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
               body.clientId === 'openai' ||
               body.clientId === 'google' ||
               body.clientId === 'kimi' ||
-              body.clientId === 'opencode'),
+              body.clientId === 'opencode' ||
+              // Parity (2026-12-12): Qoder is an ordinary member whose template
+              // enables family MCP. An omitted field must not seed `false`, which
+              // the catalog would then persist as an explicit human opt-out.
+              body.clientId === 'qoder'),
           // F247 KD-17: cli omitted when cloud-only (Remote MCP) provider.
           ...(resolvedCli ? { cli: resolvedCli } : {}),
           ...(!usesAcpTransport && body.cliConfigArgs ? { cliConfigArgs: body.cliConfigArgs } : {}),
