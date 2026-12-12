@@ -68,8 +68,12 @@ beforeEach(() => {
           : path === '/api/cat-templates'
             ? { templates: [] }
             : path === '/api/cats/native-runtimes'
-              ? { runtimes: [] }
-              : { cats: [] };
+              ? {
+                  runtimes: [{ id: 'qoder-native', label: 'Qoder', clientId: 'qoder', installed: true, models: [] }],
+                }
+              : path === '/api/cats/runtime-models'
+                ? { status: 'configured', models: [], defaultModel: 'Auto' }
+                : { cats: [] };
     return new Response(JSON.stringify(body));
   });
   host = document.createElement('div');
@@ -100,9 +104,7 @@ async function fill(label: string, value: string) {
   });
 }
 async function editor() {
-  await act(async () =>
-    root.render(<MemberSettingsPage cat={cat} cats={[cat]} onSaved={saved} onBack={() => {}} />),
-  );
+  await act(async () => root.render(<MemberSettingsPage cat={cat} cats={[cat]} onSaved={saved} onBack={() => {}} />));
 }
 
 it('a legacy member shows the MCP decision and "keep off" is one explicit PATCH', async () => {
@@ -128,4 +130,36 @@ it('an ordinary nickname edit on the same legacy member never writes mcpSupport'
   expect(patches).toEqual([{ nickname: '新昵称' }]);
   expect(patches[0]).not.toHaveProperty('mcpSupport');
   expect(saved).toHaveBeenCalledTimes(1);
+});
+
+async function chooseRuntime(value: string) {
+  const select = [...host.querySelectorAll('select')].find((item) =>
+    [...item.options].some((option) => option.value === 'qoder-native'),
+  );
+  expect(select, 'runtime select').toBeTruthy();
+  await act(async () => {
+    select!.value = value;
+    select!.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const confirm = [...host.querySelectorAll('button')].find((item) => item.textContent === '切换工具');
+  if (confirm) await act(async () => confirm.click());
+}
+
+it('another client never shows the previous binding legacy decision', async () => {
+  await editor();
+  await click('高级接入');
+  expect(host.querySelector('[data-testid=member-mcp-legacy-decision]')).not.toBeNull();
+
+  await click('模型与工具');
+  await chooseRuntime('manual:openai');
+  await click('高级接入');
+  // Codex carries its own on-by-default pair; the Qoder seed is not this draft's.
+  expect(host.querySelector('[data-testid=member-mcp-legacy-decision]')).toBeNull();
+
+  await click('模型与工具');
+  await chooseRuntime('qoder-native');
+  await click('高级接入');
+  // Returning to the binding restores its undecided pair, not the Codex choice.
+  expect(host.querySelector('[data-testid=member-mcp-legacy-decision]')).not.toBeNull();
+  expect(host.querySelector('[data-testid=member-save-bar]')?.textContent).toContain('没有改动');
 });

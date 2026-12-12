@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -197,7 +198,10 @@ test('parity: npm scripts keep the guarded gh instead of recursing into the shim
     { mode: 0o755 },
   );
   writeFileSync(join(rawBin, 'gh'), '#!/bin/sh\necho REALGH\n', { mode: 0o755 });
-  writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'shim-npm', private: true, scripts: { whichgh: 'gh --version' } }));
+  writeFileSync(
+    join(repo, 'package.json'),
+    JSON.stringify({ name: 'shim-npm', private: true, scripts: { whichgh: 'gh --version' } }),
+  );
   const nodeBin = dirname(process.execPath);
   const parent = { HOME: hostHome, PATH: `${guardBin}:${rawBin}:${nodeBin}:/usr/bin:/bin` };
   try {
@@ -207,7 +211,11 @@ test('parity: npm scripts keep the guarded gh instead of recursing into the shim
     assert.equal(direct.stdout.trim(), 'NEXT_IS_TERMINAL_TOOL', 'direct invocation delegates once');
     const out = spawnSync('npm', ['run', '--silent', 'whichgh'], { cwd: repo, env, encoding: 'utf8' });
     assert.equal(out.status, 0, out.stderr);
-    assert.equal(out.stdout.trim(), 'NEXT_IS_TERMINAL_TOOL', 'npm prepends node_modules/.bin; the shim must still be gone');
+    assert.equal(
+      out.stdout.trim(),
+      'NEXT_IS_TERMINAL_TOOL',
+      'npm prepends node_modules/.bin; the shim must still be gone',
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -492,5 +500,73 @@ test('parity: ACP session carries the family MCP surface and never opens a read 
     if (prevCredsDir === undefined) delete process.env.CAT_CAFE_MCP_CREDS_DIR;
     else process.env.CAT_CAFE_MCP_CREDS_DIR = prevCredsDir;
     rmSync(credsDir, { recursive: true, force: true });
+  }
+});
+
+test('ownership: a linked host-home-bin is refused without touching its target', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-shim-dir-link-'));
+  const hostHome = join(root, 'host');
+  const isolated = join(root, 'isolated');
+  const foreign = join(root, 'foreign-bin');
+  mkdirSync(hostHome, { recursive: true });
+  mkdirSync(isolated, { recursive: true });
+  mkdirSync(foreign, { recursive: true });
+  writeFileSync(join(foreign, 'sentinel.txt'), 'SENTINEL');
+  chmodSync(foreign, 0o750);
+  symlinkSync(foreign, join(isolated, 'host-home-bin'), 'dir');
+  try {
+    assert.throws(
+      () => ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: `${hostHome}:/usr/bin:/bin` }),
+      /host tool directory .* is not a private directory/,
+      'a linked shim directory must fail closed before chmod or publish',
+    );
+    assert.equal(lstatSync(join(isolated, 'host-home-bin')).isSymbolicLink(), true, 'the foreign link is preserved');
+    assert.equal(readFileSync(join(foreign, 'sentinel.txt'), 'utf8'), 'SENTINEL', 'foreign contents are untouched');
+    assert.equal(lstatSync(foreign).mode & 0o777, 0o750, 'the foreign directory mode is untouched');
+    assert.equal(existsSync(join(foreign, 'git')), false, 'no shim is published through the link');
+    assert.equal(existsSync(join(foreign, 'gh')), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ownership: a non-directory host-home-bin is refused and preserved', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-shim-dir-file-'));
+  const hostHome = join(root, 'host');
+  const isolated = join(root, 'isolated');
+  mkdirSync(hostHome, { recursive: true });
+  mkdirSync(isolated, { recursive: true });
+  writeFileSync(join(isolated, 'host-home-bin'), 'NOT-A-DIR');
+  try {
+    assert.throws(
+      () => ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: `${hostHome}:/usr/bin:/bin` }),
+      /host tool directory .* is not a private directory/,
+    );
+    assert.equal(readFileSync(join(isolated, 'host-home-bin'), 'utf8'), 'NOT-A-DIR', 'the foreign file is untouched');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ownership: a real host-home-bin keeps foreign files and republishes a non-executable shim', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-shim-dir-real-'));
+  const hostHome = join(root, 'host');
+  const isolated = join(root, 'isolated');
+  const shimDir = join(isolated, 'host-home-bin');
+  mkdirSync(hostHome, { recursive: true });
+  mkdirSync(shimDir, { recursive: true, mode: 0o755 });
+  writeFileSync(join(shimDir, 'keep.txt'), 'KEEP');
+  try {
+    ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: `${hostHome}:/usr/bin:/bin` });
+    assert.equal(lstatSync(shimDir).mode & 0o777, 0o700, 'the private directory mode is enforced');
+    assert.equal(readFileSync(join(shimDir, 'keep.txt'), 'utf8'), 'KEEP', 'foreign files in a real directory are kept');
+    const shim = join(shimDir, 'git');
+    const body = readFileSync(shim, 'utf8');
+    chmodSync(shim, 0o644);
+    ensureZcodeIsolatedHome(isolated, { HOME: hostHome, PATH: `${hostHome}:/usr/bin:/bin` });
+    assert.notEqual(lstatSync(shim).mode & 0o111, 0, 'an identical but non-executable shim is not reused as-is');
+    assert.equal(readFileSync(shim, 'utf8'), body, 'republishing the same bytes keeps the shim body');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

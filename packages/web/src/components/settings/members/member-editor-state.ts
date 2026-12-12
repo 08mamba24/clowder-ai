@@ -31,14 +31,26 @@ export function changedFields(form: HubCatEditorFormState, baseline: CatData | n
   }).length;
 }
 
-/** Preserve only local edits; concurrent changes to untouched fields come from the server. */
+/**
+ * Preserve only local edits; concurrent changes to untouched fields come from
+ * the server. The MCP value and its provenance are one human decision, so they
+ * are rebased as a pair: combining the server's new value with the local
+ * "explicit" marker claimed a choice the human never made for that value.
+ */
 export function rebaseMemberDraft(draft: MemberDraft, latest: CatData): MemberDraft {
   const before = initialState(draft.baseline);
   const form = initialState(latest);
   for (const key of Object.keys(draft.form) as (keyof HubCatEditorFormState)[]) {
+    if (key === 'mcpSupport' || key === 'mcpSupportExplicit') continue;
     if (JSON.stringify(draft.form[key]) !== JSON.stringify(before[key])) {
       Object.assign(form, { [key]: draft.form[key] });
     }
+  }
+  const localMcp = [draft.form.mcpSupport, draft.form.mcpSupportExplicit];
+  const beforeMcp = [before.mcpSupport, before.mcpSupportExplicit];
+  if (JSON.stringify(localMcp) !== JSON.stringify(beforeMcp)) {
+    form.mcpSupport = draft.form.mcpSupport;
+    form.mcpSupportExplicit = draft.form.mcpSupportExplicit;
   }
   return { ...draft, baseline: latest, form, runtimeDrafts: undefined };
 }

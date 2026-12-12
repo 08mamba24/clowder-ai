@@ -33,6 +33,7 @@ const runtimeFields = [
   'codexSpeed',
   'provider',
   'mcpSupport',
+  'mcpSupportExplicit',
   'acpCommand',
   'acpAgentProvider',
   'acpStartupArgs',

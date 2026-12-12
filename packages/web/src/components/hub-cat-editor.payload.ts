@@ -342,22 +342,20 @@ export function buildMemberPatchPayload(form: HubCatEditorFormState, cat: CatDat
       delete payload[key];
     }
   }
-  // A pre-parity member stores `mcpSupport: false` without provenance, and the
-  // Qoder factory fails closed until a human records the decision. The stored
-  // boolean alone cannot distinguish "never decided" from "decided off", so
-  // only the visible explicit choice writes it: an ordinary nickname edit must
-  // never send mcpSupport (Astra 6.3 review, 2026-12-12). Re-added after the
-  // baseline diff because false equals the stored legacy seed.
-  if (recordsExplicitMcpOff(form, cat)) payload.mcpSupport = false;
+  // A pre-parity member stores `mcpSupport` without provenance, and the Qoder
+  // factory fails closed until a human records the decision. The stored boolean
+  // alone cannot distinguish "never decided" from "decided off", so only the
+  // visible explicit choice writes it: an ordinary nickname edit must never
+  // send mcpSupport (Astra 6.3 review, 2026-12-12). Value and provenance are one
+  // decision, so an explicit "on" also writes the unchanged true once to record
+  // the provenance — otherwise a 409 rebase could restore the local value while
+  // silently dropping the human's source. Re-added after the baseline diff
+  // because false equals the stored legacy seed and true equals the baseline.
+  if (recordsExplicitMcpDecision(form, cat)) payload.mcpSupport = form.mcpSupport;
   return payload;
 }
 
-/** True when this save records an unchanged explicit "keep family MCP off" decision. */
-function recordsExplicitMcpOff(form: HubCatEditorFormState, cat: CatData): boolean {
-  return (
-    form.mcpSupportExplicit === true &&
-    !form.mcpSupport &&
-    cat.mcpSupport === false &&
-    cat.mcpSupportExplicit !== true
-  );
+/** True when this save records an unchanged explicit family-MCP decision (either direction). */
+function recordsExplicitMcpDecision(form: HubCatEditorFormState, cat: CatData): boolean {
+  return form.mcpSupportExplicit === true && cat.mcpSupportExplicit !== true;
 }

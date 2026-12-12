@@ -281,13 +281,16 @@ let shimPublishSeq = 0;
  * is created exclusively inside the same private directory and renamed over the
  * target, so a concurrent reader sees either the complete old file or the
  * complete new one. A symlink at the target is replaced, never written through;
- * an identical regular file is left untouched so an in-use shim keeps its inode.
+ * an identical executable regular file is left untouched so an in-use shim
+ * keeps its inode, while a same-content non-executable copy is republished.
  */
 function publishPrivateToolFile(file: string, body: string): void {
   try {
-    // Skip only a regular file with this exact content: a symlink must be
-    // replaced by rename, not trusted as our own output.
-    if (!lstatSync(file).isSymbolicLink() && readFileSync(file, 'utf8') === body) return;
+    // Skip only a regular, executable file with this exact content: a symlink
+    // or a mode that no longer runs must be replaced by rename, not trusted as
+    // our own output (Astra 6.3 review round 4, 2026-12-12).
+    const entry = lstatSync(file);
+    if (entry.isFile() && (entry.mode & 0o111) !== 0 && readFileSync(file, 'utf8') === body) return;
   } catch {
     // Missing, unreadable or dangling: publish a fresh copy.
   }
@@ -404,17 +407,40 @@ export function ensureZcodeHostHomeTools(
 ): string {
   const shimDir = zcodeHostHomeToolsDir(isolatedHome);
   if (platform === 'win32') return shimDir;
-  mkdirSync(shimDir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(shimDir, 0o700);
-  } catch {
-    /* best-effort on platforms that ignore mode */
-  }
+  ensurePrivateShimDirectory(shimDir);
   const hostHome = hostHomeDir(parent);
   for (const tool of ZCODE_HOST_HOME_TOOLS) {
     publishPrivateToolFile(join(shimDir, tool), zcodeHostHomeShimBody(tool, shimDir, hostHome));
   }
   return shimDir;
+}
+
+/**
+ * Own only a real private directory. A link (or any non-directory) at this
+ * exact path is not ours: its target and contents stay untouched, and the
+ * member fails closed instead of chmod-ing and publishing host-HOME shims
+ * through someone else's directory (Astra 6.3 review round 4, 2026-12-12).
+ */
+function ensurePrivateShimDirectory(shimDir: string): void {
+  let entry: ReturnType<typeof lstatSync> | undefined;
+  try {
+    entry = lstatSync(shimDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    mkdirSync(shimDir, { recursive: true, mode: 0o700 });
+    entry = lstatSync(shimDir);
+  }
+  if (!entry.isDirectory()) {
+    throw new Error(
+      `ZCode host tool directory ${shimDir} is not a private directory` +
+        `${entry.isSymbolicLink() ? ' (symbolic link)' : ''}; refusing to publish host HOME shims.`,
+    );
+  }
+  try {
+    chmodSync(shimDir, 0o700);
+  } catch {
+    /* best-effort on platforms that ignore mode */
+  }
 }
 
 /**

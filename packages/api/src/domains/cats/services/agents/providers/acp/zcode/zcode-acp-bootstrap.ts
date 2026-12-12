@@ -96,10 +96,15 @@ export function prepareZcodeAcpSpawn(input: {
       error: new Error(`ZCode ACP adapter missing at ${adapterPath}. Build the API package first.`),
     };
   }
-  const isolatedHome = ensureZcodeIsolatedHome(
-    resolveZcodeIsolatedHome(input.env ?? process.env),
-    input.env ?? process.env,
-  );
+  const env = input.env ?? process.env;
+  let isolatedHome: string;
+  try {
+    isolatedHome = ensureZcodeIsolatedHome(resolveZcodeIsolatedHome(env), env);
+  } catch (error) {
+    // A foreign host-home-bin path fails closed inside ensure; surface it as an
+    // unready spawn result instead of an untyped exception during registration.
+    return { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
+  }
   return {
     ok: true,
     command: process.execPath,
