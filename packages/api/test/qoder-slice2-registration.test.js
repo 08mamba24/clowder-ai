@@ -146,7 +146,7 @@ test('runtime config: factory passes cat cli.effort + contextWindow into the ser
   }
 });
 
-test('L2: factory rejects missing or non-executable controlled runtime assets', () => {
+test('parity: factory requires only the family MCP entrypoint, never the sandbox wrapper', () => {
   const root = mkdtempSync(join(tmpdir(), 'qoder-l2-assets-'));
   const auth = makeAuthSource(root, 'token-A');
   const warnings = [];
@@ -155,27 +155,27 @@ test('L2: factory rejects missing or non-executable controlled runtime assets', 
     config: { defaultModel: 'Auto', clientId: 'qoder' },
     dataRoot: join(root, 'missing-data'),
     authSourceDir: auth,
-    memoryMcpServerPath: join(root, 'missing-memory.js'),
-    shellSandboxWrapperPath: join(root, 'missing-wrapper'),
+    mcpServerPath: join(root, 'missing-memory.js'),
     log: { warn: (message) => warnings.push(message) },
     modelResolver: () => 'Auto',
   });
-  assert.equal(missing, null);
-  assert.ok(warnings.some((message) => message.includes('runtime sandbox asset unavailable')));
+  assert.equal(missing, null, 'missing family MCP dist must fail closed (no half member)');
+  assert.ok(warnings.some((message) => message.includes('family MCP entrypoint unavailable')));
 
   const assets = writeControlledRuntimeAssets(root);
   chmodSync(assets.wrapperPath, 0o600);
-  const nonExecutable = createQoderAgentService({
+  const full = createQoderAgentService({
     catId: 'cat_qoder_s2',
     config: { defaultModel: 'Auto', clientId: 'qoder' },
-    dataRoot: join(root, 'nonexec-data'),
+    dataRoot: join(root, 'full-data'),
     authSourceDir: auth,
-    memoryMcpServerPath: assets.memoryPath,
-    shellSandboxWrapperPath: assets.wrapperPath,
+    mcpServerPath: assets.memoryPath,
     log: { warn: (message) => warnings.push(message) },
     modelResolver: () => 'Auto',
   });
-  assert.equal(nonExecutable, null);
+  assert.ok(full, 'a non-executable sandbox wrapper is irrelevant to the ordinary member surface');
+  assert.equal(full.config.toolAccess, 'full');
+  assert.equal(full.config.mcpServerPath, assets.memoryPath);
   rmSync(root, { recursive: true, force: true });
 });
 

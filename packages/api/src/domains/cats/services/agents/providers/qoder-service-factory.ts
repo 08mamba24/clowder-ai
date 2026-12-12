@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import type { CatConfig, CatId } from '@cat-cafe/shared';
 import { getCatModel } from '../../../../../config/cat-models.js';
 import { qoderDurableConfigRoot, resolveQoderAuthSourceDir } from '../../../../../config/qoder-auth-source.js';
-import { QoderAgentService, validateQoderControlledRuntimePaths } from './QoderAgentService.js';
+import { QoderAgentService, validateQoderFamilyMcpEntrypoint } from './QoderAgentService.js';
 import { ensureQoderRuntimeProfile, type QoderProfileFs } from './qoder-runtime-profile.js';
 
 export interface QoderServiceFactoryInput {
@@ -37,12 +37,8 @@ export interface QoderServiceFactoryInput {
   modelResolver?: (catId: CatId) => string | undefined;
   /** Runtime binary root; defaults to CAT_CAFE_RUNTIME_ROOT, then process.cwd(). */
   binaryRoot?: string;
-  /** Test seam for the split readonly memory MCP entrypoint. */
-  memoryMcpServerPath?: string;
-  /** Test seam for the runtime-owned Qoder shell-prefix sandbox wrapper. */
-  shellSandboxWrapperPath?: string;
-  /** Test seam for macOS Seatbelt. */
-  sandboxBinary?: string;
+  /** Test seam for the compiled family MCP entrypoint (`…/mcp-server/dist/memory.js`). */
+  mcpServerPath?: string;
 }
 
 export function createQoderAgentService(input: QoderServiceFactoryInput): QoderAgentService | null {
@@ -66,15 +62,13 @@ export function createQoderAgentService(input: QoderServiceFactoryInput): QoderA
     return null;
   }
   const binaryRoot = input.binaryRoot ?? (process.env.CAT_CAFE_RUNTIME_ROOT?.trim() || process.cwd());
-  const memoryMcpServerPath =
-    input.memoryMcpServerPath ?? join(binaryRoot, 'packages', 'mcp-server', 'dist', 'memory.js');
-  const shellSandboxWrapperPath =
-    input.shellSandboxWrapperPath ?? join(binaryRoot, 'scripts', 'qoder-shell-sandbox.mjs');
-  const runtimeAssets = validateQoderControlledRuntimePaths({ memoryMcpServerPath, shellSandboxWrapperPath });
-  if (!runtimeAssets.ok) {
-    warn(
-      `[qoder-factory] controlled runtime assets invalid: ${runtimeAssets.reason}. Cat not registered (fail closed).`,
-    );
+  const mcpServerPath = input.mcpServerPath ?? join(binaryRoot, 'packages', 'mcp-server', 'dist', 'memory.js');
+  // Full mode mounts the ordinary family MCP surface, so the only required
+  // runtime asset is the compiled MCP dist entrypoint. Missing dist → no family
+  // collaboration tools at all: fail closed instead of starting a half member.
+  const familyMcp = validateQoderFamilyMcpEntrypoint(mcpServerPath);
+  if (!familyMcp.ok) {
+    warn(`[qoder-factory] family MCP runtime asset invalid: ${familyMcp.reason}. Cat not registered (fail closed).`);
     return null;
   }
   // P2 硬验收：构造期 ensure（custody + seed/swap + realpath containment 断言）
@@ -97,13 +91,15 @@ export function createQoderAgentService(input: QoderServiceFactoryInput): QoderA
     catId,
     profileDir: resolved.profileDir,
     model,
-    toolAccess: 'controlled',
-    memoryMcpServerPath,
+    // Ordinary member surface (2026-12-12 operator decision): no controlled
+    // sandbox, no readonly MCP mount. The profile/config-dir remains per-cat so
+    // the model account stays isolated, exactly like every other CLI member.
+    toolAccess: 'full',
+    mcpServerPath,
+    mcpSupport: config.mcpSupport !== false,
     runtimeRoot: binaryRoot,
-    shellSandboxWrapperPath,
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(contextWindow != null ? { contextWindow } : {}),
-    ...(input.sandboxBinary ? { sandboxBinary: input.sandboxBinary } : {}),
   });
 }
 
@@ -122,9 +118,7 @@ export interface RegisterQoderAgentServiceInput {
   log?: { warn: (msg: string) => void };
   fs?: QoderProfileFs;
   modelResolver?: (catId: CatId) => string | undefined;
-  memoryMcpServerPath?: string;
-  shellSandboxWrapperPath?: string;
-  sandboxBinary?: string;
+  mcpServerPath?: string;
 }
 
 export type RegisterQoderAgentServiceResult = { ok: true; service: QoderAgentService } | { ok: false; reason: string };
@@ -147,9 +141,7 @@ export function registerQoderAgentService(input: RegisterQoderAgentServiceInput)
     authSourceDir: auth.authSourceDir,
     log: { warn },
     binaryRoot: process.env.CAT_CAFE_RUNTIME_ROOT?.trim() || input.projectRoot,
-    ...(input.memoryMcpServerPath ? { memoryMcpServerPath: input.memoryMcpServerPath } : {}),
-    ...(input.shellSandboxWrapperPath ? { shellSandboxWrapperPath: input.shellSandboxWrapperPath } : {}),
-    ...(input.sandboxBinary ? { sandboxBinary: input.sandboxBinary } : {}),
+    ...(input.mcpServerPath ? { mcpServerPath: input.mcpServerPath } : {}),
     ...(input.fs ? { fs: input.fs } : {}),
     ...(input.modelResolver ? { modelResolver: input.modelResolver } : {}),
   });

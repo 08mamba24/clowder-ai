@@ -1,6 +1,6 @@
 /** Shared ZCode ACP adapter types and native protocol helpers. */
 
-import { chmodSync, mkdirSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, statSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -223,14 +223,50 @@ export function resolveZcodeIsolatedHome(env: NodeJS.ProcessEnv = process.env): 
   return join(root, 'zcode', 'app-server-home');
 }
 
-export function ensureZcodeIsolatedHome(home: string): string {
+export function ensureZcodeIsolatedHome(home: string, parent: NodeJS.ProcessEnv = process.env): string {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   try {
     chmodSync(home, 0o700);
   } catch {
     /* best-effort on platforms that ignore mode */
   }
+  linkZcodeHostToolState(home, parent);
   return home;
+}
+
+/**
+ * The isolated HOME owns ZCode's own model/session data, but the ordinary tool
+ * environment still needs the host's credential state. On macOS, gh reads its
+ * OAuth token from the login keychain, which `security` resolves through
+ * `$HOME/Library` — an isolated HOME therefore makes `gh` report "token
+ * invalid" even with the host GH_CONFIG_DIR. Link only the Keychains directory
+ * (not HOME, not ~/.zcode) so gh/git-push behave like every other member while
+ * ZCode keeps writing its own profile/data into the isolated tree.
+ */
+export function linkZcodeHostToolState(isolatedHome: string, parent: NodeJS.ProcessEnv = process.env): void {
+  if (process.platform !== 'darwin') return;
+  const hostHome = parent.HOME?.trim() || homedir();
+  const hostKeychains = join(hostHome, 'Library', 'Keychains');
+  try {
+    if (!statSync(hostKeychains).isDirectory()) return;
+  } catch {
+    return;
+  }
+  const library = join(isolatedHome, 'Library');
+  mkdirSync(library, { recursive: true, mode: 0o700 });
+  const target = join(library, 'Keychains');
+  try {
+    lstatSync(target);
+    return;
+  } catch {
+    // absent → create the link below
+  }
+  try {
+    symlinkSync(hostKeychains, target, 'dir');
+  } catch {
+    // Concurrent first use or a filesystem that refuses links: keep the
+    // app-server bootable; gh will report its honest auth state.
+  }
 }
 
 /**
@@ -248,6 +284,12 @@ export function normalizeZcodeAnthropicBaseUrl(raw: string | undefined): string 
 
 export function zcodeAppServerEnv(parent: NodeJS.ProcessEnv, isolatedHome: string): NodeJS.ProcessEnv {
   const anthropicBaseUrl = normalizeZcodeAnthropicBaseUrl(parent.ANTHROPIC_BASE_URL);
+  // The isolated HOME owns only ZCode's model account/session data. Shell,
+  // file, Git and gh capabilities belong to the ordinary tool environment the
+  // other members use (2026-12-12 parity decision): point git at the host
+  // global config (user identity + `gh auth git-credential`) and gh at the
+  // host auth store instead of rebuilding a credential-free sandbox.
+  const hostHome = parent.HOME?.trim() || homedir();
   return {
     ...parent,
     HOME: isolatedHome,
@@ -266,10 +308,11 @@ export function zcodeAppServerEnv(parent: NodeJS.ProcessEnv, isolatedHome: strin
     ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: undefined,
     ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: undefined,
     ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE: undefined,
-    // Static activation flag for the guarded gh read carrier. The per-attempt
-    // lease itself lives in the isolated-home lease file written by the API;
-    // no GitHub credential ever enters this environment.
-    CAT_CAFE_GH_READ_CARRIER: 'lease',
+    // No read-only gh carrier: the member runs the ordinary guarded gh from
+    // PATH, exactly like every other cat.
+    CAT_CAFE_GH_READ_CARRIER: undefined,
+    GH_CONFIG_DIR: parent.GH_CONFIG_DIR?.trim() || join(hostHome, '.config', 'gh'),
+    GIT_CONFIG_GLOBAL: parent.GIT_CONFIG_GLOBAL?.trim() || join(hostHome, '.gitconfig'),
     ...(anthropicBaseUrl ? { ANTHROPIC_BASE_URL: anthropicBaseUrl } : {}),
   };
 }

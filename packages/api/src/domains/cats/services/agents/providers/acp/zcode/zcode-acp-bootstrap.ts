@@ -20,10 +20,6 @@ export function isZcodeHarnessCommand(command: string): boolean {
   return ZCODE_HARNESS_BASENAMES.has(basenameCommand(command));
 }
 
-export function zcodeOmitsAcpSessionMcp(command: string): boolean {
-  return isZcodeHarnessCommand(command);
-}
-
 export type ZcodeAcpStdioSpawnResult =
   | { ok: true; command: string; args: string[]; env: Record<string, string>; bin: string }
   | { ok: false; error: Error };
@@ -100,7 +96,10 @@ export function prepareZcodeAcpSpawn(input: {
       error: new Error(`ZCode ACP adapter missing at ${adapterPath}. Build the API package first.`),
     };
   }
-  const isolatedHome = ensureZcodeIsolatedHome(resolveZcodeIsolatedHome(input.env ?? process.env));
+  const isolatedHome = ensureZcodeIsolatedHome(
+    resolveZcodeIsolatedHome(input.env ?? process.env),
+    input.env ?? process.env,
+  );
   return {
     ok: true,
     command: process.execPath,
