@@ -17,6 +17,7 @@ const FILE_WRITERS = new Set(vocabulary.fileWriters);
 const COMMANDS = new Set(vocabulary.commands);
 const DELEGATED_TOOLS = new Set(vocabulary.delegatedTools);
 const READERS = new Set(vocabulary.readOnlyComponents);
+const OBSERVED_TOOL_ALIASES = new Map(Object.entries(vocabulary.observedToolAliases));
 const CONTROL_ENTRIES = new Set(['hooks.json', 'mcp_config.json', 'agents', 'plugins', 'skills.json']);
 
 function commandInDirectory(command, cwd) {
@@ -125,7 +126,8 @@ export function decideAgyNativeHookPayload(payload, options = {}) {
   const secretInput = secretTool === name ? args : args.Arguments;
   const secretDenial = nativeSecretDenial({ tool_name: secretTool, tool_input: secretInput, cwd });
   if (secretDenial) return deny(secretDenial);
-  if (options.readOnly && !READERS.has(name)) return deny('read-only invocation');
+  const qualifiedName = OBSERVED_TOOL_ALIASES.get(name) ?? name;
+  if (options.readOnly && !READERS.has(qualifiedName)) return deny('read-only invocation');
   const isControl = (path, directory, profileHome) =>
     controlPath(path, directory, profileHome) || (options.toolHome && controlPath(path, directory, options.toolHome));
 
@@ -166,7 +168,9 @@ export function decideAgyNativeHookPayload(payload, options = {}) {
   } else {
     // Browser, MCP and model-native interactions retain their canonical
     // provider/callback authority. They do not become shell or file commands.
-    return DELEGATED_TOOLS.has(name) ? { decision: 'allow' } : deny(`unknown or unqualified native operation: ${name}`);
+    return DELEGATED_TOOLS.has(qualifiedName)
+      ? { decision: 'allow' }
+      : deny(`unknown or unqualified native operation: ${name}`);
   }
   const projected = { tool_name: toolName, tool_input: toolInput, cwd };
   const verdict = decideNativeHookPayload(projected, options);

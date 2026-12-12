@@ -4,7 +4,7 @@ import type { AgentMessage, MessageMetadata } from '../../../types.js';
 import type { AgyStreamJsonTurn } from '../agy-stream-json-parser.js';
 import { asRecord } from './agy-native-stream-validation.js';
 import { agyNativeToolIdentity, agyNativeToolResultContent } from './agy-native-tool-result.js';
-import { AGY_NATIVE_MCP_TOOLS, AGY_NATIVE_TOOLS } from './agy-native-tools.js';
+import { AGY_NATIVE_MCP_TOOLS, AGY_NATIVE_TOOLS, qualifiedAgyNativeToolName } from './agy-native-tools.js';
 import type { AgyNativeObservedTurn } from './run/agy-native-stream.js';
 
 export { type AgyNativeObservedTurn, observeAgyNativeTurn, readAgyNativeTurn } from './run/agy-native-stream.js';
@@ -48,8 +48,9 @@ function projectToolMessages(catId: CatId, metadata: MessageMetadata, turn: AgyS
 
 /** A missing file is a read observation, not evidence that another tool repaired a failure. */
 function isMissingFileObservation(call: AgyStreamJsonTurn['toolCalls'][number]): boolean {
-  if (call.toolName !== 'view_file' || call.errorMessage === null || call.output) return false;
-  const path = call.parameters.AbsolutePath ?? call.parameters.TargetFile;
+  if (qualifiedAgyNativeToolName(call.toolName) !== 'view_file' || call.errorMessage === null || call.output)
+    return false;
+  const path = call.parameters.AbsolutePath ?? call.parameters.TargetFile ?? call.parameters.Path;
   if (typeof path !== 'string' || !path.trim()) return false;
   // Keep the legacy file-not-found result and the observed 1.2.14 stat failure exact.
   // This diagnostic label never changes tool or carrier success.
@@ -187,7 +188,7 @@ export function projectAgyNativeTurn(
       },
     });
   }
-  const unexpectedTool = turn.toolCalls.find((call) => !tools.has(call.toolName));
+  const unexpectedTool = turn.toolCalls.find((call) => !tools.has(qualifiedAgyNativeToolName(call.toolName)));
   if (turn.finalText) {
     messages.push({ type: 'text', catId, content: turn.finalText, metadata, timestamp: Date.now() });
   }
