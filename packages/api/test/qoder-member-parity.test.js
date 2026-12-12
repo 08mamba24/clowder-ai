@@ -203,7 +203,11 @@ test('parity: full argv exposes the complete built-in tool set and bypasses prom
   assert.ok(args.includes('--strict-mcp-config'));
   const names = args.flatMap((arg, index) => (arg === '--allowed-mcp-server-names' ? [args[index + 1]] : []));
   assert.deepEqual(names, ['cat-cafe-collab', 'cat-cafe-memory']);
-  assert.ok(!args.includes('--setting-sources'), 'no extra settings-source narrowing for the ordinary member surface');
+  assert.equal(
+    args[args.indexOf('--setting-sources') + 1],
+    'user',
+    'project/local settings must not load: a repo .qoder hook runs before the init gate',
+  );
 });
 
 test('parity: init gate accepts the real full surface and still fails closed on downgrades', () => {
@@ -212,6 +216,7 @@ test('parity: init gate accepts the real full surface and still fails closed on 
     mcpServerNames: ['cat-cafe-collab', 'cat-cafe-memory'],
     toolsMode: 'required',
     permissionMode: 'bypassPermissions',
+    requiredMcpServerNames: ['cat-cafe-collab', 'cat-cafe-memory'],
   };
   const init = {
     type: 'system',
@@ -229,6 +234,7 @@ test('parity: init gate accepts the real full surface and still fails closed on 
       'Agent',
       'CronCreate',
       'mcp__cat-cafe-collab__post_message',
+      'mcp__cat-cafe-memory__cat_cafe_search_evidence',
     ],
     mcp_servers: [
       { name: 'cat-cafe-collab', status: 'connected' },
@@ -244,6 +250,24 @@ test('parity: init gate accepts the real full surface and still fails closed on 
   assert.equal(qoderInitGate(extraServer, 'Auto', expectation).ok, false, 'unexpected MCP servers stay fail-closed');
   const drift = { ...init, model: 'Auto2' };
   assert.equal(qoderInitGate(drift, 'Auto', expectation).ok, false, 'model exact-match provenance is unchanged');
+  // Connected is not enough: a server whose tools/list is empty still reports
+  // `connected`, so the gate must inspect the actual tool surface.
+  const emptyTools = {
+    ...init,
+    tools: init.tools.filter((tool) => !tool.startsWith('mcp__cat-cafe-memory__')),
+  };
+  const noMemoryTools = qoderInitGate(emptyTools, 'Auto', expectation);
+  assert.equal(noMemoryTools.ok, false, 'a connected family server with zero tools must fail closed');
+  assert.match(noMemoryTools.reason, /exposes no tools/);
+  // Explicitly disabled family MCP: no required server, gate stays green.
+  const disabled = qoderInitGate({ ...init, tools: [...QODER_BASIC_TOOLS], mcp_servers: [] }, 'Auto', {
+    tools: QODER_BASIC_TOOLS,
+    mcpServerNames: [],
+    toolsMode: 'required',
+    permissionMode: 'bypassPermissions',
+    requiredMcpServerNames: [],
+  });
+  assert.equal(disabled.ok, true, 'an explicit MCP off member must not be forced to expose family tools');
 });
 
 test('parity: full env keeps the host HOME/PATH and never injects sandbox wiring', () => {
@@ -282,6 +306,7 @@ test('parity: full invoke mounts the family MCP surface and spawns without the s
   let seenEnv;
   let mcpConfigPath;
   let mcpConfig;
+  let prepared;
   try {
     const svc = service({
       mcpServerPath,
@@ -296,6 +321,9 @@ test('parity: full invoke mounts the family MCP surface and spawns without the s
     });
     const out = await runInvoke(svc, 'list the repository', {
       workingDirectory: workspace,
+      beforeProviderLaunch: async (request) => {
+        prepared = request;
+      },
       callbackEnv: {
         CAT_CAFE_API_URL: 'http://127.0.0.1:3004',
         CAT_CAFE_INVOCATION_ID: 'inv-parity',
@@ -326,6 +354,66 @@ test('parity: full invoke mounts the family MCP surface and spawns without the s
     assert.equal(seenEnv.CAT_CAFE_QODER_WORKSPACE_POLICY, undefined, 'no Seatbelt workspace policy');
     assert.equal(seenEnv.QODERCN_CONFIG_DIR, '/p', 'per-cat model profile still isolated');
     assert.equal(existsSync(mcpConfigPath), false, 'invocation-scoped MCP config is removed after the run');
+    assert.ok(prepared, 'the recorder saw the prepared request');
+    assert.equal(
+      prepared.runtime.toolExecutionPolicy,
+      undefined,
+      'ordinary member runs omit the policy like Claude/Codex, not workspace_write',
+    );
+  } finally {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parity: explicit MCP off still runs the full built-in surface and skips family requirements', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'qoder-explicit-off-'));
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace, { recursive: true });
+  const { mcpServerPath } = writeFamilyMcpDist(root);
+  const savedEnv = {
+    CAT_CAFE_CONFIG_ROOT: process.env.CAT_CAFE_CONFIG_ROOT,
+    CAT_CAFE_RUNTIME_ROOT: process.env.CAT_CAFE_RUNTIME_ROOT,
+    CAT_CAFE_WORKSPACE_ROOT: process.env.CAT_CAFE_WORKSPACE_ROOT,
+  };
+  delete process.env.CAT_CAFE_CONFIG_ROOT;
+  delete process.env.CAT_CAFE_RUNTIME_ROOT;
+  delete process.env.CAT_CAFE_WORKSPACE_ROOT;
+  let seenArgs;
+  let mcpConfig;
+  try {
+    const svc = service({
+      mcpServerPath,
+      mcpSupport: false,
+      spawnFn: (_command, args) => {
+        seenArgs = args;
+        const configPath = args[args.indexOf('--mcp-config') + 1];
+        mcpConfig = JSON.parse(readFileSync(configPath, 'utf8'));
+        return fakeChild(fullFixture([]));
+      },
+    });
+    const out = await runInvoke(svc, 'list the repository', {
+      workingDirectory: workspace,
+      callbackEnv: {
+        CAT_CAFE_API_URL: 'http://127.0.0.1:3004',
+        CAT_CAFE_INVOCATION_ID: 'inv-parity-off',
+        CAT_CAFE_CALLBACK_TOKEN: 'secret-token',
+        CAT_CAFE_USER_ID: 'user-parity',
+        CAT_CAFE_CAT_ID: CAT,
+        CAT_CAFE_THREAD_ID: 'thread-parity',
+      },
+    });
+    assert.ok(
+      out.some((message) => message.type === 'done'),
+      JSON.stringify(out),
+    );
+    assert.equal(mcpConfig.mcpServers && Object.keys(mcpConfig.mcpServers).length, 0);
+    assert.ok(!seenArgs.includes('--allowed-mcp-server-names'), 'no family server is forced onto an opted-out member');
+    assert.ok(seenArgs.includes('--dangerously-skip-permissions'), 'MCP off must not narrow the ordinary tool surface');
+    assert.equal(seenArgs[seenArgs.indexOf('--setting-sources') + 1], 'user');
   } finally {
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];

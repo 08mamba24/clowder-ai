@@ -41,6 +41,27 @@ export interface QoderServiceFactoryInput {
   mcpServerPath?: string;
 }
 
+export type QoderFamilyMcpState = 'enabled' | 'disabled_explicit' | 'legacy_controlled';
+
+/**
+ * Upgrade check for existing members (2026-12-12 parity change).
+ *
+ * Before parity Qoder ran the controlled surface and `mcpSupport=false` was the
+ * seeded template value; that path still mounted the readonly memory MCP, so the
+ * flag never acted as an off switch. After parity the same value means "no
+ * family MCP at all". Broadly refusing `false` would override a real user
+ * choice, and broadly accepting it would silently strip existing 银线 of every
+ * family tool. Hub writes `mcpSupportExplicit: true` when a human actually
+ * updates the switch, so a false value without that provenance is the legacy
+ * controlled seed and must not be treated as an explicit opt-out.
+ */
+export function resolveQoderFamilyMcpState(
+  config: Pick<CatConfig, 'mcpSupport'> & { mcpSupportExplicit?: boolean },
+): QoderFamilyMcpState {
+  if (config.mcpSupport !== false) return 'enabled';
+  return config.mcpSupportExplicit === true ? 'disabled_explicit' : 'legacy_controlled';
+}
+
 export function createQoderAgentService(input: QoderServiceFactoryInput): QoderAgentService | null {
   const { catId, config } = input;
   const warn = input.log?.warn?.bind(input.log) ?? (() => {});
@@ -58,6 +79,20 @@ export function createQoderAgentService(input: QoderServiceFactoryInput): QoderA
   if (!model) {
     warn(
       `[qoder-factory] cat "${catId}" has no effective model (CAT_${String(catId).toUpperCase()}_MODEL / config) — P1-D requires an exact model. Cat not registered (fail closed).`,
+    );
+    return null;
+  }
+  // Existing-member upgrade check: a stored false without explicit Hub
+  // provenance is the pre-parity controlled seed, not a user opt-out. Registering
+  // it would silently remove every family tool; fail closed with an actionable
+  // activation step instead (enable Clowder AI tools in Hub, read back /api/cats).
+  const familyMcpState = resolveQoderFamilyMcpState(config);
+  if (familyMcpState === 'legacy_controlled') {
+    warn(
+      `[qoder-factory] cat "${catId}" carries the legacy controlled mcpSupport=false (no explicit Hub decision). ` +
+        'Enabling Clowder AI tools for this member in Hub → Members and reading back /api/cats is required before restart; ' +
+        'if the member should stay without family MCP, save the switch off once so the explicit choice is recorded. ' +
+        'Cat not registered (fail closed: refusing to silently drop family tools).',
     );
     return null;
   }
@@ -96,7 +131,7 @@ export function createQoderAgentService(input: QoderServiceFactoryInput): QoderA
     // the model account stays isolated, exactly like every other CLI member.
     toolAccess: 'full',
     mcpServerPath,
-    mcpSupport: config.mcpSupport !== false,
+    mcpSupport: familyMcpState === 'enabled',
     runtimeRoot: binaryRoot,
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(contextWindow != null ? { contextWindow } : {}),

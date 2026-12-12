@@ -295,6 +295,13 @@ export function buildQoderArgs(input: {
     // family MCP servers every other CLI cat receives, and the same yolo
     // permission behavior. `qodercn` treats `--tools default` as "all built-in
     // tools"; a later release adding a tool must not fail the invocation.
+    //
+    // Keep `--setting-sources user` in full mode. Without it qodercn also loads
+    // project/local settings, so a repository `.qoder/settings.json` SessionStart
+    // hook runs *before* the init gate sees the session (fixtures/qoder
+    // hook-red proves the marker fires pre-init). Restricting settings to `user`
+    // reads only the audited per-cat runtime profile; it does not narrow the
+    // built-in tools, Git/gh or the explicit `--mcp-config` family surface.
     args.push(
       '--tools',
       'default',
@@ -302,6 +309,8 @@ export function buildQoderArgs(input: {
       '--mcp-config',
       input.mcpConfigPath,
       '--strict-mcp-config',
+      '--setting-sources',
+      'user',
     );
     for (const name of input.mcpServerNames ?? []) args.push('--allowed-mcp-server-names', name);
     return args;
@@ -474,6 +483,20 @@ export function qoderInitGate(
   }
   if (!exactStringSet(mcpNames, expected.mcpServerNames)) {
     return { ok: false, reason: describeSetMismatch('mcp server set', mcpNames, expected.mcpServerNames) };
+  }
+  // `connected` alone is not availability: a server whose tools/list is empty
+  // still reports connected in the init event. For every enabled family
+  // capability we require at least one concrete tool in the same init surface,
+  // so a half-mounted member fails here instead of running with no collaboration
+  // tools. An explicitly disabled member has no required servers and is untouched.
+  for (const name of expected.requiredMcpServerNames ?? []) {
+    const prefix = `mcp__${name}__`;
+    if (!reportedTools.some((tool) => typeof tool === 'string' && tool.startsWith(prefix))) {
+      return {
+        ok: false,
+        reason: `mcp server ${name} reports connected but exposes no tools (family capability unavailable)`,
+      };
+    }
   }
   // P1④ 精确匹配（大小写敏感）。L1 夹具实测：未认证 CLI 回报小写 auto（auth-error），
   // 静默回落回报 Auto（silent-model-fallback）——任何与请求值不同的字符串（含大小写
@@ -1161,6 +1184,16 @@ export class QoderAgentService implements AgentService {
           yield this.error(`qoder invoke rejected: family MCP config unavailable: ${String(err)}`);
           return;
         }
+        // Enabled family MCP must actually materialize a cat-cafe capability;
+        // an empty resolver result would spawn a member with no collaboration
+        // surface and the init gate would have nothing to require.
+        if (
+          this.config.mcpSupport !== false &&
+          !fullRuntime.mcpServerNames.some((name) => name.startsWith('cat-cafe-'))
+        ) {
+          yield this.error('qoder invoke rejected: family MCP is enabled but no cat-cafe server was materialized');
+          return;
+        }
       }
       const expectedInit: QoderInitExpectation =
         toolAccess === 'disabled'
@@ -1226,7 +1259,15 @@ export class QoderAgentService implements AgentService {
             // 未配置则整键省略——「设备未设置」与「设置成某值」在档案里可区分。
             ...(reasoningEffort ? { reasoningEffort } : {}),
             ...(contextWindow != null ? { contextWindowTokens: contextWindow } : {}),
-            toolExecutionPolicy: toolAccess === 'disabled' ? 'read_only' : 'workspace_write',
+            // `full` is the ordinary member surface: every other provider omits
+            // this field for normal runs and only records `read_only`. The
+            // controlled fixture mode keeps `workspace_write` because its
+            // Seatbelt policy really is workspace-scoped.
+            ...(toolAccess === 'disabled'
+              ? { toolExecutionPolicy: 'read_only' as const }
+              : toolAccess === 'controlled'
+                ? { toolExecutionPolicy: 'workspace_write' as const }
+                : {}),
           },
           tools: {
             finalSurface: 'declared_only',

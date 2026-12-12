@@ -1,8 +1,18 @@
 /** Shared ZCode ACP adapter types and native protocol helpers. */
 
-import { chmodSync, lstatSync, mkdirSync, statSync, symlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 export type JsonRpc = {
   jsonrpc?: string;
@@ -234,35 +244,125 @@ export function ensureZcodeIsolatedHome(home: string, parent: NodeJS.ProcessEnv 
   return home;
 }
 
+function hostHomeDir(parent: NodeJS.ProcessEnv): string {
+  return parent.HOME?.trim() || homedir();
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Host gh config lookup. An explicit `GH_CONFIG_DIR` wins; otherwise follow the
+ * host's own candidates (custom XDG first, then the conventional and macOS
+ * defaults) so a member with an isolated HOME still sees the same gh auth store
+ * as its ordinary shell. Pointing `GH_CONFIG_DIR` at an existing custom XDG
+ * directory also makes gh use it even when gh itself would ignore XDG.
+ */
+export function resolveZcodeHostGhConfigDir(parent: NodeJS.ProcessEnv = process.env): string {
+  const explicit = parent.GH_CONFIG_DIR?.trim();
+  if (explicit) return explicit;
+  const hostHome = hostHomeDir(parent);
+  const hostXdg = parent.XDG_CONFIG_HOME?.trim() || join(hostHome, '.config');
+  const candidates = [
+    join(hostXdg, 'gh'),
+    join(hostHome, '.config', 'gh'),
+    join(hostHome, 'Library', 'Application Support', 'gh'),
+  ];
+  return candidates.find(isDirectory) ?? join(hostHome, '.config', 'gh');
+}
+
+function quoteGitConfigPath(path: string): string {
+  return `"${path.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+}
+
+/**
+ * Host git global lookup with git's own semantics: `$XDG_CONFIG_HOME/git/config`
+ * and `~/.gitconfig` are both global sources (XDG first, home last). An explicit
+ * `GIT_CONFIG_GLOBAL` wins. If both host files exist, generate a tiny include
+ * file inside the isolated home and point `GIT_CONFIG_GLOBAL` at it, so both
+ * keep their original precedence instead of dropping a custom-XDG config.
+ */
+export function resolveZcodeHostGitGlobalConfig(
+  parent: NodeJS.ProcessEnv = process.env,
+  isolatedHome: string = resolveZcodeIsolatedHome(parent),
+): string {
+  const explicit = parent.GIT_CONFIG_GLOBAL?.trim();
+  if (explicit) return explicit;
+  const hostHome = hostHomeDir(parent);
+  const hostXdg = parent.XDG_CONFIG_HOME?.trim() || join(hostHome, '.config');
+  const xdgConfig = join(hostXdg, 'git', 'config');
+  const homeConfig = join(hostHome, '.gitconfig');
+  const xdgExists = existsSync(xdgConfig);
+  const homeExists = existsSync(homeConfig);
+  if (xdgExists && !homeExists) return xdgConfig;
+  if (!xdgExists || !homeExists) return homeConfig;
+  const includePath = join(isolatedHome, '.host-gitconfig');
+  const body =
+    '[include]\n' + `\tpath = ${quoteGitConfigPath(xdgConfig)}\n` + `\tpath = ${quoteGitConfigPath(homeConfig)}\n`;
+  writeFileSync(includePath, body, { encoding: 'utf8', mode: 0o600 });
+  return includePath;
+}
+
 /**
  * The isolated HOME owns ZCode's own model/session data, but the ordinary tool
  * environment still needs the host's credential state. On macOS, gh reads its
  * OAuth token from the login keychain, which `security` resolves through
  * `$HOME/Library` — an isolated HOME therefore makes `gh` report "token
- * invalid" even with the host GH_CONFIG_DIR. Link only the Keychains directory
- * (not HOME, not ~/.zcode) so gh/git-push behave like every other member while
- * ZCode keeps writing its own profile/data into the isolated tree.
+ * invalid" even with the host GH_CONFIG_DIR. Share only the default login
+ * keychain file (not the whole Keychains store, not HOME, not ~/.zcode) so
+ * gh/git-push behave like every other member while ZCode keeps writing its own
+ * profile/data into the isolated tree.
  */
-export function linkZcodeHostToolState(isolatedHome: string, parent: NodeJS.ProcessEnv = process.env): void {
-  if (process.platform !== 'darwin') return;
-  const hostHome = parent.HOME?.trim() || homedir();
-  const hostKeychains = join(hostHome, 'Library', 'Keychains');
+export function linkZcodeHostToolState(
+  isolatedHome: string,
+  parent: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform !== 'darwin') return;
+  const hostKeychains = join(hostHomeDir(parent), 'Library', 'Keychains');
+  const hostLogin = join(hostKeychains, 'login.keychain-db');
   try {
-    if (!statSync(hostKeychains).isDirectory()) return;
+    if (!statSync(hostLogin).isFile()) return;
   } catch {
     return;
   }
-  const library = join(isolatedHome, 'Library');
-  mkdirSync(library, { recursive: true, mode: 0o700 });
-  const target = join(library, 'Keychains');
+  const keychainsDir = join(isolatedHome, 'Library', 'Keychains');
+  // Migrate the previous whole-directory link to a real directory. The old
+  // implementation also returned early whenever the target already existed,
+  // silently skipping a real directory; creating the narrow link inside it is
+  // safe and idempotent. A foreign symlink or non-directory is never written
+  // through: fail soft so the app-server still boots and gh reports honestly.
   try {
-    lstatSync(target);
+    const entry = lstatSync(keychainsDir);
+    if (entry.isSymbolicLink()) {
+      const target = readlinkSync(keychainsDir);
+      if (resolve(dirname(keychainsDir), target) !== resolve(hostKeychains)) return;
+      unlinkSync(keychainsDir);
+    } else if (!entry.isDirectory()) {
+      return;
+    }
+  } catch {
+    // absent → created below
+  }
+  try {
+    mkdirSync(keychainsDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return;
+  }
+  const loginLink = join(keychainsDir, 'login.keychain-db');
+  try {
+    lstatSync(loginLink);
     return;
   } catch {
     // absent → create the link below
   }
   try {
-    symlinkSync(hostKeychains, target, 'dir');
+    symlinkSync(hostLogin, loginLink, 'file');
   } catch {
     // Concurrent first use or a filesystem that refuses links: keep the
     // app-server bootable; gh will report its honest auth state.
@@ -288,8 +388,8 @@ export function zcodeAppServerEnv(parent: NodeJS.ProcessEnv, isolatedHome: strin
   // file, Git and gh capabilities belong to the ordinary tool environment the
   // other members use (2026-12-12 parity decision): point git at the host
   // global config (user identity + `gh auth git-credential`) and gh at the
-  // host auth store instead of rebuilding a credential-free sandbox.
-  const hostHome = parent.HOME?.trim() || homedir();
+  // host auth store instead of rebuilding a credential-free sandbox. The
+  // resolvers keep the host's custom XDG locations, not just ~/.gitconfig.
   return {
     ...parent,
     HOME: isolatedHome,
@@ -311,8 +411,8 @@ export function zcodeAppServerEnv(parent: NodeJS.ProcessEnv, isolatedHome: strin
     // No read-only gh carrier: the member runs the ordinary guarded gh from
     // PATH, exactly like every other cat.
     CAT_CAFE_GH_READ_CARRIER: undefined,
-    GH_CONFIG_DIR: parent.GH_CONFIG_DIR?.trim() || join(hostHome, '.config', 'gh'),
-    GIT_CONFIG_GLOBAL: parent.GIT_CONFIG_GLOBAL?.trim() || join(hostHome, '.gitconfig'),
+    GH_CONFIG_DIR: resolveZcodeHostGhConfigDir(parent),
+    GIT_CONFIG_GLOBAL: resolveZcodeHostGitGlobalConfig(parent, isolatedHome),
     ...(anthropicBaseUrl ? { ANTHROPIC_BASE_URL: anthropicBaseUrl } : {}),
   };
 }

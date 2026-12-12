@@ -8,7 +8,19 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -18,29 +30,152 @@ const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(here, '..', '..', '..', '..');
 const DIST = join(here, '..', '..', 'dist', 'domains', 'cats', 'services', 'agents', 'providers');
 
-const { zcodeAppServerEnv } = await import(join(DIST, 'acp', 'zcode', 'zcode-acp-protocol.js'));
+const { linkZcodeHostToolState, resolveZcodeHostGhConfigDir, resolveZcodeHostGitGlobalConfig, zcodeAppServerEnv } =
+  await import(join(DIST, 'acp', 'zcode', 'zcode-acp-protocol.js'));
 const { toZcodeNativeMcpServers } = await import(join(DIST, 'acp', 'zcode', 'zcode-acp-mcp.js'));
 const { AcpAgentService } = await import(join(DIST, 'acp', 'AcpAgentService.js'));
 
 test('parity: ZCode keeps host gh/git state and no longer activates the read-only gh carrier', () => {
+  const hostHome = mkdtempSync(join(tmpdir(), 'zcode-host-home-'));
   const parent = {
     PATH: '/opt/homebrew/bin:/usr/bin:/bin',
-    HOME: '/Users/operator',
+    HOME: hostHome,
     CAT_CAFE_GH_READ_CARRIER: 'lease',
   };
-  const env = zcodeAppServerEnv(parent, '/tmp/isolated-home');
-  assert.equal(env.HOME, '/tmp/isolated-home', 'model account/session data stays isolated');
-  assert.equal(env.CAT_CAFE_GH_READ_CARRIER, undefined, 'guarded gh must delegate to the real gh, like every member');
-  assert.equal(env.GH_CONFIG_DIR, '/Users/operator/.config/gh', 'gh reads the host auth store');
-  assert.equal(env.GIT_CONFIG_GLOBAL, '/Users/operator/.gitconfig', 'git reads host identity + gh credential helper');
-  assert.equal(env.PATH, parent.PATH, 'the ordinary tool PATH (guarded gh included) is untouched');
+  try {
+    const env = zcodeAppServerEnv(parent, '/tmp/isolated-home');
+    assert.equal(env.HOME, '/tmp/isolated-home', 'model account/session data stays isolated');
+    assert.equal(env.CAT_CAFE_GH_READ_CARRIER, undefined, 'guarded gh must delegate to the real gh, like every member');
+    assert.equal(env.GH_CONFIG_DIR, join(hostHome, '.config', 'gh'), 'gh reads the host auth store');
+    assert.equal(env.GIT_CONFIG_GLOBAL, join(hostHome, '.gitconfig'), 'git reads host identity + gh credential helper');
+    assert.equal(env.PATH, parent.PATH, 'the ordinary tool PATH (guarded gh included) is untouched');
 
-  const explicit = zcodeAppServerEnv(
-    { HOME: '/Users/operator', GH_CONFIG_DIR: '/custom/gh', GIT_CONFIG_GLOBAL: '/custom/gitconfig' },
-    '/tmp/isolated-home',
-  );
-  assert.equal(explicit.GH_CONFIG_DIR, '/custom/gh');
-  assert.equal(explicit.GIT_CONFIG_GLOBAL, '/custom/gitconfig');
+    const explicit = zcodeAppServerEnv(
+      { HOME: hostHome, GH_CONFIG_DIR: '/custom/gh', GIT_CONFIG_GLOBAL: '/custom/gitconfig' },
+      '/tmp/isolated-home',
+    );
+    assert.equal(explicit.GH_CONFIG_DIR, '/custom/gh');
+    assert.equal(explicit.GIT_CONFIG_GLOBAL, '/custom/gitconfig');
+  } finally {
+    rmSync(hostHome, { recursive: true, force: true });
+  }
+});
+
+test('parity: git/gh follow a custom host XDG instead of silently reading only ~/.config', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-custom-xdg-'));
+  const hostHome = join(root, 'host');
+  const hostXdg = join(root, 'host-xdg');
+  const isolated = join(root, 'isolated');
+  mkdirSync(join(hostXdg, 'git'), { recursive: true });
+  mkdirSync(join(hostXdg, 'gh'), { recursive: true });
+  mkdirSync(isolated, { recursive: true });
+  writeFileSync(join(hostXdg, 'git', 'config'), '[user]\n\tname = XDG User\n');
+  writeFileSync(join(hostXdg, 'gh', 'config.yml'), 'editor: xdg\n');
+  try {
+    const parent = { HOME: hostHome, XDG_CONFIG_HOME: hostXdg };
+    assert.equal(resolveZcodeHostGhConfigDir(parent), join(hostXdg, 'gh'));
+    assert.equal(resolveZcodeHostGitGlobalConfig(parent, isolated), join(hostXdg, 'git', 'config'));
+
+    const env = zcodeAppServerEnv(parent, isolated);
+    assert.equal(env.GH_CONFIG_DIR, join(hostXdg, 'gh'));
+    assert.equal(env.GIT_CONFIG_GLOBAL, join(hostXdg, 'git', 'config'));
+    assert.equal(env.XDG_CONFIG_HOME, join(isolated, '.config'), 'ZCode data stays in the isolated home');
+    const git = spawnSync('git', ['config', '--get', 'user.name'], { env, encoding: 'utf8' });
+    assert.equal(git.status, 0, git.stderr);
+    assert.equal(git.stdout.trim(), 'XDG User', 'the real git tool resolves the host custom-XDG identity');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parity: both host git globals are preserved (XDG first, ~/.gitconfig last)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-git-both-'));
+  const hostHome = join(root, 'host');
+  const hostXdg = join(root, 'host-xdg');
+  const isolated = join(root, 'isolated');
+  mkdirSync(join(hostXdg, 'git'), { recursive: true });
+  mkdirSync(hostHome, { recursive: true });
+  mkdirSync(isolated, { recursive: true });
+  writeFileSync(join(hostXdg, 'git', 'config'), '[user]\n\tname = XDG User\n\temail = xdg@example.invalid\n');
+  writeFileSync(join(hostHome, '.gitconfig'), '[user]\n\tname = Home User\n');
+  try {
+    const parent = { HOME: hostHome, XDG_CONFIG_HOME: hostXdg };
+    const globalConfig = resolveZcodeHostGitGlobalConfig(parent, isolated);
+    assert.equal(globalConfig, join(isolated, '.host-gitconfig'), 'a generated include file keeps both sources');
+    const body = readFileSync(globalConfig, 'utf8');
+    assert.match(body, /include/);
+    assert.ok(body.includes(join(hostXdg, 'git', 'config')));
+    assert.ok(body.includes(join(hostHome, '.gitconfig')));
+
+    const env = zcodeAppServerEnv(parent, isolated);
+    const git = spawnSync('git', ['config', '--get', 'user.name'], { env, encoding: 'utf8' });
+    assert.equal(git.status, 0, git.stderr);
+    assert.equal(git.stdout.trim(), 'Home User', '~/.gitconfig keeps git’s normal last-wins precedence');
+    const email = spawnSync('git', ['config', '--get', 'user.email'], { env, encoding: 'utf8' });
+    assert.equal(email.status, 0, email.stderr);
+    assert.equal(email.stdout.trim(), 'xdg@example.invalid', 'the custom-XDG file is not dropped');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('parity: only the login keychain is shared; existing dirs and the old whole-dir link are handled', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zcode-keychain-'));
+  const hostHome = join(root, 'host');
+  const hostKeychains = join(hostHome, 'Library', 'Keychains');
+  mkdirSync(hostKeychains, { recursive: true });
+  writeFileSync(join(hostKeychains, 'login.keychain-db'), 'fake-keychain');
+  writeFileSync(join(hostKeychains, 'metadata.keychain-db'), 'fake-metadata');
+  const parent = { HOME: hostHome };
+  try {
+    // Case 1: fresh isolated home gets a narrow file link, not a whole-dir link.
+    const fresh = join(root, 'fresh');
+    mkdirSync(fresh, { recursive: true });
+    linkZcodeHostToolState(fresh, parent, 'darwin');
+    const keychainsDir = join(fresh, 'Library', 'Keychains');
+    assert.ok(lstatSync(keychainsDir).isDirectory(), 'Keychains is a real directory, not a whole-store symlink');
+    const loginLink = join(keychainsDir, 'login.keychain-db');
+    assert.ok(lstatSync(loginLink).isSymbolicLink());
+    assert.equal(realpathSync(loginLink), realpathSync(join(hostKeychains, 'login.keychain-db')));
+    assert.equal(existsSync(join(keychainsDir, 'metadata.keychain-db')), false, 'other keychains stay private');
+
+    // Case 2: a pre-existing real Keychains directory is no longer skipped.
+    const existing = join(root, 'existing');
+    mkdirSync(join(existing, 'Library', 'Keychains'), { recursive: true });
+    linkZcodeHostToolState(existing, parent, 'darwin');
+    assert.ok(lstatSync(join(existing, 'Library', 'Keychains', 'login.keychain-db')).isSymbolicLink());
+
+    // Case 3: the previous whole-directory link is migrated, not kept forever.
+    const legacy = join(root, 'legacy');
+    mkdirSync(join(legacy, 'Library'), { recursive: true });
+    symlinkSync(hostKeychains, join(legacy, 'Library', 'Keychains'), 'dir');
+    linkZcodeHostToolState(legacy, parent, 'darwin');
+    const migrated = join(legacy, 'Library', 'Keychains');
+    assert.ok(lstatSync(migrated).isDirectory(), 'old whole-dir link is replaced by a real directory');
+    assert.equal(readlinkSync(join(migrated, 'login.keychain-db')), join(hostKeychains, 'login.keychain-db'));
+
+    // Case 4: a foreign link or a non-directory is never written through.
+    const foreign = join(root, 'foreign');
+    const foreignTarget = join(root, 'somewhere-else');
+    mkdirSync(join(foreign, 'Library'), { recursive: true });
+    mkdirSync(foreignTarget, { recursive: true });
+    symlinkSync(foreignTarget, join(foreign, 'Library', 'Keychains'), 'dir');
+    linkZcodeHostToolState(foreign, parent, 'darwin');
+    assert.equal(existsSync(join(foreignTarget, 'login.keychain-db')), false, 'foreign target must stay untouched');
+    const blocked = join(root, 'blocked');
+    mkdirSync(join(blocked, 'Library'), { recursive: true });
+    writeFileSync(join(blocked, 'Library', 'Keychains'), 'not a directory');
+    linkZcodeHostToolState(blocked, parent, 'darwin');
+    assert.equal(readFileSync(join(blocked, 'Library', 'Keychains'), 'utf8'), 'not a directory');
+
+    // Non-macOS stays a no-op (no credential mapping on platforms that do not need it).
+    const linux = join(root, 'linux');
+    mkdirSync(linux, { recursive: true });
+    linkZcodeHostToolState(linux, parent, 'linux');
+    assert.equal(existsSync(join(linux, 'Library')), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('parity: native MCP translation keeps stdio/http shapes and fails closed on malformed input', () => {

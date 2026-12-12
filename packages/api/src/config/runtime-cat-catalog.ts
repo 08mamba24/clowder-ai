@@ -345,6 +345,8 @@ function createBreedFromInput(input: RuntimeCatInput): CatBreed {
           : {}),
         defaultModel: input.defaultModel,
         mcpSupport: input.mcpSupport,
+        // Hub-created members record the switch as an explicit human choice.
+        mcpSupportExplicit: true,
         // F247 KD-17: omit cli for cloud-only cats (Remote MCP, no local dispatch).
         ...(input.cli ? { cli: input.cli } : {}),
         ...(input.accountRef != null && input.accountRef.trim().length > 0
@@ -667,7 +669,12 @@ export function updateRuntimeCat(projectRoot: string, catId: string, patch: Runt
     if (variant.cli && typeof variant.cli === 'object') delete variant.cli.carrier;
   }
   if (patch.defaultModel !== undefined) variant.defaultModel = patch.defaultModel;
-  if (patch.mcpSupport !== undefined) variant.mcpSupport = patch.mcpSupport;
+  if (patch.mcpSupport !== undefined) {
+    variant.mcpSupport = patch.mcpSupport;
+    // Provenance for the upgrade check: only a real switch update counts as an
+    // explicit decision; simply re-saving a member must not erase the marker.
+    variant.mcpSupportExplicit = true;
+  }
   // F247 KD-17: patch.cli === null means remove (cloud-only mode); object means update.
   if (patch.cli !== undefined) {
     if (patch.cli === null) {
