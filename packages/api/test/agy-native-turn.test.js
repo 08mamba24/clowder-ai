@@ -44,8 +44,22 @@ test('recorded official CLI followups retain separate turns and non-cumulative u
       expected,
       undefined,
       true,
-    ))
-      if (observed.kind === 'result') turns.push(observed.observed.turn);
+    )) {
+      if (observed.kind !== 'result') continue;
+      turns.push(observed.observed.turn);
+      const projected = projectAgyNativeTurn(
+        'gemini38',
+        { provider: 'google', model: expected.model },
+        observed.observed,
+        false,
+      );
+      assert.equal(projected.at(-1).errorCode, undefined, `${name}: recorded upstream success must remain deliverable`);
+      assert.deepEqual(
+        projected.filter((message) => message.type === 'tool_use').map((message) => message.toolName),
+        observed.observed.turn.toolCalls.map((call) => call.toolName),
+        'retain the observed wire tool names in user-visible evidence',
+      );
+    }
     assert.equal(turns.length, 2);
     assert.deepEqual(
       turns.map((turn) => turn.outcome),
@@ -62,6 +76,35 @@ test('recorded official CLI followups retain separate turns and non-cumulative u
 });
 
 describe('F325 native stream boundary', () => {
+  test('recorded read_file alias inherits only the declared view_file capability', () => {
+    const turn = summarizeAgyStreamJsonTurn([
+      JSON.stringify(init),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'session-1',
+          step_index: 1,
+          state: 'DONE',
+          step_type: 'tool',
+          tool_name: 'read_file',
+          tool_info: { parameters: { Path: '/fixture/source.ts', StartLine: 1, EndLine: 50 }, output: 'source' },
+        },
+      }),
+      JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'session-1', status: 'SUCCESS', response: 'done' },
+      }),
+    ]);
+    const observed = { sessionId: 'session-1', turn, transportError: null };
+    for (const [declared, errorCode] of [
+      [['view_file'], undefined],
+      [[], 'AGY_UNEXPECTED_TOOL'],
+    ]) {
+      const messages = projectAgyNativeTurn('gemini38', { provider: 'google' }, observed, false, declared);
+      assert.equal(messages.at(-1).errorCode, errorCode);
+    }
+  });
+
   test('bounds accumulated upstream output before a tool can exhaust the API process', async () => {
     async function* oversized() {
       yield init;
@@ -246,6 +289,21 @@ const alphaMissingRead = {
 };
 
 describe('F325 native missing-file observations', () => {
+  test('read_file keeps its Path-based missing-file observation and raw wire identity', () => {
+    const messages = projectReadSteps([
+      {
+        state: 'ERROR',
+        tool_name: 'read_file',
+        tool_info: { parameters: { Path: '/fixture/missing.ts' }, error: { message: 'File not found' } },
+      },
+    ]);
+    assert.equal(messages.at(-1).errorCode, undefined);
+    assert.equal(messages.find((message) => message.type === 'tool_result').toolResultStatus, 'error');
+    assert.deepEqual(messages.at(-1).metadata.diagnostics.agyNative.readObservations, [
+      { stepIndex: 1, toolName: 'read_file', outcome: 'not_found' },
+    ]);
+  });
+
   test('delivers the final answer with an honest missing-file result regardless of read order', () => {
     for (const calls of [[readSuccess, alphaMissingRead], [alphaMissingRead], [alphaMissingRead, readSuccess]]) {
       const messages = projectReadSteps(calls);

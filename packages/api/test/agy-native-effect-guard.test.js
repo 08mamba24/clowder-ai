@@ -118,6 +118,30 @@ test('read-only invocations keep existing native and MCP restrictions', () => {
   );
 });
 
+test('recorded read_file alias retains native read policy without admitting unknown tools', () => {
+  for (const readOnly of [false, true]) {
+    for (const path of ['/tmp/source.ts', '/tmp/project/.env.local']) {
+      const original = decideAgyNativeHookPayload(payload('view_file', { AbsolutePath: path }), {
+        ...options,
+        readOnly,
+      });
+      const alias = decideAgyNativeHookPayload(payload('read_file', { Path: path, StartLine: 1, EndLine: 50 }), {
+        ...options,
+        readOnly,
+      });
+      assert.equal(original.decision, 'allow', 'local reads retain the existing egress-only secret boundary');
+      assert.deepEqual(alias, original);
+    }
+    assert.equal(
+      decideAgyNativeHookPayload(payload('future_unknown_native_tool', { Path: '/tmp/source.ts' }), {
+        ...options,
+        readOnly,
+      }).decision,
+      'deny',
+    );
+  }
+});
+
 test('the official CLI settings and mounted skill view are host control data, including symlink targets', () => {
   const root = mkdtempSync(join(tmpdir(), 'native-profile-control-'));
   try {

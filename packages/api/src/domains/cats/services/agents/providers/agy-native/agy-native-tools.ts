@@ -9,6 +9,12 @@ const root = findMonorepoRoot(dirname(fileURLToPath(import.meta.url)));
 const vocabulary: Record<string, unknown> = JSON.parse(
   readFileSync(join(root, 'assets/agy-native-tool-vocabulary.json'), 'utf8'),
 );
+// Official followup-immediate.ndjson declares view_file but emits read_file.
+// Keep CLI components unchanged and resolve only this observed wire/hook alias.
+const observedAliases = new Map(Object.entries(vocabulary.observedToolAliases as Record<string, string>));
+export function qualifiedAgyNativeToolName(name: string): string {
+  return observedAliases.get(name) ?? name;
+}
 function names(key: string): readonly string[] {
   const value = vocabulary[key];
   if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {

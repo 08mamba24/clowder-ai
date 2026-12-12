@@ -1,5 +1,6 @@
 {
   "qualifiedVersions": ["1.3.4", "1.3.5"],
+  "observedToolAliases": { "read_file": "view_file" },
   "components": [
     "ask_permission",
     "ask_question",
