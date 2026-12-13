@@ -1,3 +1,4 @@
+import { genericAcpPatchDefaultsMcpOn } from '@cat-cafe/shared';
 import type { CatData } from '@/hooks/useCatData';
 import { buildAgyProfilePatch, usesAgyAcp } from './hub-cat-editor.agy';
 import {
@@ -277,7 +278,7 @@ function normalizeOptionalText(value: unknown): string | null {
 // when MCP is omitted. Check the outgoing patch, not the original binding.
 function acpDefaultsToOn(form: HubCatEditorFormState, payload: Record<string, unknown>): boolean {
   const acp = payload.acp as CatData['acp'];
-  return form.clientId === 'acp' && !!acp && (payload.clientId === 'acp' || !!acp.mcpWhitelist?.length);
+  return form.clientId === 'acp' && genericAcpPatchDefaultsMcpOn(payload.clientId === 'acp', acp);
 }
 
 export function buildCatPatchPayload(form: HubCatEditorFormState, cat: CatData, context: CatPayloadContext = {}) {

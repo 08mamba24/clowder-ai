@@ -102,6 +102,7 @@ export interface RuntimeCatInput {
   carrier: CatCarrier;
   defaultModel: string;
   mcpSupport: boolean;
+  mcpSupportExplicit?: boolean;
   /** F247 KD-17: cloud-only cats (Remote MCP) omit cli to skip local dispatch.
    * When cli is absent, mention routing queues the mention without spawning a CLI. */
   cli?: CliConfig;
@@ -142,6 +143,8 @@ export interface RuntimeCatUpdate {
   carrier?: CatCarrier;
   defaultModel?: string;
   mcpSupport?: boolean;
+  /** Set false for an inferred value. A direct catalog switch update is explicit. */
+  mcpSupportExplicit?: boolean;
   /** F247 KD-17: cli null to remove (cloud-only mode), CliConfig to update, undefined to skip. */
   cli?: CliConfig | null;
   commandArgs?: string[];
@@ -345,8 +348,7 @@ function createBreedFromInput(input: RuntimeCatInput): CatBreed {
           : {}),
         defaultModel: input.defaultModel,
         mcpSupport: input.mcpSupport,
-        // Hub-created members record the switch as an explicit human choice.
-        mcpSupportExplicit: true,
+        ...(input.mcpSupportExplicit === true ? { mcpSupportExplicit: true } : {}),
         // F247 KD-17: omit cli for cloud-only cats (Remote MCP, no local dispatch).
         ...(input.cli ? { cli: input.cli } : {}),
         ...(input.accountRef != null && input.accountRef.trim().length > 0
@@ -671,9 +673,9 @@ export function updateRuntimeCat(projectRoot: string, catId: string, patch: Runt
   if (patch.defaultModel !== undefined) variant.defaultModel = patch.defaultModel;
   if (patch.mcpSupport !== undefined) {
     variant.mcpSupport = patch.mcpSupport;
-    // Provenance for the upgrade check: only a real switch update counts as an
-    // explicit decision; simply re-saving a member must not erase the marker.
-    variant.mcpSupportExplicit = true;
+    // A newly inferred value must not inherit the previous choice's marker.
+    if (patch.mcpSupportExplicit === false) delete variant.mcpSupportExplicit;
+    else variant.mcpSupportExplicit = true;
   }
   // F247 KD-17: patch.cli === null means remove (cloud-only mode); object means update.
   if (patch.cli !== undefined) {

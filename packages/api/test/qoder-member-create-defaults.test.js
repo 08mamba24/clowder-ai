@@ -73,13 +73,17 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
     });
     assert.equal(off.statusCode, 201, off.body);
 
+    const getMember = async (id) => {
+      const read = await app.inject({ method: 'GET', url: '/api/cats', headers });
+      assert.equal(read.statusCode, 200, read.body);
+      return read.json().cats.find((item) => item.id === id);
+    };
+    const created = await getMember('qoder-default-probe');
+    assert.equal(created.mcpSupport, true);
+    assert.equal(created.mcpSupportExplicit, undefined);
     const configs = toAllCatConfigs(readRuntimeCatCatalog(root));
     assert.equal(configs['qoder-default-probe'].mcpSupport, true, 'an omitted field follows the Qoder template');
-    assert.equal(
-      configs['qoder-default-probe'].mcpSupportExplicit,
-      true,
-      'a Hub-created member still records the creation-time value',
-    );
+    assert.equal(configs['qoder-default-probe'].mcpSupportExplicit, undefined, 'a default is not a choice');
     assert.equal(configs['qoder-off-probe'].mcpSupport, false, 'an explicit false survives creation');
     assert.equal(configs['qoder-off-probe'].mcpSupportExplicit, true);
 
@@ -118,12 +122,47 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
         },
       });
       assert.equal(switched.statusCode, 200, switched.body);
-      const read = await app.inject({ method: 'GET', url: '/api/cats', headers });
-      assert.equal(read.statusCode, 200, read.body);
-      const member = read.json().cats.find((item) => item.id === id);
+      const member = await getMember(id);
       assert.equal(member.clientId, 'acp');
       assert.equal(member.mcpSupport, expected);
-      assert.equal(member.mcpSupportExplicit, true);
+      assert.equal(member.mcpSupportExplicit, decision.mcpSupport === undefined ? undefined : true);
+    }
+
+    // Client-only switch: the member editor removes the unchanged ACP object.
+    for (const explicit of [true, false]) {
+      const id = explicit ? 'acp-keep-off' : 'acp-implicit';
+      const createdAcp = await app.inject({
+        method: 'POST',
+        url: '/api/cats',
+        headers,
+        payload: qoderPayload(id, {
+          configurationSource: 'native_tool',
+          clientId: 'opencode',
+          carrier: 'acp',
+          accountRef: undefined,
+          defaultModel: '',
+          mcpSupport: false,
+          acp: { command: 'zcode', startupArgs: ['acp'] },
+        }),
+      });
+      assert.equal(createdAcp.statusCode, 201, createdAcp.body);
+      const before = await getMember(id);
+      const switched = await app.inject({
+        method: 'PATCH',
+        url: `/api/cats/${id}`,
+        headers,
+        payload: {
+          agentProvider: null,
+          clientId: 'acp',
+          expectedRevision: before.configurationRevision,
+          ...(explicit ? { mcpSupport: false } : {}),
+        },
+      });
+      assert.equal(switched.statusCode, 200, switched.body);
+      const after = await getMember(id);
+      assert.equal(after.clientId, 'acp');
+      assert.equal(after.mcpSupport, !explicit);
+      assert.equal(after.mcpSupportExplicit, explicit ? true : undefined);
     }
   } finally {
     await app.close();

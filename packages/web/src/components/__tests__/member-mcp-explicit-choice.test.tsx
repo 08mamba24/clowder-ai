@@ -77,7 +77,7 @@ beforeEach(() => {
                       clientId: 'acp',
                       installed: true,
                       models: [],
-                      acp: { command: 'zcode', startupArgs: [], transport: 'stdio' },
+                      acp: { command: 'zcode', startupArgs: cat.acp?.startupArgs ?? [], transport: 'stdio' },
                     },
                   ],
                 }
@@ -206,4 +206,22 @@ it('summarizes confirming an unchanged on as one decision', async () => {
   expect(summary).toContain('开启（未确认） → 开启（已确认）');
   await click('保存');
   expect(patches).toEqual([{ mcpSupport: true }]);
+});
+
+it('keeps off when switching clients reuses the entire ACP connection', async () => {
+  cat = {
+    ...cat,
+    clientId: 'opencode',
+    carrier: 'acp',
+    acp: { command: 'zcode', startupArgs: ['acp'] },
+    mcpSupportExplicit: true,
+  };
+  await editor();
+  await click('模型与工具');
+  await chooseRuntime('zcode-native');
+  await click('高级接入');
+  expect(field('MCP').checked).toBe(false);
+  await click('保存');
+  expect(patches[0]).not.toHaveProperty('acp');
+  expect(patches[0]).toMatchObject({ clientId: 'acp', mcpSupport: false });
 });

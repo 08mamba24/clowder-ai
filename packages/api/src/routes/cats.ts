@@ -28,6 +28,7 @@ import {
   catClientSupportsNativeTool,
   catRegistry,
   type FreshnessCarrierCapability,
+  genericAcpPatchDefaultsMcpOn,
   getCliEffortOptionsForProvider,
   getDefaultCliEffortForProvider,
   hasBuiltinGptProCanonicalMention,
@@ -168,20 +169,6 @@ function resolveGenericAcpMcpSupport(
 ): boolean | undefined {
   if (explicitMcpSupport !== undefined) return explicitMcpSupport;
   return acpConfig ? true : undefined;
-}
-
-function resolveGenericAcpMcpSupportForPatch(
-  explicitMcpSupport: boolean | undefined,
-  acpConfig: AcpRouteConfig | null | undefined,
-  isClientSwitchToGenericAcp: boolean,
-): boolean | undefined {
-  if (explicitMcpSupport !== undefined) return explicitMcpSupport;
-  if (acpConfig !== undefined && acpConfig !== null) {
-    if (acpConfig.mcpWhitelist !== undefined && acpConfig.mcpWhitelist.length > 0) return true;
-    if (isClientSwitchToGenericAcp) return true;
-    return undefined;
-  }
-  return isClientSwitchToGenericAcp ? true : undefined;
 }
 
 function resolveRequestedCarrier(clientId: ClientId, requested?: CatCarrier): CatCarrier {
@@ -1137,15 +1124,20 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
     try {
       const createRuntimeCatSerialized = async (input: Parameters<typeof createRuntimeCat>[1]) => {
         const result = await withRuntimeCatMutationLock(projectRoot, () =>
-          createOwnedRuntimeCat(projectRoot, { ...input, agentProvider: body.agentProvider }, receipt, () => {
-            if (
-              body.configurationSource === 'native_tool' &&
-              'acp' in body &&
-              body.acp &&
-              dshLauncherProfileState(body.acp.command, body.acp.startupArgs, projectRoot) === 'acp_profile_invalid'
-            )
-              throw new InvalidDshProfile('DSH 的现有 ACP profile 无效，请先在客户端修复配置。');
-          }),
+          createOwnedRuntimeCat(
+            projectRoot,
+            { ...input, agentProvider: body.agentProvider, mcpSupportExplicit: body.mcpSupport !== undefined },
+            receipt,
+            () => {
+              if (
+                body.configurationSource === 'native_tool' &&
+                'acp' in body &&
+                body.acp &&
+                dshLauncherProfileState(body.acp.command, body.acp.startupArgs, projectRoot) === 'acp_profile_invalid'
+              )
+                throw new InvalidDshProfile('DSH 的现有 ACP profile 无效，请先在客户端修复配置。');
+            },
+          ),
         );
         body.catId = result.id;
         replayed = result.replayed;
@@ -1661,10 +1653,9 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         hasCommandArgsPatch,
         nextCommandArgs,
       });
-      const nextGenericAcpMcpSupport =
-        effectiveClient === 'acp'
-          ? resolveGenericAcpMcpSupportForPatch(body.mcpSupport, body.acp, isClientSwitch)
-          : body.mcpSupport;
+      const nextMcpSupport =
+        body.mcpSupport ??
+        (effectiveClient === 'acp' && genericAcpPatchDefaultsMcpOn(isClientSwitch, body.acp) ? true : undefined);
       // #1208 P2: canonicalize legacy cli.contextWindow to top-level on every save.
       const canonicalContextWindow = canonicalizeContextWindow(currentCat, body.contextWindow);
       const leavesGenericAcpClient =
@@ -1715,7 +1706,9 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         // selection converges to the canonical field on the next edit.
         carrier: effectiveCarrier,
         ...(body.defaultModel !== undefined ? { defaultModel: body.defaultModel } : {}),
-        ...(nextGenericAcpMcpSupport !== undefined ? { mcpSupport: nextGenericAcpMcpSupport } : {}),
+        ...(nextMcpSupport !== undefined
+          ? { mcpSupport: nextMcpSupport, mcpSupportExplicit: body.mcpSupport !== undefined }
+          : {}),
         ...(hasCommandArgsPatch
           ? {
               commandArgs: body.commandArgs,
@@ -1760,6 +1753,7 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
               defaultModel: BUILTIN_GPT_PRO_IDENTITY.defaultModel,
               provider: BUILTIN_GPT_PRO_IDENTITY.provider,
               mcpSupport: BUILTIN_GPT_PRO_IDENTITY.mcpSupport,
+              mcpSupportExplicit: false,
               accountRef: null,
               cli: null,
               commandArgs: [],
