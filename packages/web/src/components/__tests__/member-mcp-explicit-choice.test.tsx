@@ -240,3 +240,31 @@ it.each([true, false])('does not confirm an untouched Qoder seed (%s) on a switc
   expect(patches[0]).toMatchObject({ clientId: 'acp' });
   expect(patches[0]).not.toHaveProperty('mcpSupport');
 });
+
+it('editing only the process limit leaves the old ZCode opt-out undecided', async () => {
+  cat = {
+    ...cat,
+    clientId: 'acp',
+    carrier: 'acp',
+    acp: { command: 'zcode', startupArgs: [], mcpWhitelist: ['cat-cafe-collab'] },
+  };
+  await editor();
+  await click('高级接入');
+  await fill('最大进程数', '2');
+  expect(host.querySelector('[data-testid=member-mcp-legacy-decision]')).not.toBeNull();
+  await click('保存');
+  expect(patches[0]).toMatchObject({
+    acp: { pool: { maxLiveProcesses: 2 } },
+    mcpSupport: false,
+    mcpSupportExplicit: false,
+  });
+});
+
+it('switching an undecided Qoder to Codex sends its on default without confirming it', async () => {
+  await editor();
+  await click('模型与工具');
+  await chooseRuntime('manual:openai');
+  expect(host.querySelector('[data-testid=member-save-bar]')?.textContent).toContain('关闭（未确认） → 开启（未确认）');
+  await click('保存');
+  expect(patches[0]).toMatchObject({ clientId: 'openai', mcpSupport: true, mcpSupportExplicit: false });
+});

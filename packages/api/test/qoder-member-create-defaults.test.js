@@ -163,6 +163,28 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
       assert.equal(after.mcpSupportExplicit, before.mcpSupportExplicit);
     }
 
+    // A value supplied by the editor to preserve the displayed state is
+    // distinct from a direct API choice, even when it changes the old value.
+    const whitelist = { command: 'zcode', startupArgs: [], mcpWhitelist: ['cat-cafe-collab'] };
+    for (const [payload, value, explicit] of [
+      [{ mcpSupport: false, mcpSupportExplicit: false }, false, undefined],
+      [
+        { acp: { ...whitelist, pool: { maxLiveProcesses: 3 } }, mcpSupport: false, mcpSupportExplicit: false },
+        false,
+        undefined,
+      ],
+      [{ mcpSupport: false }, false, true],
+      [{ mcpSupport: false, mcpSupportExplicit: false }, false, true],
+      [{ mcpSupport: true, mcpSupportExplicit: false }, true, undefined],
+      [{ mcpSupport: true }, true, true],
+    ]) {
+      const edited = await app.inject({ method: 'PATCH', url: '/api/cats/acp-default', headers, payload });
+      assert.equal(edited.statusCode, 200, edited.body);
+      const after = await getMember('acp-default');
+      assert.equal(after.mcpSupport, value);
+      assert.equal(after.mcpSupportExplicit, explicit, JSON.stringify(payload));
+    }
+
     // Client-only switch: the member editor removes the unchanged ACP object.
     for (const explicit of [true, false]) {
       const id = explicit ? 'acp-keep-off' : 'acp-implicit';

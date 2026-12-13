@@ -285,7 +285,7 @@ function acpDefaultsToOn(form: HubCatEditorFormState, payload: Record<string, un
   return form.clientId === 'acp' && genericAcpPatchDefaultsMcpOn(payload.clientId === 'acp', acp);
 }
 
-export function buildCatPatchPayload(form: HubCatEditorFormState, cat: CatData, context: CatPayloadContext = {}) {
+function buildBasePatchPayload(form: HubCatEditorFormState, cat: CatData, context: CatPayloadContext = {}) {
   const payload = buildCatPayload(form, cat, context) as Record<string, unknown>;
   if (form.accountBindingMode && form.accountBindingMode !== cat.accountBindingMode)
     payload.accountBindingMode = form.accountBindingMode;
@@ -342,8 +342,19 @@ export function buildCatPatchPayload(form: HubCatEditorFormState, cat: CatData, 
   return payload;
 }
 
+// Add provenance after diffing. Never send a flag without the corresponding
+// switch, and keep plain booleans for deliberate choices and older callers.
+function withMcpIntent(payload: Record<string, unknown>, form: HubCatEditorFormState) {
+  if (payload.mcpSupport !== undefined && form.mcpSupportExplicit === false) payload.mcpSupportExplicit = false;
+  return payload;
+}
+
+export function buildCatPatchPayload(form: HubCatEditorFormState, cat: CatData, context: CatPayloadContext = {}) {
+  return withMcpIntent(buildBasePatchPayload(form, cat, context), form);
+}
+
 export function buildMemberPatchPayload(form: HubCatEditorFormState, cat: CatData, context: CatPayloadContext = {}) {
-  const payload = buildCatPatchPayload(form, cat, context);
+  const payload = buildBasePatchPayload(form, cat, context);
   if (cat.visualAssets && cat.visualAssets.state !== 'unlinked') delete payload.avatar;
   // Compare form projections, not normalized persisted objects: a name-only save
   // must not round ACP TTLs, rewrite voice extensions or persist inferred defaults.
@@ -367,5 +378,5 @@ export function buildMemberPatchPayload(form: HubCatEditorFormState, cat: CatDat
   if (newlyConfirmed || (!form.mcpSupport && acpDefaultsToOn(form, payload))) {
     payload.mcpSupport = form.mcpSupport;
   }
-  return payload;
+  return withMcpIntent(payload, form);
 }

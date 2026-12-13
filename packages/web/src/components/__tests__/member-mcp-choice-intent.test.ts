@@ -135,6 +135,27 @@ describe('MCP value and provenance travel together', () => {
     expect(buildMemberPatchPayload({ ...form, nickname: '新昵称' }, acp)).toEqual({ nickname: '新昵称' });
   });
 
+  it('tags only automatic values that survive the final patch in both editors', () => {
+    const acp = {
+      ...legacyQoder,
+      clientId: 'acp',
+      carrier: 'acp',
+      acp: { command: 'zcode', startupArgs: [], mcpWhitelist: ['cat-cafe-collab'] },
+    } as CatData;
+    const form = initialState(acp);
+    const switched = switchMemberRuntime(draft(), choice('openai'));
+    for (const build of [buildCatPatchPayload, buildMemberPatchPayload]) {
+      const renamed = build({ ...form, nickname: '新昵称' }, acp);
+      expect(renamed).not.toHaveProperty('mcpSupport');
+      expect(renamed).not.toHaveProperty('mcpSupportExplicit');
+      expect(build(switched.form, legacyQoder)).toMatchObject({ mcpSupport: true, mcpSupportExplicit: false });
+      expect(build({ ...form, acpMaxLiveProcesses: '2' }, acp)).toMatchObject({
+        mcpSupport: false,
+        mcpSupportExplicit: false,
+      });
+    }
+  });
+
   it('leaves an undecided legacy member on the product default for a new binding', () => {
     // Nothing recorded means nothing to carry: the binding opens on its own default.
     expect(mcp(switchMemberRuntime(draft(), choice('anthropic')))).toEqual([true, false]);

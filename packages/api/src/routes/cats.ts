@@ -307,6 +307,8 @@ const updateCatSchema = z.object({
   carrier: catCarrierSchema.optional(),
   defaultModel: modelSchema.optional(),
   mcpSupport: z.boolean().optional(),
+  // PATCH only. A supplied switch is a decision unless the editor is just forwarding a default.
+  mcpSupportExplicit: z.boolean().optional(),
   // F247 KD-17: nullable to allow removing cli (cloud-only Remote MCP cats skip local dispatch).
   cli: cliSchema.nullable().optional(),
   commandArgs: z.array(z.string().min(1)).optional(),
@@ -1707,7 +1709,10 @@ export const catsRoutes: FastifyPluginAsync<CatsRoutesOptions> = async (app, opt
         carrier: effectiveCarrier,
         ...(body.defaultModel !== undefined ? { defaultModel: body.defaultModel } : {}),
         ...(nextMcpSupport !== undefined
-          ? { mcpSupport: nextMcpSupport, mcpSupportExplicit: body.mcpSupport !== undefined }
+          ? {
+              mcpSupport: nextMcpSupport,
+              mcpSupportExplicit: body.mcpSupport !== undefined && body.mcpSupportExplicit !== false,
+            }
           : {}),
         ...(hasCommandArgsPatch
           ? {
