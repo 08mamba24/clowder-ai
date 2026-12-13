@@ -740,8 +740,7 @@ export function AccountSection({
                       label="ACP Startup Args"
                       value={form.acpStartupArgs}
                       onChange={(value) => onChange({ acpStartupArgs: value })}
-                      required={!officialAcp}
-                      placeholder={officialAcp ? '' : defaultAcpStartupArgsForClient(form.clientId) || '--acp'}
+                      placeholder={officialAcp ? '' : defaultAcpStartupArgsForClient(form.clientId) || t('可留空')}
                     />
                     <p className="-mt-1 text-micro leading-4 text-cafe-muted">
                       {officialAcp ? (

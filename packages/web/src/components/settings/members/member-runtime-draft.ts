@@ -169,11 +169,9 @@ export function switchMemberRuntime(draft: MemberDraft, next: RuntimeChoice): Me
   const restored = runtimeDrafts[nextKey];
   // Fill every key, including optional undefined values omitted by JSON draft storage.
   const fields = restored ? pickRuntime(restored) : defaults;
-  // A recorded MCP decision belongs to the member, not to one binding. A binding
-  // opened for the first time inherits it instead of the new-member default,
-  // which turned the human's explicit "off" back on (same root cause as the
-  // round-trip restore fixed in 5f8956232: value and provenance are one decision).
-  const inheritMcpDecision = !restored && draft.baseline?.mcpSupportExplicit === true;
+  // A first visit inherits the current choice, including one made before saving.
+  // A revisited binding owns its saved draft, even if it was still undecided.
+  const inheritMcpDecision = !restored && draft.form.mcpSupportExplicit === true;
   const mcpDecision = inheritMcpDecision
     ? { mcpSupport: draft.form.mcpSupport, mcpSupportExplicit: draft.form.mcpSupportExplicit }
     : {};

@@ -71,7 +71,11 @@ function display(key: keyof HubCatEditorFormState, value: unknown, t: MemberText
 
 /** The MCP row shows the whole decision: the switch and whether a human confirmed it. */
 function mcpDecisionText(form: HubCatEditorFormState, t: MemberText): string {
-  if (form.mcpSupport) return t('开启', 'On');
+  if (form.mcpSupport) {
+    return form.mcpSupportExplicit === true
+      ? t('开启（已确认）', 'On (confirmed)')
+      : t('开启（未确认）', 'On (not confirmed)');
+  }
   return form.mcpSupportExplicit === true
     ? t('关闭（已确认）', 'Off (confirmed)')
     : t('关闭（未确认）', 'Off (not confirmed)');

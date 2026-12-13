@@ -69,7 +69,17 @@ beforeEach(() => {
             ? { templates: [] }
             : path === '/api/cats/native-runtimes'
               ? {
-                  runtimes: [{ id: 'qoder-native', label: 'Qoder', clientId: 'qoder', installed: true, models: [] }],
+                  runtimes: [
+                    { id: 'qoder-native', label: 'Qoder', clientId: 'qoder', installed: true, models: [] },
+                    {
+                      id: 'zcode-native',
+                      label: 'ZCode',
+                      clientId: 'acp',
+                      installed: true,
+                      models: [],
+                      acp: { command: 'zcode', startupArgs: [], transport: 'stdio' },
+                    },
+                  ],
                 }
               : path === '/api/cats/runtime-models'
                 ? { status: 'configured', models: [], defaultModel: 'Auto' }
@@ -162,4 +172,38 @@ it('another client never shows the previous binding legacy decision', async () =
   // Returning to the binding restores its undecided pair, not the Codex choice.
   expect(host.querySelector('[data-testid=member-mcp-legacy-decision]')).not.toBeNull();
   expect(host.querySelector('[data-testid=member-save-bar]')?.textContent).toContain('没有改动');
+});
+
+it('keeps a newly confirmed off when switching to Codex before saving', async () => {
+  await editor();
+  await click('高级接入');
+  await click('确认保持关闭');
+  await click('模型与工具');
+  await chooseRuntime('manual:openai');
+  await click('保存');
+  expect(patches[0]).toMatchObject({ clientId: 'openai', mcpSupport: false });
+});
+
+it('sends the off shown on screen when switching a confirmed member to ZCode', async () => {
+  cat.mcpSupportExplicit = true;
+  await editor();
+  await click('模型与工具');
+  await chooseRuntime('zcode-native');
+  await click('高级接入');
+  expect(field('MCP').checked).toBe(false);
+  await click('保存');
+  expect(patches[0]).toMatchObject({ clientId: 'acp', acp: { command: 'zcode' }, mcpSupport: false });
+});
+
+it('summarizes confirming an unchanged on as one decision', async () => {
+  cat.mcpSupport = true;
+  await editor();
+  await click('高级接入');
+  await act(async () => field('MCP').click());
+  await act(async () => field('MCP').click());
+  const summary = host.querySelector('[data-testid=member-save-bar]')?.textContent;
+  expect(summary).toContain('1 处修改未保存');
+  expect(summary).toContain('开启（未确认） → 开启（已确认）');
+  await click('保存');
+  expect(patches).toEqual([{ mcpSupport: true }]);
 });

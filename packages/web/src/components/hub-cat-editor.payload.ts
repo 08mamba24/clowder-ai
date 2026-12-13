@@ -273,6 +273,13 @@ function normalizeOptionalText(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+// The API enables generic ACP on a client switch or a nonempty whitelist
+// when MCP is omitted. Check the outgoing patch, not the original binding.
+function acpDefaultsToOn(form: HubCatEditorFormState, payload: Record<string, unknown>): boolean {
+  const acp = payload.acp as CatData['acp'];
+  return form.clientId === 'acp' && !!acp && (payload.clientId === 'acp' || !!acp.mcpWhitelist?.length);
+}
+
 export function buildCatPatchPayload(form: HubCatEditorFormState, cat: CatData, context: CatPayloadContext = {}) {
   const payload = buildCatPayload(form, cat, context) as Record<string, unknown>;
   if (form.accountBindingMode && form.accountBindingMode !== cat.accountBindingMode)
@@ -300,8 +307,13 @@ export function buildCatPatchPayload(form: HubCatEditorFormState, cat: CatData, 
     delete payload.provider;
   }
 
-  // #712: skip mcpSupport when it hasn't changed
-  if (form.mcpSupport === (cat.mcpSupport ?? true)) {
+  // Do not resend an unchanged whitelist on a profile-only edit.
+  if (cat.clientId === 'acp' && cat.acp?.mcpWhitelist?.length && acpDefaultsToOn(form, payload)) {
+    if (JSON.stringify(payload.acp) === JSON.stringify(buildAcpTransportConfig(initialState(cat), cat))) {
+      delete payload.acp;
+    }
+  }
+  if (form.mcpSupport === (cat.mcpSupport ?? true) && (form.mcpSupport || !acpDefaultsToOn(form, payload))) {
     delete payload.mcpSupport;
   }
 
@@ -342,20 +354,11 @@ export function buildMemberPatchPayload(form: HubCatEditorFormState, cat: CatDat
       delete payload[key];
     }
   }
-  // A pre-parity member stores `mcpSupport` without provenance, and the Qoder
-  // factory fails closed until a human records the decision. The stored boolean
-  // alone cannot distinguish "never decided" from "decided off", so only the
-  // visible explicit choice writes it: an ordinary nickname edit must never
-  // send mcpSupport (Astra 6.3 review, 2026-12-12). Value and provenance are one
-  // decision, so an explicit "on" also writes the unchanged true once to record
-  // the provenance — otherwise a 409 rebase could restore the local value while
-  // silently dropping the human's source. Re-added after the baseline diff
-  // because false equals the stored legacy seed and true equals the baseline.
-  if (recordsExplicitMcpDecision(form, cat)) payload.mcpSupport = form.mcpSupport;
+  // Diffing can remove an unchanged boolean. Keep it when recording a new
+  // decision or when omission would turn the displayed off back on.
+  const newlyConfirmed = form.mcpSupportExplicit === true && cat.mcpSupportExplicit !== true;
+  if (newlyConfirmed || (!form.mcpSupport && acpDefaultsToOn(form, payload))) {
+    payload.mcpSupport = form.mcpSupport;
+  }
   return payload;
-}
-
-/** True when this save records an unchanged explicit family-MCP decision (either direction). */
-function recordsExplicitMcpDecision(form: HubCatEditorFormState, cat: CatData): boolean {
-  return form.mcpSupportExplicit === true && cat.mcpSupportExplicit !== true;
 }

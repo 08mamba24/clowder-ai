@@ -97,6 +97,34 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
     const afterPatch = toAllCatConfigs(readRuntimeCatCatalog(root))['qoder-default-probe'];
     assert.equal(afterPatch.mcpSupport, false, 'the direct PATCH records the opt-out');
     assert.equal(afterPatch.mcpSupportExplicit, true, 'and marks it as an explicit human choice');
+
+    // Both members now start off. Only a genuinely omitted switch gets the ACP default.
+    for (const [id, decision, expected] of [
+      ['qoder-off-probe', { mcpSupport: false }, false],
+      ['qoder-default-probe', {}, true],
+    ]) {
+      const switched = await app.inject({
+        method: 'PATCH',
+        url: `/api/cats/${id}`,
+        headers,
+        payload: {
+          clientId: 'acp',
+          carrier: 'acp',
+          configurationSource: 'native_tool',
+          accountRef: null,
+          defaultModel: '',
+          acp: { command: 'zcode', startupArgs: [] },
+          ...decision,
+        },
+      });
+      assert.equal(switched.statusCode, 200, switched.body);
+      const read = await app.inject({ method: 'GET', url: '/api/cats', headers });
+      assert.equal(read.statusCode, 200, read.body);
+      const member = read.json().cats.find((item) => item.id === id);
+      assert.equal(member.clientId, 'acp');
+      assert.equal(member.mcpSupport, expected);
+      assert.equal(member.mcpSupportExplicit, true);
+    }
   } finally {
     await app.close();
     restore();

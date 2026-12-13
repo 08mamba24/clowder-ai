@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CatData } from '@/hooks/useCatData';
 import { initialState } from '../hub-cat-editor.model';
-import { buildMemberPatchPayload } from '../hub-cat-editor.payload';
+import { buildCatPatchPayload, buildMemberPatchPayload } from '../hub-cat-editor.payload';
 import { changedFields, type MemberDraft, rebaseMemberDraft } from '../settings/members/member-editor-state';
 import { patchMemberRuntime, type RuntimeChoice, switchMemberRuntime } from '../settings/members/member-runtime-draft';
 
@@ -110,6 +110,29 @@ describe('MCP value and provenance travel together', () => {
     const claude = switchMemberRuntime(turnedOff, choice('anthropic'));
     expect(mcp(claude)).toEqual([false, true]);
     expect(mcp(switchMemberRuntime(claude, choice('qoder')))).toEqual([false, true]);
+  });
+
+  it('protects an explicit off in both editors when ACP defaults would enable tools', () => {
+    const stored = { ...legacyQoder, mcpSupportExplicit: true };
+    const next = switchMemberRuntime(draft(stored), {
+      ...choice('acp'),
+      acp: { command: 'zcode', startupArgs: [] },
+    });
+    const acp = {
+      ...stored,
+      clientId: 'acp',
+      carrier: 'acp',
+      acp: { command: 'zcode', startupArgs: [], mcpWhitelist: ['search_evidence'] },
+    } as CatData;
+    const form = initialState(acp);
+    for (const build of [buildCatPatchPayload, buildMemberPatchPayload]) {
+      const renamed = build({ ...form, nickname: '新昵称' }, acp);
+      expect(renamed).not.toHaveProperty('mcpSupport');
+      expect(renamed).not.toHaveProperty('acp');
+      expect(build(next.form, stored)).toMatchObject({ clientId: 'acp', mcpSupport: false });
+      expect(build({ ...form, acpMaxLiveProcesses: '2' }, acp)).toMatchObject({ mcpSupport: false });
+    }
+    expect(buildMemberPatchPayload({ ...form, nickname: '新昵称' }, acp)).toEqual({ nickname: '新昵称' });
   });
 
   it('leaves an undecided legacy member on the product default for a new binding', () => {
