@@ -468,10 +468,8 @@ export function initialState(cat?: CatData | null, draft?: HubCatEditorDraft | n
     acpIdleTtlMinutes:
       acpConfig?.pool?.idleTtlMs !== undefined ? String(Math.round(acpConfig.pool.idleTtlMs / 60_000)) : '',
     mcpSupport: cat?.mcpSupport ?? defaultMcpSupportForClient(clientId),
-    // A new member is explicitly on by product default. An existing member is
-    // explicit only when the catalog recorded a human decision; a stored false
-    // without provenance is the pre-parity seed, not an opt-out.
-    mcpSupportExplicit: cat ? cat.mcpSupportExplicit === true : true,
+    // A product default seeds the switch, never a human confirmation.
+    mcpSupportExplicit: cat?.mcpSupportExplicit === true,
     sessionChain: String(cat?.sessionChain ?? true) as SessionChainValue,
     contextWindow: cat?.contextWindow ? String(cat.contextWindow) : '',
     voiceVoice: voiceStr(voiceConfig?.voice),

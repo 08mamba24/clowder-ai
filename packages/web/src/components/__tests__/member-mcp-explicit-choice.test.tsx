@@ -225,3 +225,18 @@ it('keeps off when switching clients reuses the entire ACP connection', async ()
   expect(patches[0]).not.toHaveProperty('acp');
   expect(patches[0]).toMatchObject({ clientId: 'acp', mcpSupport: false });
 });
+
+it.each([true, false])('does not confirm an untouched Qoder seed (%s) on a switch to ZCode', async (seed) => {
+  cat.mcpSupport = seed;
+  await editor();
+  await click('模型与工具');
+  await chooseRuntime('zcode-native');
+  await click('高级接入');
+  expect(field('MCP').checked).toBe(true);
+  const summary = host.querySelector('[data-testid=member-save-bar]')?.textContent;
+  expect(summary).not.toContain('开启（已确认）');
+  if (seed) expect(summary).not.toContain('MCP 工具');
+  await click('保存');
+  expect(patches[0]).toMatchObject({ clientId: 'acp' });
+  expect(patches[0]).not.toHaveProperty('mcpSupport');
+});

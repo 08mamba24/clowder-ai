@@ -14,6 +14,7 @@ import {
   splitStrengthTags,
   usesCliCarrier,
 } from './hub-cat-editor.model';
+import { defaultMcpSupportForClient } from './hub-cat-editor.protocols';
 
 function trimText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
@@ -190,8 +191,11 @@ export function buildCatPayload(form: HubCatEditorFormState, cat?: CatData | nul
       : cat?.accountRef
         ? { accountRef: null as null }
         : {};
-  // #712: always send the form's mcpSupport value so the user can toggle it explicitly
-  const mcpSupportPatch = { mcpSupport: form.mcpSupport };
+  // The API treats a supplied boolean as a decision, even when it matches
+  // the default. Only omit an untouched create default.
+  const useCreateDefault =
+    !cat && form.mcpSupportExplicit === false && form.mcpSupport === defaultMcpSupportForClient(form.clientId);
+  const mcpSupportPatch = useCreateDefault ? {} : { mcpSupport: form.mcpSupport };
   const cliCarrier = usesCliCarrier(form);
   const trimmedCliEffort = trimText(form.cliEffort);
   const cliFields: Record<string, unknown> = {};
@@ -314,7 +318,9 @@ export function buildCatPatchPayload(form: HubCatEditorFormState, cat: CatData, 
       delete payload.acp;
     }
   }
-  if (form.mcpSupport === (cat.mcpSupport ?? true) && (form.mcpSupport || !acpDefaultsToOn(form, payload))) {
+  const acpDefault = acpDefaultsToOn(form, payload);
+  const unchanged = form.mcpSupport === (cat.mcpSupport ?? true);
+  if (acpDefault ? form.mcpSupport && form.mcpSupportExplicit !== true : unchanged) {
     delete payload.mcpSupport;
   }
 

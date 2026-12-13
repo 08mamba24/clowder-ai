@@ -137,6 +137,6 @@ describe('MCP value and provenance travel together', () => {
 
   it('leaves an undecided legacy member on the product default for a new binding', () => {
     // Nothing recorded means nothing to carry: the binding opens on its own default.
-    expect(mcp(switchMemberRuntime(draft(), choice('anthropic')))).toEqual([true, true]);
+    expect(mcp(switchMemberRuntime(draft(), choice('anthropic')))).toEqual([true, false]);
   });
 });

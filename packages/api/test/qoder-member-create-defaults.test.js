@@ -128,6 +128,41 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
       assert.equal(member.mcpSupportExplicit, decision.mcpSupport === undefined ? undefined : true);
     }
 
+    // Re-sending the whitelist during a pool edit implies on, but the value
+    // did not change. Neither add nor remove a confirmation in that case.
+    for (const confirmed of [true, false]) {
+      const id = confirmed ? 'acp-confirmed' : 'acp-default';
+      const acp = { command: 'zcode', startupArgs: [], mcpWhitelist: ['cat-cafe-collab'] };
+      const createdAcp = await app.inject({
+        method: 'POST',
+        url: '/api/cats',
+        headers,
+        payload: qoderPayload(id, {
+          configurationSource: 'native_tool',
+          clientId: 'acp',
+          carrier: 'acp',
+          accountRef: undefined,
+          defaultModel: '',
+          ...(confirmed ? { mcpSupport: true } : {}),
+          acp,
+        }),
+      });
+      assert.equal(createdAcp.statusCode, 201, createdAcp.body);
+      const before = await getMember(id);
+      assert.equal(before.mcpSupportExplicit, confirmed ? true : undefined);
+      const edited = await app.inject({
+        method: 'PATCH',
+        url: `/api/cats/${id}`,
+        headers,
+        payload: { acp: { ...acp, pool: { maxLiveProcesses: 2 } } },
+      });
+      assert.equal(edited.statusCode, 200, edited.body);
+      const after = await getMember(id);
+      assert.equal(after.acp.pool.maxLiveProcesses, 2);
+      assert.equal(after.mcpSupport, true);
+      assert.equal(after.mcpSupportExplicit, before.mcpSupportExplicit);
+    }
+
     // Client-only switch: the member editor removes the unchanged ACP object.
     for (const explicit of [true, false]) {
       const id = explicit ? 'acp-keep-off' : 'acp-implicit';

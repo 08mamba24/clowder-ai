@@ -34,14 +34,16 @@ function qoderCat(overrides: Partial<CatData> = {}): CatData {
 }
 
 describe('Qoder member MCP defaults', () => {
-  it('seeds the create form and payload as enabled, like the cat-template variant', () => {
+  it('shows the enabled default on create without claiming the user confirmed it', () => {
     expect(defaultMcpSupportForClient('qoder')).toBe(true);
     expect(defaultMcpSupportForClient('acp')).toBe(true);
     const draft = { clientId: 'qoder', defaultModel: 'Qwen4-Max' } as HubCatEditorDraft;
     const form = initialState(null, draft);
     expect(form.mcpSupport).toBe(true);
     const payload = buildCatPayload(form, null) as Record<string, unknown>;
-    expect(payload.mcpSupport).toBe(true);
+    expect(form.mcpSupportExplicit).toBe(false);
+    expect(payload).not.toHaveProperty('mcpSupport');
+    expect(buildCatPayload({ ...form, mcpSupportExplicit: true }, null)).toMatchObject({ mcpSupport: true });
   });
 
   it('keeps an explicit off during creation', () => {

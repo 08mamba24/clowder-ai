@@ -672,10 +672,11 @@ export function updateRuntimeCat(projectRoot: string, catId: string, patch: Runt
   }
   if (patch.defaultModel !== undefined) variant.defaultModel = patch.defaultModel;
   if (patch.mcpSupport !== undefined) {
+    // A default can replace a previous choice, but re-applying the same
+    // value (e.g. an ACP pool edit carrying a whitelist) is not a decision.
+    if (patch.mcpSupportExplicit !== false) variant.mcpSupportExplicit = true;
+    else if (variant.mcpSupport !== patch.mcpSupport) delete variant.mcpSupportExplicit;
     variant.mcpSupport = patch.mcpSupport;
-    // A newly inferred value must not inherit the previous choice's marker.
-    if (patch.mcpSupportExplicit === false) delete variant.mcpSupportExplicit;
-    else variant.mcpSupportExplicit = true;
   }
   // F247 KD-17: patch.cli === null means remove (cloud-only mode); object means update.
   if (patch.cli !== undefined) {
