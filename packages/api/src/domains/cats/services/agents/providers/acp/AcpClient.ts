@@ -21,6 +21,7 @@ import { resolveCliCommandOrBare } from '../../../../../../utils/cli-resolve.js'
 import { buildChildEnv } from '../../../../../../utils/cli-spawn.js';
 import { resolveWindowsSpawnPlan } from '../../../../../../utils/cli-spawn-win.js';
 import { buildUnixSupervisedSpawnPlan } from '../../../../../../utils/cli-supervised-process.js';
+import { excerptSanitizedStderr } from '../../../../../../utils/sanitize-cli-stderr.js';
 import { PI_BRIDGE_NAME, PI_SESSION_BINDING_ERROR } from '../pi/pi-bridge-contract.js';
 import { AcpCwdIdentityTracker } from './acp-cwd-identity.js';
 import { type AcpPromptInput, toAcpPromptContent } from './acp-prompt-content.js';
@@ -29,6 +30,7 @@ import { shutdownAcpChild } from './lifecycle/acp-child-shutdown.js';
 import type {
   AcpAgentRequest,
   AcpContentBlock,
+  AcpError,
   AcpInitializeResult,
   AcpMcpServer,
   AcpNewSessionResult,
@@ -146,6 +148,63 @@ export class AcpProtocolError extends Error {
     super(`ACP error ${code}: ${message}`);
     this.name = 'AcpProtocolError';
   }
+}
+
+/** Longest agent-supplied error cause repeated into a user-facing message (UTF-16 code units). */
+export const ACP_ERROR_DETAIL_MAX_LENGTH = 1000;
+/** Longest sanitized rendering of an agent error's `data` repeated into a log line. */
+export const ACP_ERROR_DATA_LOG_MAX_LENGTH = 4000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function knownErrorDataDetail(data: unknown): string | null {
+  if (typeof data === 'string') return data;
+  if (!isRecord(data)) return null;
+  for (const key of ['error', 'details']) {
+    const value = data[key];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return null;
+}
+
+/**
+ * The cause an agent attached to a JSON-RPC error, as one sanitized, bounded line — or null.
+ * Agents disagree on the key (Kimi: `data.error`, MiniMax Code: `data.details`). A shape we do
+ * not recognize is deliberately left out of user-facing text; it stays diagnosable through the
+ * `acpErrorLogFields` entry on the response log line.
+ */
+export function acpProtocolErrorDetail(err: AcpProtocolError): string | null {
+  const detail = knownErrorDataDetail(err.data);
+  if (detail === null) return null;
+  const line = excerptSanitizedStderr(detail, { edge: 'head', maxLength: ACP_ERROR_DETAIL_MAX_LENGTH });
+  return line.replace(/\s+/g, ' ').trim() || null;
+}
+
+/** Log fields describing an error body the agent returned; `errorData` is sanitized and bounded. */
+export function acpErrorLogFields(error: AcpError): {
+  errorCode: number;
+  errorMessage: string;
+  errorData: string | undefined;
+} {
+  let text: string | undefined;
+  if (typeof error.data === 'string') text = error.data;
+  else if (error.data !== undefined) {
+    try {
+      text = JSON.stringify(error.data) ?? String(error.data);
+    } catch {
+      text = String(error.data);
+    }
+  }
+  return {
+    errorCode: error.code,
+    errorMessage: error.message,
+    errorData:
+      text === undefined
+        ? undefined
+        : excerptSanitizedStderr(text, { edge: 'head', maxLength: ACP_ERROR_DATA_LOG_MAX_LENGTH }),
+  };
 }
 
 export class AcpTimeoutError extends Error {
@@ -1238,7 +1297,13 @@ export class AcpClient {
         resolve: (resp) => {
           if (timer) clearTimeout(timer);
           log.info(
-            { method, id, durationMs: Date.now() - sentAt, hasError: !!resp.error },
+            {
+              method,
+              id,
+              durationMs: Date.now() - sentAt,
+              hasError: !!resp.error,
+              ...(resp.error ? acpErrorLogFields(resp.error) : {}),
+            },
             'ACP sendRequest: response received',
           );
           if (resp.error) {

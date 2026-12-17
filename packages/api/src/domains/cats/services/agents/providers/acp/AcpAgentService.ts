@@ -44,6 +44,7 @@ import {
   AcpProtocolError,
   AcpStreamIdleError,
   AcpTimeoutError,
+  acpProtocolErrorDetail,
 } from './AcpClient.js';
 import { type AcpLease, type AcpProcessPool, DEFAULT_ACP_IDLE_TTL_MS, type PoolKey } from './AcpProcessPool.js';
 import {
@@ -1490,12 +1491,9 @@ function classifyError(
   if (err instanceof AcpEmptyResponseError) return { errorCode: 'empty_response', errorMsg: err.message };
   if (err instanceof AcpImageInputError) return { errorCode: err.code, errorMsg: err.message };
   if (err instanceof AcpProtocolError) {
-    // JSON-RPC data.error carries the real cause (e.g. Kimi wraps exceptions
-    // as -32603 "Internal error" with the detail in data). Surface it.
-    const dataDetail =
-      typeof err.data === 'object' && err.data !== null && 'error' in (err.data as Record<string, unknown>)
-        ? String((err.data as Record<string, unknown>).error)
-        : null;
+    // JSON-RPC data carries the real cause (e.g. Kimi wraps exceptions as -32603 "Internal error"
+    // with the detail in data). Surface it.
+    const dataDetail = acpProtocolErrorDetail(err);
     const fullMsg = dataDetail ? `${err.message} — ${dataDetail}` : err.message;
 
     if (isAgentBusyError(err)) {

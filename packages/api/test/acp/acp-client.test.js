@@ -10,9 +10,8 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, it, mock } from 'node:test';
 
-const { AcpClient, AcpProtocolError, buildAcpSpawnLogFields } = await import(
-  '../../dist/domains/cats/services/agents/providers/acp/AcpClient.js'
-);
+const { AcpClient, AcpProtocolError, acpErrorLogFields, ACP_ERROR_DATA_LOG_MAX_LENGTH, buildAcpSpawnLogFields } =
+  await import('../../dist/domains/cats/services/agents/providers/acp/AcpClient.js');
 
 /** Create a minimal mock child process */
 function createMockChild() {
@@ -425,6 +424,58 @@ describe('AcpClient', () => {
     );
     // End mock streams to prevent hanging during afterEach cleanup
     agentStdout.end();
+  });
+
+  // MiniMax Code 0.8.8 rejects session/new with -32603 and the real cause in `data.details`.
+  // Agents disagree on that key and the error classifier only recognizes known ones, so the log
+  // fields are what keeps an unknown shape diagnosable without reproducing the failure: they must
+  // carry the sanitized, bounded raw data — never a token, never an unbounded blob.
+  it('keeps agent error data on the error and renders it for logs sanitized', async () => {
+    const { child, clientStdin, agentStdout } = createMockChild();
+    const data = { reason: `login failed for http://127.0.0.1:3003/x?token=${'abc123def456'.repeat(3)}`, attempt: 2 };
+    const error = { code: -32603, message: 'Internal error', data };
+
+    clientStdin.on('data', (chunk) => {
+      for (const line of chunk.toString().trim().split('\n')) {
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          setImmediate(() => agentStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error })}\n`));
+        }
+      }
+    });
+
+    client = new AcpClient({ command: 'fake', args: [], cwd: '/tmp', spawnFn: () => child });
+
+    await assert.rejects(
+      () => client.initialize(),
+      (err) => {
+        assert.ok(err instanceof AcpProtocolError);
+        assert.deepEqual(err.data, data, 'the classifier needs the untouched data');
+        const fields = acpErrorLogFields(error);
+        assert.equal(fields.errorCode, -32603);
+        assert.equal(fields.errorMessage, 'Internal error');
+        assert.match(fields.errorData, /login failed for http:\/\/127\.0\.0\.1:3003\/x\?\[QUERY_REDACTED\]/);
+        assert.match(fields.errorData, /"attempt":2/);
+        assert.doesNotMatch(fields.errorData, /abc123def456/);
+        return true;
+      },
+    );
+    agentStdout.end();
+  });
+
+  it('bounds agent error data rendered for logs and omits it when the agent sent none', () => {
+    assert.deepEqual(acpErrorLogFields({ code: -32000, message: 'Auth required' }), {
+      errorCode: -32000,
+      errorMessage: 'Auth required',
+      errorData: undefined,
+    });
+    const { errorData } = acpErrorLogFields({
+      code: -32603,
+      message: 'Internal error',
+      data: { details: 'cause '.repeat(2000) },
+    });
+    assert.match(errorData, /^\{"details":"cause cause/);
+    assert.ok(errorData.length <= ACP_ERROR_DATA_LOG_MAX_LENGTH);
   });
 
   it('P1-1: spawn ENOENT rejects initialize instead of crashing', async () => {

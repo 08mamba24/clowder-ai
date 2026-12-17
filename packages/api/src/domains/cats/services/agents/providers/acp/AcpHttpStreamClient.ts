@@ -35,6 +35,7 @@ import {
   AcpSessionCancelledError,
   AcpStreamIdleError,
   AcpTimeoutError,
+  acpErrorLogFields,
   buildAcpSpawnLogFields,
 } from './AcpClient.js';
 import { AcpCwdIdentityTracker } from './acp-cwd-identity.js';
@@ -608,7 +609,13 @@ export class AcpHttpStreamClient {
       }
       while (queue.length > 0) yield queue.shift()!;
       await streamPromise; // Ensure cleanup
-      if (promptError) throw promptError;
+      if (promptError) {
+        // Assigned inside stream callbacks only, so control-flow analysis cannot see its type here.
+        const error: unknown = promptError;
+        if (error instanceof AcpProtocolError)
+          log.info({ sessionId, ...acpErrorLogFields(error) }, 'ACP HTTP stream: agent returned an error');
+        throw promptError;
+      }
       return stopReason;
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
@@ -776,7 +783,16 @@ export class AcpHttpStreamClient {
       // For non-streaming requests, response is a single JSON object
       const text = await resp.text();
       const result = JSON.parse(text) as AcpResponse;
-      log.info({ method, id, durationMs: Date.now() - t0, hasError: !!result.error }, 'ACP HTTP response');
+      log.info(
+        {
+          method,
+          id,
+          durationMs: Date.now() - t0,
+          hasError: !!result.error,
+          ...(result.error ? acpErrorLogFields(result.error) : {}),
+        },
+        'ACP HTTP response',
+      );
 
       if (result.error) {
         throw new AcpProtocolError(result.error.code, result.error.message, result.error.data);
