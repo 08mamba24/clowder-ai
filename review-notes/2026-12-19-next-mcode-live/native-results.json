@@ -1,0 +1,366 @@
+{
+  "head": "d47132cb00261daee79eb3295929e0968dd7b84d",
+  "method": "Isolated native data copy, configured member service, real compaction route via Fastify inject, official MiniMax Code CLI 0.8.8 on Node 24.22.3. See validation.md.",
+  "runs": {
+    "m3": {
+      "model": "minimax/MiniMax-M3#none-thinking",
+      "head": "d47132cb00261daee79eb3295929e0968dd7b84d",
+      "node": "v24.22.3",
+      "startedAt": "2026-12-18T17:51:24.544Z",
+      "capability": {
+        "provider": "acp",
+        "carrier": "acp",
+        "reportsRuntimeWindow": true,
+        "authoritativeUsage": true,
+        "usageTelemetry": "conditional",
+        "nativeWindowControl": false,
+        "nativeCompressionControl": true,
+        "observesCompression": false,
+        "reason": "ACP context usage depends on the configured client."
+      },
+      "firstTurn": {
+        "nativeId": "mvs_6d43de2b55cf4c479bf204d3cf175041",
+        "text": "Saved.",
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 0,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "beforeCompact": {
+        "liveProcessCount": 1,
+        "idleProcessCount": 1,
+        "activeLeaseCount": 0,
+        "coldStartCount": 1,
+        "warmHitCount": 3,
+        "evictionCount": 0,
+        "zombieCleanupCount": 0
+      },
+      "compact": {
+        "status": 200,
+        "body": {
+          "outcome": "observed",
+          "transition": "context_compacted",
+          "replayed": false,
+          "contextEpoch": 2,
+          "contextMode": "cold",
+          "cursorState": "preserved",
+          "contextUsageStatus": "unavailable"
+        },
+        "elapsedMs": 2836,
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 4,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "stored": {
+        "compressionCount": 1,
+        "contextHealth": null
+      },
+      "continuation": {
+        "nativeId": "mvs_6d43de2b55cf4c479bf204d3cf175041",
+        "text": "MCodeMemory-5d197bcd",
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 5,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "ok": true,
+      "metricsAfterStop": {
+        "liveProcessCount": 0,
+        "idleProcessCount": 0,
+        "activeLeaseCount": 0,
+        "coldStartCount": 1,
+        "warmHitCount": 5,
+        "evictionCount": 0,
+        "zombieCleanupCount": 0
+      },
+      "finishedAt": "2026-12-18T17:51:41.579Z",
+      "privateDataRemoved": true
+    },
+    "m4": {
+      "model": "minimax/MiniMax-M4",
+      "head": "d47132cb00261daee79eb3295929e0968dd7b84d",
+      "node": "v24.22.3",
+      "startedAt": "2026-12-18T17:48:30.053Z",
+      "capability": {
+        "provider": "acp",
+        "carrier": "acp",
+        "reportsRuntimeWindow": true,
+        "authoritativeUsage": true,
+        "usageTelemetry": "conditional",
+        "nativeWindowControl": false,
+        "nativeCompressionControl": true,
+        "observesCompression": false,
+        "reason": "ACP context usage depends on the configured client."
+      },
+      "firstTurn": {
+        "nativeId": "mvs_504a5bf406ff45b5ae1cced85a50fd7e",
+        "text": "saved",
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 0,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "beforeCompact": {
+        "liveProcessCount": 1,
+        "idleProcessCount": 1,
+        "activeLeaseCount": 0,
+        "coldStartCount": 1,
+        "warmHitCount": 3,
+        "evictionCount": 0,
+        "zombieCleanupCount": 0
+      },
+      "compact": {
+        "status": 200,
+        "body": {
+          "outcome": "observed",
+          "transition": "context_compacted",
+          "replayed": false,
+          "contextEpoch": 2,
+          "contextMode": "cold",
+          "cursorState": "preserved",
+          "contextUsageStatus": "unavailable"
+        },
+        "elapsedMs": 6651,
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 4,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "stored": {
+        "compressionCount": 1,
+        "contextHealth": null
+      },
+      "continuation": {
+        "nativeId": "mvs_504a5bf406ff45b5ae1cced85a50fd7e",
+        "text": "MCodeMemory-1d22ef5d",
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 5,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "ok": true,
+      "metricsAfterStop": {
+        "liveProcessCount": 0,
+        "idleProcessCount": 0,
+        "activeLeaseCount": 0,
+        "coldStartCount": 1,
+        "warmHitCount": 5,
+        "evictionCount": 0,
+        "zombieCleanupCount": 0
+      },
+      "finishedAt": "2026-12-18T17:48:52.109Z",
+      "privateDataRemoved": true
+    },
+    "m31-flash": {
+      "model": "minimax/MiniMax-M3.1-Flash",
+      "head": "d47132cb00261daee79eb3295929e0968dd7b84d",
+      "node": "v24.22.3",
+      "startedAt": "2026-12-18T17:48:53.929Z",
+      "capability": {
+        "provider": "acp",
+        "carrier": "acp",
+        "reportsRuntimeWindow": true,
+        "authoritativeUsage": true,
+        "usageTelemetry": "conditional",
+        "nativeWindowControl": false,
+        "nativeCompressionControl": true,
+        "observesCompression": false,
+        "reason": "ACP context usage depends on the configured client."
+      },
+      "firstTurn": {
+        "nativeId": "mvs_b0925643188b4111838fc1a4046396bd",
+        "text": "saved",
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 0,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "beforeCompact": {
+        "liveProcessCount": 1,
+        "idleProcessCount": 1,
+        "activeLeaseCount": 0,
+        "coldStartCount": 1,
+        "warmHitCount": 3,
+        "evictionCount": 0,
+        "zombieCleanupCount": 0
+      },
+      "compact": {
+        "status": 200,
+        "body": {
+          "outcome": "observed",
+          "transition": "context_compacted",
+          "replayed": false,
+          "contextEpoch": 2,
+          "contextMode": "cold",
+          "cursorState": "preserved",
+          "contextUsageStatus": "unavailable"
+        },
+        "elapsedMs": 3164,
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 4,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "stored": {
+        "compressionCount": 1,
+        "contextHealth": null
+      },
+      "continuation": {
+        "nativeId": "mvs_b0925643188b4111838fc1a4046396bd",
+        "text": "MCodeMemory-1b4e72a2",
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 5,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "ok": true,
+      "metricsAfterStop": {
+        "liveProcessCount": 0,
+        "idleProcessCount": 0,
+        "activeLeaseCount": 0,
+        "coldStartCount": 1,
+        "warmHitCount": 5,
+        "evictionCount": 0,
+        "zombieCleanupCount": 0
+      },
+      "finishedAt": "2026-12-18T17:49:10.744Z",
+      "privateDataRemoved": true
+    },
+    "ds-flash": {
+      "model": "minimax/DeepSeek-Flash",
+      "head": "d47132cb00261daee79eb3295929e0968dd7b84d",
+      "node": "v24.22.3",
+      "startedAt": "2026-12-18T17:49:11.806Z",
+      "capability": {
+        "provider": "acp",
+        "carrier": "acp",
+        "reportsRuntimeWindow": true,
+        "authoritativeUsage": true,
+        "usageTelemetry": "conditional",
+        "nativeWindowControl": false,
+        "nativeCompressionControl": true,
+        "observesCompression": false,
+        "reason": "ACP context usage depends on the configured client."
+      },
+      "firstTurn": {
+        "nativeId": "mvs_dd415c5f35884650a35bcdf5aa08a4ce",
+        "text": "saved",
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 0,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "beforeCompact": {
+        "liveProcessCount": 1,
+        "idleProcessCount": 1,
+        "activeLeaseCount": 0,
+        "coldStartCount": 1,
+        "warmHitCount": 3,
+        "evictionCount": 0,
+        "zombieCleanupCount": 0
+      },
+      "compact": {
+        "status": 200,
+        "body": {
+          "outcome": "observed",
+          "transition": "context_compacted",
+          "replayed": false,
+          "contextEpoch": 2,
+          "contextMode": "cold",
+          "cursorState": "preserved",
+          "contextUsageStatus": "unavailable"
+        },
+        "elapsedMs": 3887,
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 4,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "stored": {
+        "compressionCount": 1,
+        "contextHealth": null
+      },
+      "continuation": {
+        "nativeId": "mvs_dd415c5f35884650a35bcdf5aa08a4ce",
+        "text": "MCodeMemory-8c8435c0",
+        "metrics": {
+          "liveProcessCount": 1,
+          "idleProcessCount": 1,
+          "activeLeaseCount": 0,
+          "coldStartCount": 1,
+          "warmHitCount": 5,
+          "evictionCount": 0,
+          "zombieCleanupCount": 0
+        }
+      },
+      "ok": true,
+      "metricsAfterStop": {
+        "liveProcessCount": 0,
+        "idleProcessCount": 0,
+        "activeLeaseCount": 0,
+        "coldStartCount": 1,
+        "warmHitCount": 5,
+        "evictionCount": 0,
+        "zombieCleanupCount": 0
+      },
+      "finishedAt": "2026-12-18T17:49:27.373Z",
+      "privateDataRemoved": true
+    }
+  }
+}
