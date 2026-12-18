@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { createMcodeNativeCompaction } from '../../dist/domains/cats/services/agents/providers/acp/mcode-native-compaction.js';
 import { AgentSessionBridgeService } from '../../dist/domains/cats/services/agents/session-contract/AgentSessionBridgeService.js';
 import { createAcpStdioLeases } from '../../dist/domains/cats/services/agents/session-contract/acp-stdio-leases.js';
 import { createAcpStdioSessionProvider } from '../../dist/domains/cats/services/agents/session-contract/acp-stdio-session-provider.js';
@@ -67,13 +68,15 @@ export function scriptedAcpMember({
   projectRoot,
   model = config.defaultModel,
   acpConfig = {},
+  multiplex = true,
+  nativeCompaction = false,
 }) {
   const lifetime = new AbortController();
   const leases = createAcpStdioLeases({
     lifetime: lifetime.signal,
     idleTtlMs: 60_000,
     maxProcesses: 1,
-    multiplex: true,
+    multiplex,
     createClient: () => {
       if (initializedClient)
         return new Proxy(initializedClient, {
@@ -115,12 +118,20 @@ export function scriptedAcpMember({
       resumeNativeSessionId: options?.sessionId,
     }),
   });
+  // Same composition as the configured member: one vendor request leases the same session pool.
+  const requestNativeCompaction = nativeCompaction
+    ? createMcodeNativeCompaction({ pool: leases, lifetime: lifetime.signal, projectRoot })
+    : undefined;
   const generation = randomUUID();
   return {
     provider,
+    leases,
     implementationSnapshot: () => ({ key: 'builtin:acp', clientId: config.clientId, generation }),
     getMetrics: leases.getMetrics,
-    contextCapability: provider.contextCapability,
+    contextCapability: requestNativeCompaction
+      ? () => ({ ...provider.contextCapability(), nativeCompressionControl: true })
+      : provider.contextCapability,
+    ...(requestNativeCompaction && { requestNativeCompaction }),
     captureInvocationOptions: provider.captureInvocationOptions,
     invoke: (prompt, options) => bridge.invoke(prompt, { invocationId: randomUUID(), ...options }),
     async stop() {

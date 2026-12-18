@@ -680,6 +680,9 @@ export interface ProviderContinuityPrompt {
  * `contextCompaction` item body itself carries no thread or turn identity.
  */
 export interface ProviderCompactionObservation {
+  readonly contextUsage?: { readonly usedTokens: number; readonly windowTokens: number };
+  /** The native compact succeeded, but no reliable usage metadata was reported. */
+  readonly contextUsageStatus?: 'unavailable';
   /** Stable, replay-suppressible identity for this compaction. */
   readonly eventId: string;
   /** The runtime this compaction actually applies to. Never inferred from a binding. */
@@ -1467,6 +1470,8 @@ export interface AgentService {
   /** Request provider-native compaction on an already bound, idle runtime. */
   requestNativeCompaction?(input: {
     readonly frozenL0Input?: import('@cat-cafe/shared/l0-input').FrozenL0Input;
+    /** Exact native working directory; defaults to the service project root. */
+    readonly workingDirectory?: string;
     readonly nativeSessionBinding?: import('@cat-cafe/shared').NativeSessionBinding;
     readonly userId?: string;
     /** Preserve a proven boundary even if the later control transport fails. */
@@ -1475,7 +1480,7 @@ export interface AgentService {
     readonly invocationId: string;
     readonly timeoutMs: number;
     readonly scope?: ProviderNativeControlScope;
-  }): Promise<ProviderCompactionObservation>;
+  }): Promise<ProviderCompactionObservation | { readonly outcome: 'not_needed' }>;
 
   /** F306: read or mutate the native goal for one exactly-bound runtime. */
   requestNativeGoal?(input: {

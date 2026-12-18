@@ -35,6 +35,7 @@ import {
   mintDshCredentialFile,
   prepareDshAcpSpawnForProject,
 } from '../providers/acp/dsh-acp-bootstrap.js';
+import { createMcodeNativeCompaction, isMcodeAcpLaunch } from '../providers/acp/mcode-native-compaction.js';
 import {
   applyZcodeHarnessSpawn,
   isZcodeHarnessCommand,
@@ -242,6 +243,9 @@ export function createConfiguredAcpMember(
     leases,
     assertCurrent,
   });
+  const requestNativeCompaction = isMcodeAcpLaunch(acpConfig)
+    ? createMcodeNativeCompaction({ pool: leases, lifetime: lifetime.signal, projectRoot })
+    : undefined;
   const info = { provider: config.provider ?? 'acp', model: launch.model ?? config.defaultModel };
   const bridge = new AgentSessionBridgeService({
     catId: profileId,
@@ -347,7 +351,10 @@ export function createConfiguredAcpMember(
       activeInvocationGuidance: 'unsupported',
     }),
     contextBinding: () => ({ model, source: 'service_spawn' }),
-    contextCapability: provider.contextCapability,
+    contextCapability: requestNativeCompaction
+      ? () => ({ ...provider.contextCapability(), nativeCompressionControl: true })
+      : provider.contextCapability,
+    ...(requestNativeCompaction && { requestNativeCompaction }),
     captureInvocationOptions(options) {
       if ('accountRef' in options && options.accountRef !== accountSource.account?.id)
         throw new StaleServiceSourceConflict('ACP selected account changed; refresh this member before admission.');
