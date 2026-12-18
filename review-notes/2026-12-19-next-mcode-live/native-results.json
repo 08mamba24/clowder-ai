@@ -1,12 +1,15 @@
 {
   "head": "d47132cb00261daee79eb3295929e0968dd7b84d",
   "method": "Isolated native data copy, configured member service, real compaction route via Fastify inject, official MiniMax Code CLI 0.8.8 on Node 24.22.3. See validation.md.",
+  "note": "m4, m31-flash and ds-flash ran at d47132cb00 with the first archived script. m3 is the rerun with the final script, whose only difference is the cleanup scope and structure; its code head is the evidence-only child of d47132cb00.",
   "runs": {
     "m3": {
       "model": "minimax/MiniMax-M3#none-thinking",
-      "head": "d47132cb00261daee79eb3295929e0968dd7b84d",
+      "head": "23b709e32923db27a5d70b5fa59afa4e747d18c0",
       "node": "v24.22.3",
-      "startedAt": "2026-12-18T17:51:24.544Z",
+      "startedAt": "2026-12-18T18:00:11.112Z",
+      "stage": "continuation",
+      "ok": true,
       "capability": {
         "provider": "acp",
         "carrier": "acp",
@@ -19,8 +22,8 @@
         "reason": "ACP context usage depends on the configured client."
       },
       "firstTurn": {
-        "nativeId": "mvs_6d43de2b55cf4c479bf204d3cf175041",
-        "text": "Saved.",
+        "nativeId": "mvs_28052ae648ae44979e95957842095949",
+        "text": "saved",
         "metrics": {
           "liveProcessCount": 1,
           "idleProcessCount": 1,
@@ -51,7 +54,7 @@
           "cursorState": "preserved",
           "contextUsageStatus": "unavailable"
         },
-        "elapsedMs": 2836,
+        "elapsedMs": 5975,
         "metrics": {
           "liveProcessCount": 1,
           "idleProcessCount": 1,
@@ -67,8 +70,8 @@
         "contextHealth": null
       },
       "continuation": {
-        "nativeId": "mvs_6d43de2b55cf4c479bf204d3cf175041",
-        "text": "MCodeMemory-5d197bcd",
+        "nativeId": "mvs_28052ae648ae44979e95957842095949",
+        "text": "MCodeMemory-2a749308",
         "metrics": {
           "liveProcessCount": 1,
           "idleProcessCount": 1,
@@ -79,7 +82,6 @@
           "zombieCleanupCount": 0
         }
       },
-      "ok": true,
       "metricsAfterStop": {
         "liveProcessCount": 0,
         "idleProcessCount": 0,
@@ -89,8 +91,8 @@
         "evictionCount": 0,
         "zombieCleanupCount": 0
       },
-      "finishedAt": "2026-12-18T17:51:41.579Z",
-      "privateDataRemoved": true
+      "privateDataRemoved": true,
+      "finishedAt": "2026-12-18T18:00:38.963Z"
     },
     "m4": {
       "model": "minimax/MiniMax-M4",
