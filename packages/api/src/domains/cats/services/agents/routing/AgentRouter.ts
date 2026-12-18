@@ -19,7 +19,7 @@
  */
 
 import type { CatId, CatRoutingError, MessageContent } from '@cat-cafe/shared';
-import { catRegistry, deploymentDefaults, escapeRegExp } from '@cat-cafe/shared';
+import { catRegistry, collectBreedMentionGroups, deploymentDefaults, escapeRegExp } from '@cat-cafe/shared';
 import type {
   RoutingPreviewReason,
   RoutingPreviewReasonKind,
@@ -994,37 +994,12 @@ export class AgentRouter {
     return { mentions, routing_warnings };
   }
 
-  private buildGroupMentionKeywordPatterns(): string[] {
-    const keywords = ['@全体参与者', '@thread', '@本帖', '@全体', '@all'];
-    for (const [breedId, info] of this.collectBreedGroups()) {
-      keywords.push(`@全体${info.displayName}`, `@all-${breedId}`);
-    }
-    return keywords.map((keyword) => keyword.toLowerCase()).sort((a, b) => b.length - a.length);
-  }
-
   private parseMentions(message: string): { mentions: CatId[]; routing_warnings: CatRoutingError[] } {
     const raw = this.parseMentionsRaw(message);
     return {
       mentions: raw.mentions.map((mention) => mention.catId),
       routing_warnings: raw.routing_warnings,
     };
-  }
-
-  private collectBreedGroups(): Map<string, { displayName: string; catIds: CatId[] }> {
-    const breedMap = new Map<string, { displayName: string; catIds: CatId[] }>();
-    for (const [catId, config] of Object.entries(catRegistry.getAllConfigs())) {
-      if (!config.breedId || !Object.hasOwn(this.services, catId)) continue;
-      const existing = breedMap.get(config.breedId);
-      if (existing) {
-        existing.catIds.push(catId as CatId);
-      } else {
-        breedMap.set(config.breedId, {
-          displayName: config.breedDisplayName ?? config.displayName,
-          catIds: [catId as CatId],
-        });
-      }
-    }
-    return breedMap;
   }
 
   /**
@@ -1080,11 +1055,21 @@ export class AgentRouter {
       });
     }
 
-    // Breed-scoped patterns: @全体{displayName} and @all-{breedId}
-    for (const [breedId, info] of this.collectBreedGroups()) {
-      const catIds = info.catIds;
-      patterns.push({ pattern: `@全体${info.displayName}`, resolve: async () => this.filterRoutableCats(catIds) });
-      patterns.push({ pattern: `@all-${breedId}`, resolve: async () => this.filterRoutableCats(catIds) });
+    const { byBreedId, byDisplayName } = collectBreedMentionGroups(
+      Object.values(catRegistry.getAllConfigs()).filter((cat) => Object.hasOwn(this.services, cat.id)),
+    );
+    // The visible alias addresses the named family. The ID alias still addresses that exact breed.
+    for (const [displayName, { members }] of byDisplayName) {
+      patterns.push({
+        pattern: `@全体${displayName}`,
+        resolve: async () => this.filterRoutableCats(members.map((cat) => cat.id)),
+      });
+    }
+    for (const [breedId, { members }] of byBreedId) {
+      patterns.push({
+        pattern: `@all-${breedId}`,
+        resolve: async () => this.filterRoutableCats(members.map((cat) => cat.id)),
+      });
     }
 
     // Global @all / @全体 (shortest — must be last)
