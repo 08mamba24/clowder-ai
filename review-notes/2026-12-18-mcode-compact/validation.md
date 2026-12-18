@@ -39,3 +39,11 @@ Finding source: message:0001797595622035-000159-37362856，reviewed HEAD 5af46c2
 - Node24.22.3：133项后端定向、103项侧栏、fork API171 + MCP6全过；API TypeScript通过。日志 /tmp/mcode-r3-{green,web,compat,tsc-final}.log。新增回归位于 packages/api/test/acp/mcode-compaction-continuation.test.js。
 - 本轮UI/API成功响应未变，复用上一轮六态Chromium及首轮四模型真实CLI同会话续聊证据；未重复浏览器/模型调用。live-acceptance.mjs 已按最终契约接受有真实用量或明确unavailable，不能把旧/context统计作为必需条件。
 - 没有重启日用、修改配置或关闭会话安全机制；仍待新HEAD独立复审及合入后Alpha隔离验收。
+
+## Feature 关联门禁更正
+
+代码 `a4234c9fbf7238e67906bed9e9239e54893253ce` 已由砚砚62独立 APPROVE（message:0001797596447559-000174-623832ff），无遗留 P1/P2；独立重跑139项后端与113项前端通过。
+
+此前 PR 正文和交接中的“feature truth通过”有误：`/tmp/mcode-r3-feature.log` 实为 `user-journey-undiscoverable`，检查退出1。作者把多命令 shell 最后一条 diff check 的退出0当成整批验证成功，漏核单独的门禁结果。该历史日志保持原样，不改写为成功。
+
+本次只在 F296 原文补充该 compact-native 成员适配的用户旅程与证据关联，并在计划中标明归属；F296 状态、owner、已关闭 AC 及代码目录保持不变。最终 source-tree 检查单独运行、单独核对工具退出码，结果记录到本次 PR 与 `/tmp/mcode-r4-feature.log`；复用已批准代码的行为测试，不因文档提交重跑无关测试。

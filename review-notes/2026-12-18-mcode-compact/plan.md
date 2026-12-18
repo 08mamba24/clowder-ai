@@ -2,6 +2,7 @@
 
 Source: message:0001797567724872-000564-770b8e42；续做 message:0001797589724277-000028-e8cc3755、message:0001797590346506-000062-4e19685d。
 Task: 0001797567798325-000571-a8d2ff0d。范围：米可3/4/31、墨墨现有侧栏按钮调用 MiniMax Code 原生压缩，原session继续，不自动重启日用。
+Feature association: [F296 既有 compact-native 入口](../../docs/features/F296-continuity-aware-context-injection.md#minimax-code-手动原生压缩适配pr-93)；保持 F296 原有状态与已关闭 AC，不新立 Feature 或宣称适配已部署。
 
 Architecture cell: cats/agents ACP native controls + session sidebar.
 Map delta: 原生会话与压缩仍由 MiniMax Code 拥有，epoch/cursor由既有ContextEpochOwner拥有；新增手动控制consumer，不迁移owner。
