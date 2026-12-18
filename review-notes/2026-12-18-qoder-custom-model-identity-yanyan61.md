@@ -90,3 +90,23 @@ the operator. The earlier mcode compaction task remains separate and unfinished.
   its synthetic callback token by design; rerunning under the isolated HOME with
   CAT_CAFE_MCP_TRANSPORT and CAT_CAFE_CREDENTIAL_FILE unset passed all 258. The
   production credential filtering was not changed to accommodate that fixture.
+
+## UTF-8 review delta after 2f9d7cb139
+
+- P2 confirmed: the shared plain-text reader decoded each stdout chunk separately.
+  A real child writes the first byte of `千问测试🐾`, then waits for the parent's
+  stdin acknowledgement before writing the remaining bytes. The production
+  catalog entrypoint returned `���问测试🐾` on RED. The fixture explicitly opens
+  stdin for this handshake; the catalog's actual argv and profile are unchanged.
+- Buffer raw stdout chunks, enforce the existing limit against raw byte lengths,
+  then decode the joined Buffer once. The shared path no longer corrupts a
+  multibyte character split between reads. No cap is added for callers that omit
+  `maxStdoutBytes`; cancellation, termination and NDJSON parsing are unchanged.
+- Consumer sweep: source consumers of plainText are the Qoder catalog and OpenCode
+  help discovery; both share this decoder. No new per-provider decoder is added.
+- GREEN: 268 Qoder/shared-spawner/supervisor/exit-drain/stall tests passed under
+  isolated HOME and disabled Redis. This includes the subprocess UTF-8 regression,
+  catalog cancellation/timeout/output-cap checks and existing plainText lifecycle
+  tests. Updated API TypeScript compilation and targeted Biome checks passed.
+- Fork compatibility prepared suite passed again: API 171 and MCP 6 tests.
+- No model inference, runtime activation or member configuration changes.

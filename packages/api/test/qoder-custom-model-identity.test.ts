@@ -60,6 +60,31 @@ test('catalog argv pins user settings and the member profile before a native rea
   assert.match(output, /MODEL/);
 });
 
+test('a native catalog preserves a UTF-8 display name split across stdout chunks', async () => {
+  const displayName = '千问测试🐾';
+  const expected = `${displayName} (${id})\n`;
+  const output = await listQoderModels(nativeInput, {
+    spawnFn: (_command, _args, options) => {
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          'const bytes=Buffer.from(process.argv[1]);process.stdout.write(bytes.subarray(0,1));' +
+            'process.stdin.once("data",()=>{process.stdout.end(bytes.subarray(1));process.stdin.destroy();});',
+          expected,
+        ],
+        { ...options, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      // Acknowledge the first byte only after stdout has delivered it. The
+      // remaining UTF-8 bytes must arrive in a later read, not a coalesced write.
+      child.stdout?.once('data', () => child.stdin?.end('continue'));
+      return child;
+    },
+  });
+  assert.equal(output, expected);
+  assert.deepEqual(resolveQoderCustomModelIdentity(output, id), { requestedModel: id, displayName });
+});
+
 test('a timed out native reader cannot turn a later clean exit into catalog success', async () => {
   const started = Date.now();
   await assert.rejects(
