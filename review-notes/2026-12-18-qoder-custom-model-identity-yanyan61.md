@@ -27,7 +27,8 @@ names retain their existing case-sensitive check. No custom model registry or
 credential copy is introduced, and native/Hub configuration is untouched.
 
 Cost: one short-lived read-only native CLI process for each custom-model invocation,
-bounded to 20 seconds and 1 MiB of output. No additional process for built-in models.
+with a 20-second deadline, shared bounded shutdown grace and 1 MiB of output.
+No additional process for built-in models.
 The native list contains display names and IDs; raw stderr is never published.
 
 Architecture cell: cats / agents / provider adapters.
@@ -65,3 +66,27 @@ authorized runtime activation before claiming the operator's next live chat work
 Flash additionally needs the operator to add its custom model through `/model` in
 the qoder-flash profile. Native configuration immutability reserves that action to
 the operator. The earlier mcode compaction task remains separate and unfinished.
+
+## Review delta after c8b702e473
+
+- P1: catalog argv now fixes `--setting-sources user`, exactly like inference. A
+  subprocess test asserts the actual catalog argv and member profile argument.
+- P2: the catalog reader now uses shared `spawnCli`, including supervised process
+  cleanup and SIGTERM-to-SIGKILL escalation. A committed deadline cannot become
+  success when the child exits later. Cancellation remains cancellation and never
+  asks the user to add a model. Real synthetic Node children exercise ignored
+  SIGTERM, cancellation and the plain-text 1 MiB limit. The shared spawner's new
+  optional byte cap leaves callers without that option unchanged.
+- P2: native 1.1.51 truncates keys longer than 40 characters. If no complete match
+  exists for a long ID, report identity_unverifiable instead of unavailable; the
+  user is explicitly told to preserve the existing configuration.
+- Actual 1.1.51 binary/profile lookup with user-only settings was repeated through
+  the new shared reader: Max maps correctly; Flash remains unavailable. No model
+  inference or configuration mutation was performed.
+- Review-delta verification: 258 Qoder and shared CLI lifecycle tests passed;
+  API fork compatibility 171 plus MCP capability projection 6 passed; updated
+  TypeScript build, Biome error-level and diff checks passed. One initial shared
+  test inherited this agent's stdio MCP credential-file mode and therefore lost
+  its synthetic callback token by design; rerunning under the isolated HOME with
+  CAT_CAFE_MCP_TRANSPORT and CAT_CAFE_CREDENTIAL_FILE unset passed all 258. The
+  production credential filtering was not changed to accommodate that fixture.

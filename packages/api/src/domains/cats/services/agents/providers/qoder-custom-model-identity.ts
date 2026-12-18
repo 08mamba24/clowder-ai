@@ -1,6 +1,10 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { resolveWindowsSpawnPlan } from '../../../../../utils/cli-spawn-win.js';
+import {
+  type CliSpawnerDeps,
+  isCliError,
+  isCliPlainTextResult,
+  isCliTimeout,
+  spawnCli,
+} from '../../../../../utils/cli-spawn.js';
 
 export interface QoderCustomModelIdentity {
   readonly requestedModel: string;
@@ -15,8 +19,6 @@ export interface QoderModelListInput {
   readonly signal?: AbortSignal;
 }
 
-const execute = promisify(execFile);
-
 /** Native 1.1.51 lists custom entries as `Display name (provider/model-id)`. */
 export function resolveQoderCustomModelIdentity(output: string, requestedModel: string): QoderCustomModelIdentity {
   const rows = output
@@ -29,6 +31,9 @@ export function resolveQoderCustomModelIdentity(output: string, requestedModel: 
   });
   const matches = custom.filter((entry) => entry.requestedModel === requestedModel);
   const entry = matches[0];
+  // The native list truncates keys longer than 40 characters. It cannot prove
+  // which full key owns that row; never tell the user to reinstall an existing model.
+  if (!entry && requestedModel.length > 40) throw new Error('qoder_custom_model_identity_unverifiable');
   if (!entry || matches.length !== 1) throw new Error('qoder_custom_model_unavailable');
   if (
     /^(?:auto|default)$/i.test(entry.displayName) ||
@@ -41,23 +46,48 @@ export function resolveQoderCustomModelIdentity(output: string, requestedModel: 
 }
 
 /** Read the exact member's catalog without starting an inference or opening a session. */
-export async function listQoderModels(input: QoderModelListInput): Promise<string> {
-  const args = ['--config-dir', input.profileDir, '--list-models'];
-  const plan = process.platform === 'win32' ? resolveWindowsSpawnPlan(input.binary, args) : undefined;
+export async function listQoderModels(
+  input: QoderModelListInput,
+  deps: Pick<CliSpawnerDeps, 'spawnFn' | 'terminationGraces'> & { timeoutMs?: number } = {},
+): Promise<string> {
+  if (input.signal?.aborted) throw new Error('qoder_custom_model_catalog_cancelled');
+  const { timeoutMs = 20_000, ...spawnDeps } = deps;
+  const deadline = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    deadline.abort();
+  }, timeoutMs);
+  const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
+  let output: string | undefined;
+  let failed = false;
   try {
-    const { stdout } = await execute(plan?.command ?? input.binary, plan?.args ?? args, {
-      cwd: input.workingDirectory,
-      env: input.env,
-      ...(plan?.shell ? { shell: plan.shell } : {}),
-      ...(input.signal ? { signal: input.signal } : {}),
-      encoding: 'utf8',
-      timeout: 20_000,
-      maxBuffer: 1024 * 1024,
-      windowsHide: true,
-    });
-    return stdout;
+    for await (const event of spawnCli(
+      {
+        command: input.binary,
+        args: ['--config-dir', input.profileDir, '--setting-sources', 'user', '--list-models'],
+        cwd: input.workingDirectory,
+        env: Object.fromEntries(
+          Object.entries(input.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+        ),
+        inheritParentEnv: false,
+        bindExecutionOwner: false,
+        signal,
+        outputMode: 'plainText',
+        maxStdoutBytes: 1024 * 1024,
+      },
+      spawnDeps,
+    )) {
+      if (isCliPlainTextResult(event) && event.exitCode === 0 && event.signal === null) output = event.stdout;
+      if (isCliError(event) || isCliTimeout(event)) failed = true;
+    }
   } catch {
-    // execFile errors contain native stdout/stderr; do not publish credentials or raw logs.
-    throw new Error('qoder_custom_model_catalog_unavailable');
+    failed = true;
+  } finally {
+    clearTimeout(timer);
   }
+  if (input.signal?.aborted) throw new Error('qoder_custom_model_catalog_cancelled');
+  if (timedOut) throw new Error('qoder_custom_model_catalog_timeout');
+  if (failed || output === undefined) throw new Error('qoder_custom_model_catalog_unavailable');
+  return output;
 }

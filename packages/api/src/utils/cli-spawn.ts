@@ -762,6 +762,7 @@ export async function* spawnCli(
 
     if (options.outputMode === 'plainText') {
       const stdoutChunks: string[] = [];
+      let stdoutBytes = 0;
       const plaintext = (stdoutDrain.stream as AsyncIterable<Buffer | string>)[Symbol.asyncIterator]();
       let pendingNext = plaintext.next();
 
@@ -823,6 +824,10 @@ export async function* spawnCli(
         const { done, value } = raceResult.result;
         if (done) break;
 
+        stdoutBytes += Buffer.byteLength(value);
+        if (options.maxStdoutBytes !== undefined && stdoutBytes > options.maxStdoutBytes) {
+          throw new Error('CLI plain-text stdout exceeds the configured byte limit');
+        }
         stdoutChunks.push(value.toString());
         if (terminationStreamDrainDeadline === undefined) {
           resetTimeout();

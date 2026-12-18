@@ -1146,11 +1146,18 @@ export class QoderAgentService implements AgentService {
         });
         customIdentity = resolveQoderCustomModelIdentity(catalog, this.config.model);
       } catch (error) {
+        if (signal?.aborted) {
+          yield this.error('qoder invoke cancelled during model catalog query');
+          return;
+        }
         const code = error instanceof Error ? error.message : 'qoder_custom_model_catalog_unavailable';
-        yield this.error(
-          `qoder invoke rejected: ${code}: ${this.config.model}. ` +
-            `请在此成员的 Qoder 配置目录 ${this.config.profileDir} 中用 /model 添加并验证该模型，再重试。`,
-        );
+        const hint =
+          code === 'qoder_custom_model_unavailable'
+            ? `请在此成员的 Qoder 配置目录 ${this.config.profileDir} 中用 /model 添加并验证该模型，再重试。`
+            : code === 'qoder_custom_model_identity_unverifiable'
+              ? '当前 CLI 目录输出不能验证完整模型 ID；请保留现有配置，不要重复添加模型。'
+              : '未能读取或验证此成员的模型目录，请检查 CLI 状态后重试。';
+        yield this.error(`qoder invoke rejected: ${code}: ${this.config.model}. ${hint}`);
         return;
       }
     }

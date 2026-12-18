@@ -420,7 +420,7 @@ test('cancellation during custom catalog discovery never records or launches a m
       return fakeChild([]);
     },
   });
-  await runInvoke(svc, 'cancelled prompt', {
+  const out = await runInvoke(svc, 'cancelled prompt', {
     workingDirectory: '/tmp',
     signal: controller.signal,
     beforeProviderLaunch: async () => {
@@ -429,6 +429,16 @@ test('cancellation during custom catalog discovery never records or launches a m
   });
   assert.equal(recorded, 0);
   assert.equal(spawned, 0);
+  assert.ok(out[0]?.error?.includes('aborted'));
+  assert.ok(!out[0]?.error?.includes('/model'));
+});
+
+test('an unverifiable long custom ID never asks the operator to add the model again', async () => {
+  const id = `provider/${'x'.repeat(55)}`;
+  const svc = makeSvc({ model: id, listModels: async () => `MODEL\nCustom (${id.slice(0, 39)}…)\n` });
+  const out = await runInvoke(svc, 'reply ok', { workingDirectory: '/tmp' });
+  assert.match(out[0]?.error ?? '', /identity_unverifiable/);
+  assert.ok(!out[0]?.error?.includes('/model 添加'));
 });
 
 test('L2: init gate accepts only the exact basic + readonly-memory surface and a connected memory server', () => {
