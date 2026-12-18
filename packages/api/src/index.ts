@@ -4,6 +4,7 @@ import {
   kimiNativeMemberPreparation,
   kimiScopedAcpMemberPreparation,
 } from './config/native-accounts/kimi-member-preparation.js';
+import { registerQoderHostSessions } from './config/native-accounts/qoder-member-preparation.js';
 import { resolveInitialBuildRevision } from './config/runtime-deployment-revision.js';
 import { hasRecentWorkPublication } from './domains/cats/services/agents/routing/recent-global-work-reader.js';
 import { agyAcpMemberPreparation } from './domains/cats/services/agents/session-contract/agy-acp-role-instructions.js';
@@ -12,10 +13,6 @@ import {
   sessionImplementationKey,
 } from './domains/cats/services/agents/session-contract/implementation-registry.js';
 import { parsePluginAgentRef } from './domains/cats/services/agents/session-contract/plugin-agent-provider.js';
-import {
-  qoderSessionRef,
-  registerQoderHostSessions,
-} from './domains/cats/services/agents/session-contract/qoder-host-session.js';
 import {
   RegisteredSessionAgentService,
   selectSessionAgentService,
@@ -40,6 +37,7 @@ import {
   codexAdapter,
   kimiAdapter,
   matchesRuntimeOfficialAgentProvider,
+  qoderSessionRef,
   resolveRuntimeMemberSessionRef,
 } from './domains/plugin/declared/agent-adapter-official-clients.js';
 import { declaredAgentSessionProviders } from './domains/plugin/declared/declared-agent-session-providers.js';
@@ -1989,7 +1987,8 @@ async function initializeApi(
                     registry: sessionImplementations,
                     metadata: {
                       provider:
-                        sessionRef === qoderSessionRef || config.clientId === 'kimi'
+                        sessionImplementationKey(sessionRef) === sessionImplementationKey(qoderSessionRef) ||
+                        config.clientId === 'kimi'
                           ? config.clientId
                           : (config.provider ?? 'acp'),
                       model: getCatModel(id),

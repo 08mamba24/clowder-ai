@@ -20,6 +20,9 @@ export class AcpSessionProvider implements Contract.AgentSessionProvider {
     private readonly deps: {
       catId: CatId;
       service: AcpService;
+      projectTerminalResult?(
+        message: AgentMessage,
+      ): Extract<Contract.AgentSessionEvent, { type: 'done' }>['hostTerminalResult'];
       prepareHostService?(): Promise<AgentService>;
       hostService?(): AgentService | undefined;
       bindHostService?(service: AgentService): Contract.AgentSessionProvider | undefined;
@@ -199,15 +202,13 @@ export class AcpSessionProvider implements Contract.AgentSessionProvider {
           disposition: message.errorDisposition ?? 'terminal',
         };
       case 'done': {
-        const { requestedModel, modelProvenance, qoderBilling } = message.metadata ?? {};
+        const hostTerminalResult = this.deps.projectTerminalResult?.(message);
         return {
           ...base,
           type: 'done',
           errorCode: message.errorCode,
           providerTeardown: message.providerTeardown,
-          ...(message.metadata?.provider === 'qoder'
-            ? { qoderMetadata: { requestedModel, modelProvenance, qoderBilling } }
-            : {}),
+          ...(hostTerminalResult ? { hostTerminalResult } : {}),
           outcome: session.active?.controller.signal.aborted ? 'cancelled' : message.errorCode ? 'failed' : 'completed',
         };
       }

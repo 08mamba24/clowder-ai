@@ -1,17 +1,40 @@
 import type { CatId } from '@cat-cafe/shared';
-import type { AgentMessage, AgentService } from '../../types.js';
-import { type RegisterQoderAgentServiceInput, registerQoderAgentService } from '../providers/qoder-service-factory.js';
-import { AgentServiceUnavailableError } from '../registry/AgentServiceUnavailableError.js';
-import { AcpSessionProvider } from './acp-session-provider.js';
-import type { HostSessionImplementation, SessionImplementationRegistry } from './implementation-registry.js';
+import {
+  type RegisterQoderAgentServiceInput,
+  registerQoderAgentService,
+} from '../../domains/cats/services/agents/providers/qoder-service-factory.js';
+import { AgentServiceUnavailableError } from '../../domains/cats/services/agents/registry/AgentServiceUnavailableError.js';
+import { AcpSessionProvider } from '../../domains/cats/services/agents/session-contract/acp-session-provider.js';
+import type {
+  HostSessionImplementation,
+  SessionImplementationRegistry,
+} from '../../domains/cats/services/agents/session-contract/implementation-registry.js';
+import type { AgentMessage, AgentService } from '../../domains/cats/services/types.js';
+import { qoderSessionRef } from '../../domains/plugin/declared/agent-adapter-official-clients.js';
 
-export const qoderSessionRef = { builtin: 'qoder' } as const;
+function projectQoderTerminalResult({ metadata }: AgentMessage) {
+  if (!metadata) return undefined;
+  const { requestedModel, modelProvenance, qoderBilling } = metadata;
+  return { metadata: { requestedModel, modelProvenance, qoderBilling }, estimateTokenCost: false as const };
+}
 
 function adaptQoderService(service: AgentService, catId: CatId): AgentService {
   return {
     supportsToolExecutionPolicy: service.supportsToolExecutionPolicy?.bind(service),
     contextCapability: service.contextCapability?.bind(service),
     async *invoke(prompt, options) {
+      if (options?.spawnCliOverride) {
+        const errorCode = 'qoder_transport_unsupported';
+        yield {
+          type: 'error',
+          catId,
+          timestamp: Date.now(),
+          errorCode,
+          error: 'Qoder Host sessions require the supervised CLI runner and cannot run in the tmux agent gateway.',
+        };
+        yield { type: 'done', catId, timestamp: Date.now(), errorCode };
+        return;
+      }
       let terminal: AgentMessage | undefined;
       let failure: AgentMessage | undefined;
       for await (const message of service.invoke(prompt, options)) {
@@ -21,14 +44,12 @@ function adaptQoderService(service: AgentService, catId: CatId): AgentService {
           yield message;
         }
       }
-      // The default Qoder runner waits for supervised process exit and releases
-      // its leases before EOF. An injected carrier need not furnish that proof.
+      // The supervised Qoder runner waits for process exit and releases its leases before EOF.
       yield terminal ?? {
         type: 'done',
         catId,
         timestamp: Date.now(),
         errorCode: options?.signal?.aborted ? 'cancelled' : (failure?.errorCode ?? 'provider_error'),
-        ...(options?.spawnCliOverride ? { providerTeardown: 'unconfirmed' } : {}),
       };
     },
   };
@@ -38,6 +59,7 @@ export function createQoderHostSession(catId: CatId, prepare: () => AgentService
   let current: { service: AgentService; provider: AcpSessionProvider } | undefined;
   const session = new AcpSessionProvider({
     catId,
+    projectTerminalResult: projectQoderTerminalResult,
     service: {
       invoke(prompt, options) {
         if (!current) throw new Error('Qoder session service is unavailable');
@@ -47,7 +69,10 @@ export function createQoderHostSession(catId: CatId, prepare: () => AgentService
     async prepareHostService() {
       current = undefined;
       const service = adaptQoderService(prepare(), catId);
-      current = { service, provider: new AcpSessionProvider({ catId, service }) };
+      current = {
+        service,
+        provider: new AcpSessionProvider({ catId, service, projectTerminalResult: projectQoderTerminalResult }),
+      };
       return service;
     },
     hostService: () => current?.service,

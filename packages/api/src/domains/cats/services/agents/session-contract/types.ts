@@ -239,8 +239,11 @@ export type TurnEvent = { scope: 'turn'; sessionId: HostSessionId; turn: TurnRef
       outcome: 'completed' | 'cancelled' | 'failed';
       errorCode?: string;
       providerTeardown?: Service.AgentMessage['providerTeardown'];
-      /** Extra terminal metadata from a Host-owned Qoder service, outside Worker wire. */
-      qoderMetadata?: Pick<Service.MessageMetadata, 'requestedModel' | 'modelProvenance' | 'qoderBilling'>;
+      /** Host-owned result metadata, outside the Worker wire schema. */
+      hostTerminalResult?: {
+        metadata: Partial<Service.MessageMetadata>;
+        estimateTokenCost?: false;
+      };
     }
 );
 

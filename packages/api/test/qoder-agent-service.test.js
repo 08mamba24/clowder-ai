@@ -917,13 +917,13 @@ function makeSvc(overrides = {}) {
   });
 }
 
-test('the Host session bridge retains Qoder result metadata and settles a refused resume without launching', async (t) => {
+test('the Host session bridge retains Qoder metadata and settles refused turns without launching', async (t) => {
   const nativeId = 'f8a72ea8-b30d-44b8-82e0-48c0a7f020f5';
   const sessionRoot = '../dist/domains/cats/services/agents/session-contract';
   const { SessionImplementationRegistry } = await import(`${sessionRoot}/implementation-registry.js`);
-  const { createQoderHostSession, qoderSessionRef } = await import(`${sessionRoot}/qoder-host-session.js`);
+  const { createQoderHostSession } = await import('../dist/config/native-accounts/qoder-member-preparation.js');
   const { RegisteredSessionAgentService } = await import(`${sessionRoot}/registered-session-agent-service.js`);
-  const { resolveRuntimeMemberSessionRef } = await import(
+  const { qoderSessionRef, resolveRuntimeMemberSessionRef } = await import(
     '../dist/domains/plugin/declared/agent-adapter-official-clients.js'
   );
   const ref = resolveRuntimeMemberSessionRef({ clientId: 'qoder', carrier: 'cli' });
@@ -966,6 +966,7 @@ test('the Host session bridge retains Qoder result metadata and settles a refuse
   assert.equal(launches[1].cwd, options.workingDirectory);
   assert.ok(launches[1].argv.includes(nativeId));
   assert.equal(resumed.at(-1).providerOutcome, 'completed');
+  assert.equal(successful.at(-1).metadata.model, 'Auto');
   assert.equal(successful.at(-1).metadata.requestedModel, 'Auto');
   assert.equal(successful.at(-1).metadata.modelProvenance, 'explicit-cli-flag');
   assert.ok(successful.at(-1).metadata.qoderBilling?.credits > 0);
@@ -973,6 +974,19 @@ test('the Host session bridge retains Qoder result metadata and settles a refuse
   assert.match(refused.find((message) => message.type === 'error').error, /resume.*audit/i);
   assert.equal(refused.at(-1).providerOutcome, 'failed');
   assert.equal(refused.at(-1).providerTeardown, undefined);
+
+  const unsupportedTransport = await runInvoke(bridge, 'hello', {
+    ...options,
+    invocationId: 'unsupported-transport',
+    spawnCliOverride() {
+      launches.push({ carrier: 'override' });
+      throw new Error('an unproved transport must never be called');
+    },
+  });
+  assert.equal(unsupportedTransport.at(-1).errorCode, 'qoder_transport_unsupported');
+  assert.equal(unsupportedTransport.at(-1).providerOutcome, 'failed');
+  assert.equal(unsupportedTransport.at(-1).providerTeardown, undefined);
+  assert.equal(launches.length, 2);
 });
 
 function controlledFixture(name = 'tool-use', githubRead = false) {

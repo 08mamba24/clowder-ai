@@ -5,7 +5,6 @@ import {
   sessionImplementationKey,
 } from '../../cats/services/agents/session-contract/implementation-registry.js';
 import { parsePluginAgentRef } from '../../cats/services/agents/session-contract/plugin-agent-provider.js';
-import { qoderSessionRef } from '../../cats/services/agents/session-contract/qoder-host-session.js';
 import { BUNDLED_AGENT_BINDINGS } from '../bundled-plugin-definitions.js';
 import type { PluginPackageProvenance } from '../host-inventory/types.js';
 import { createOfficialAgentBindings } from './agent-adapter/official-agent-bindings.js';
@@ -51,6 +50,7 @@ export const openCodeRunJsonAdapterRef = `plugin:${openCodeAdapter.pluginId}/ope
 export const openCodeAdapterRef = `plugin:${openCodeAdapter.pluginId}/${openCodeAdapter.contributionId}` as const;
 export const kimiAdapter = { pluginId: 'official.agent-kimi', contributionId: 'kimi' } as const;
 export const kimiAdapterRef = `plugin:${kimiAdapter.pluginId}/${kimiAdapter.contributionId}` as const;
+export const qoderSessionRef = { builtin: 'qoder' } as const;
 
 export const officialAgentBindings = createOfficialAgentBindings(BUNDLED_AGENT_BINDINGS);
 

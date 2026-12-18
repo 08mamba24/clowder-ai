@@ -173,10 +173,10 @@ export function projectSessionEvent(
     ...(event.type === 'error' && event.cliDiagnostics ? { cliDiagnostics: event.cliDiagnostics } : {}),
     ...(Object.hasOwn(event, 'messageUsage') ? { usage: event.messageUsage } : {}),
     ...(event.sessionRebuild ? { sessionRebuild: event.sessionRebuild } : {}),
-    ...(event.type === 'done' && event.qoderMetadata ? event.qoderMetadata : {}),
+    ...(event.type === 'done' ? event.hostTerminalResult?.metadata : {}),
   };
   const servedModel = event.type === 'done' && event.outcome === 'completed' ? event.nativeServedModel : undefined;
-  if (event.type === 'done' && projectedMetadata.usage && !event.qoderMetadata)
+  if (event.type === 'done' && projectedMetadata.usage && event.hostTerminalResult?.estimateTokenCost !== false)
     projectedMetadata.usage = estimateTerminalUsage(
       projectedMetadata.usage,
       servedModel?.servedModel ?? metadata.model,
