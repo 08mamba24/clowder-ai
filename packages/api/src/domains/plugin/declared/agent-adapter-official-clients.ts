@@ -5,6 +5,7 @@ import {
   sessionImplementationKey,
 } from '../../cats/services/agents/session-contract/implementation-registry.js';
 import { parsePluginAgentRef } from '../../cats/services/agents/session-contract/plugin-agent-provider.js';
+import { qoderSessionRef } from '../../cats/services/agents/session-contract/qoder-host-session.js';
 import { BUNDLED_AGENT_BINDINGS } from '../bundled-plugin-definitions.js';
 import type { PluginPackageProvenance } from '../host-inventory/types.js';
 import { createOfficialAgentBindings } from './agent-adapter/official-agent-bindings.js';
@@ -68,7 +69,8 @@ export function resolveRuntimeMemberSessionRef(
   legacy?: SessionImplementationRef,
   nested?: unknown,
 ): SessionImplementationRef | undefined {
-  return officialAgentBindings.resolve(member, legacy, nested);
+  const resolved = officialAgentBindings.resolve(member, legacy, nested);
+  return resolved ?? (member.clientId === 'qoder' && member.carrier === 'cli' ? qoderSessionRef : undefined);
 }
 
 export function hasCodexAppServerBinding(member: Parameters<typeof resolveRuntimeMemberSessionRef>[0]) {

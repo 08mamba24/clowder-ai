@@ -198,14 +198,19 @@ export class AcpSessionProvider implements Contract.AgentSessionProvider {
           message: message.error ?? '',
           disposition: message.errorDisposition ?? 'terminal',
         };
-      case 'done':
+      case 'done': {
+        const { requestedModel, modelProvenance, qoderBilling } = message.metadata ?? {};
         return {
           ...base,
           type: 'done',
           errorCode: message.errorCode,
           providerTeardown: message.providerTeardown,
+          ...(message.metadata?.provider === 'qoder'
+            ? { qoderMetadata: { requestedModel, modelProvenance, qoderBilling } }
+            : {}),
           outcome: session.active?.controller.signal.aborted ? 'cancelled' : message.errorCode ? 'failed' : 'completed',
         };
+      }
       case 'system_info':
       case 'provider_signal':
       case 'liveness_signal':

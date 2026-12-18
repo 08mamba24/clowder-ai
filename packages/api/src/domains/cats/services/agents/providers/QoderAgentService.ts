@@ -1548,7 +1548,7 @@ export class QoderAgentService implements AgentService {
       modelProvenance: 'explicit-cli-flag',
       usage,
       ...(billing ? { qoderBilling: billing } : {}),
-    } as unknown as NonNullable<AgentMessage['metadata']>;
+    };
     yield done;
   }
 

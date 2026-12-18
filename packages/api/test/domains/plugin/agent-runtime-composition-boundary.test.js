@@ -136,7 +136,7 @@ test('the registered-agent fallback accepts only an unbound ACP member', () => {
     (node) =>
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
-      node.expression.text === 'createConfiguredAcpMember',
+      node.expression.text === 'prepareConfiguredAcpMember',
   );
   assert.equal(factories.length, 1, 'the fallback constructs only a configured ACP member');
   const services = expressions.flatMap((node) =>

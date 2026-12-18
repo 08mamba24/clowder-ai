@@ -13,6 +13,10 @@ import {
 } from './domains/cats/services/agents/session-contract/implementation-registry.js';
 import { parsePluginAgentRef } from './domains/cats/services/agents/session-contract/plugin-agent-provider.js';
 import {
+  qoderSessionRef,
+  registerQoderHostSessions,
+} from './domains/cats/services/agents/session-contract/qoder-host-session.js';
+import {
   RegisteredSessionAgentService,
   selectSessionAgentService,
 } from './domains/cats/services/agents/session-contract/registered-session-agent-service.js';
@@ -213,8 +217,8 @@ import { AgentServiceUnavailableError } from './domains/cats/services/agents/reg
 import { createPostCompactContextProjector } from './domains/cats/services/agents/routing/post-compact-context-projector.js';
 import {
   type ConfiguredAcpMember,
-  prepareConfiguredAcpMember,
   createDeclaredAcpMember,
+  prepareConfiguredAcpMember,
 } from './domains/cats/services/agents/session-contract/configured-acp-member.js';
 import { FreshnessAttentionEventLog } from './domains/cats/services/freshness/FreshnessAttentionEventLog.js';
 import { FreshnessInvocationStateStore } from './domains/cats/services/freshness/FreshnessInvocationStateStore.js';
@@ -224,12 +228,10 @@ import {
   AuditEventTypes,
   createDraftStore,
   createInvocationRecordStore,
-  createQoderAgentService,
   createSessionChainStore,
   createTurnExecutionStore,
   DeliveryCursorStore,
   getEventAuditLog,
-  registerQoderAgentService,
 } from './domains/cats/services/index.js';
 import {
   getPushNotificationService,
@@ -1919,6 +1921,18 @@ async function initializeApi(
   const sessionContractSettings = readSessionContractSettings(process.env);
   for (const warning of sessionContractSettings.warnings) app.log.warn(warning);
   const sessionImplementations = new SessionImplementationRegistry();
+  const disposeQoderHostSession = registerQoderHostSessions(sessionImplementations, (catId) => {
+    const config = catRegistry.tryGet(catId)?.config;
+    if (config?.clientId !== 'qoder' || config.carrier !== 'cli') return;
+    const projectRoot = resolveActiveProjectRoot();
+    return {
+      catId,
+      config,
+      projectRoot,
+      accountRef: resolveBoundAccountRefForCat(projectRoot, catId, config),
+      log: { warn: (message) => app.log.warn(message) },
+    };
+  });
   const registeredSessionServices = new Map<string, RegisteredSessionAgentService>();
   const nativeRealtimeCompanionEnabled = isNativeRealtimeCompanionDeployment(process.env.CAT_CAFE_DEPLOYMENT_ID);
 
@@ -1964,6 +1978,7 @@ async function initializeApi(
                 const previous = registeredSessionServices.get(id);
                 if (previous && previous.implementationKey !== sessionImplementationKey(sessionRef)) {
                   await previous.releaseAll('member_binding_changed');
+                  await disposeQoderHostSession(catId);
                   registeredSessionServices.delete(id);
                 }
                 const registered =
@@ -1973,7 +1988,10 @@ async function initializeApi(
                     ref: sessionRef,
                     registry: sessionImplementations,
                     metadata: {
-                      provider: config.clientId === 'kimi' ? 'kimi' : (config.provider ?? 'acp'),
+                      provider:
+                        sessionRef === qoderSessionRef || config.clientId === 'kimi'
+                          ? config.clientId
+                          : (config.provider ?? 'acp'),
                       model: getCatModel(id),
                     },
                     ...(config.clientId === 'kimi' &&
@@ -2018,30 +2036,6 @@ async function initializeApi(
                 return registered;
               },
               async () => {
-                // ── Fork-owned native carrier: Qoder (qodercn) ──
-                // upstream/next dropped the per-clientId switch; Qoder has no ACP
-                // transport, so it keeps the fork's dedicated service + fail-closed
-                // registration gate (F317 Slice 2 single source of truth).
-                if (config.clientId === 'qoder') {
-                  const qoderRegistration = registerQoderAgentService({
-                    catId: createCatId(id),
-                    config,
-                    projectRoot,
-                    accountRef: resolveBoundAccountRefForCat(projectRoot, id, config),
-                    log: { warn: (msg: string) => app.log.warn(msg) },
-                  });
-                  if (!qoderRegistration.ok) {
-                    app.log.warn(
-                      '[qoder-factory] cat "' +
-                        id +
-                        '" registration rejected: ' +
-                        qoderRegistration.reason +
-                        '. Cat not registered (fail closed).',
-                    );
-                    return;
-                  }
-                  return qoderRegistration.service;
-                }
                 if (config.carrier !== 'acp') {
                   agentRegistry.markUnavailable(id, {
                     code: 'AGENT_PLUGIN_BINDING_REQUIRED',
@@ -2095,6 +2089,7 @@ async function initializeApi(
       for (const [id, registered] of registeredSessionServices) {
         if (activeRegisteredSessionIds.has(id)) continue;
         await registered.releaseAll('member_removed');
+        await disposeQoderHostSession(createCatId(id));
         registeredSessionServices.delete(id);
       }
       for (const [id, member] of catalogAcpMembers) {

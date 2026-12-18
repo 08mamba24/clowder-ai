@@ -917,6 +917,64 @@ function makeSvc(overrides = {}) {
   });
 }
 
+test('the Host session bridge retains Qoder result metadata and settles a refused resume without launching', async (t) => {
+  const nativeId = 'f8a72ea8-b30d-44b8-82e0-48c0a7f020f5';
+  const sessionRoot = '../dist/domains/cats/services/agents/session-contract';
+  const { SessionImplementationRegistry } = await import(`${sessionRoot}/implementation-registry.js`);
+  const { createQoderHostSession, qoderSessionRef } = await import(`${sessionRoot}/qoder-host-session.js`);
+  const { RegisteredSessionAgentService } = await import(`${sessionRoot}/registered-session-agent-service.js`);
+  const { resolveRuntimeMemberSessionRef } = await import(
+    '../dist/domains/plugin/declared/agent-adapter-official-clients.js'
+  );
+  const ref = resolveRuntimeMemberSessionRef({ clientId: 'qoder', carrier: 'cli' });
+  assert.deepEqual(ref, qoderSessionRef);
+  const launches = [];
+  const service = makeSvc({
+    profileFs: memFs(
+      new Map([
+        ['/p/.auth/user', 't'],
+        ['/p/.account-fingerprint', 'f'.repeat(16)],
+        [`/p/projects/-tmp-wksp/${nativeId}.jsonl`, '{}'],
+      ]),
+    ),
+    spawnFn: (_command, argv, { cwd }) => {
+      launches.push({ argv, cwd });
+      return fakeChild(fixtureLines('success'));
+    },
+  });
+  const registry = new SessionImplementationRegistry();
+  const provider = createQoderHostSession(CAT, () => service);
+  registry.register(ref, () => provider);
+  const bridge = new RegisteredSessionAgentService({
+    catId: CAT,
+    ref,
+    registry,
+    metadata: { provider: 'qoder', model: 'Auto' },
+  });
+  t.after(() => bridge.releaseAll('test'));
+  await bridge.prepare();
+  const options = { workingDirectory: '/tmp/wksp', hostSessionId: 'qoder-thread' };
+  const successful = await runInvoke(bridge, 'hello', { ...options, invocationId: 'success' });
+  const resume = { ...options, sessionId: nativeId, requireExactResume: true };
+  const resumed = await runInvoke(bridge, 'hello again', { ...resume, invocationId: 'resumed' });
+  const refused = await runInvoke(bridge, 'hello elsewhere', {
+    ...resume,
+    workingDirectory: '/tmp/another-workspace',
+    invocationId: 'refused',
+  });
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1].cwd, options.workingDirectory);
+  assert.ok(launches[1].argv.includes(nativeId));
+  assert.equal(resumed.at(-1).providerOutcome, 'completed');
+  assert.equal(successful.at(-1).metadata.requestedModel, 'Auto');
+  assert.equal(successful.at(-1).metadata.modelProvenance, 'explicit-cli-flag');
+  assert.ok(successful.at(-1).metadata.qoderBilling?.credits > 0);
+  assert.equal(successful.at(-1).metadata.usage?.costUsd, undefined);
+  assert.match(refused.find((message) => message.type === 'error').error, /resume.*audit/i);
+  assert.equal(refused.at(-1).providerOutcome, 'failed');
+  assert.equal(refused.at(-1).providerTeardown, undefined);
+});
+
 function controlledFixture(name = 'tool-use', githubRead = false) {
   const expectedTools = [
     ...QODER_BASIC_TOOLS,

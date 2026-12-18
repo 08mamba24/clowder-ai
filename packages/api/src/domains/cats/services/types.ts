@@ -29,6 +29,7 @@ import type { AcpVariantConfig } from '../../../config/cat-config-loader.js';
 import type { CodexAccountLaunchDescriptor } from '../../../config/codex-account-launch.js';
 import type { CliDiagnostics } from '../../../utils/cli-diagnostics.js';
 import type { CliSpawnOptions } from '../../../utils/cli-types.js';
+import type { QoderBillingMetadata } from './agents/providers/qoder-ndjson-parser.js';
 import type { CodexSessionReplacementProvenance } from './runtime-session/CodexSessionReplacementProvenance.js';
 import type { AntigravitySessionLifecycle } from './runtime-session/LegacyAntigravityLifecycle.js';
 import type { TurnExecutionMessageProjection } from './stores/ports/TurnExecutionStore.js';
@@ -144,6 +145,9 @@ export interface MessageMetadata {
   executionAccount?: import('@cat-cafe/shared').ExecutionAccountSnapshot;
   provider: string;
   model: string;
+  requestedModel?: string;
+  modelProvenance?: 'explicit-cli-flag';
+  qoderBilling?: QoderBillingMetadata;
   /** Host-observed carrier for the invocation that reported usage. */
   usageCarrier?: string;
   sessionId?: string;
