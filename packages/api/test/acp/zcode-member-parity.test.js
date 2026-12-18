@@ -24,16 +24,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-
-const here = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = join(here, '..', '..', '..', '..');
-const DIST = join(here, '..', '..', 'dist', 'domains', 'cats', 'services', 'agents', 'providers');
-
-const { ensureZcodeIsolatedHome, zcodeAppServerEnv } = await import(
-  join(DIST, 'acp', 'zcode', 'zcode-acp-protocol.js')
-);
-const { toZcodeNativeMcpServers } = await import(join(DIST, 'acp', 'zcode', 'zcode-acp-mcp.js'));
-const { AcpAgentService } = await import(join(DIST, 'acp', 'AcpAgentService.js'));
+import { toZcodeNativeMcpServers } from '../../dist/domains/cats/services/agents/providers/acp/zcode/zcode-acp-mcp.js';
+import {
+  ensureZcodeIsolatedHome,
+  zcodeAppServerEnv,
+} from '../../dist/domains/cats/services/agents/providers/acp/zcode/zcode-acp-protocol.js';
+import { createConfiguredAcpMember } from '../../dist/domains/cats/services/agents/session-contract/configured-acp-member.js';
+import { fakeBin } from './helpers/zcode-acp-test-harness.mjs';
 
 test('parity: ZCode keeps an isolated HOME and restores host git/gh through PATH shims', () => {
   const root = mkdtempSync(join(tmpdir(), 'zcode-host-tools-'));
@@ -420,47 +417,39 @@ test('parity: native MCP translation keeps stdio/http shapes and fails closed on
 });
 
 test('parity: ACP session carries the family MCP surface and never opens a read lease', async () => {
-  const credsDir = mkdtempSync(join(tmpdir(), 'zcode-parity-creds-'));
-  const prevCredsDir = process.env.CAT_CAFE_MCP_CREDS_DIR;
-  process.env.CAT_CAFE_MCP_CREDS_DIR = credsDir;
-  const requests = [];
-  let leaseOpened = 0;
-  const client = {
-    onCapacity() {},
-    offCapacity() {},
-    cancelSession() {},
-    clearRecentCapacitySignal() {},
-    async newSession(_cwd, servers) {
-      requests.push(servers);
-      return { sessionId: 'native-session' };
-    },
-    async loadSession(_id, _cwd, servers) {
-      requests.push(servers);
-      return { sessionId: 'native-session' };
-    },
-    async *promptStream() {
-      yield { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } };
-    },
+  const root = mkdtempSync(join(tmpdir(), 'zcode-parity-member-'));
+  const rpcLog = join(root, 'rpc.log');
+  const environment = {
+    ANTHROPIC_API_KEY: 'fixture-provider-key',
+    CAT_CAFE_MCP_CREDS_DIR: join(root, 'credentials'),
+    CAT_CAFE_ZCODE_BIN: fakeBin,
+    CAT_CAFE_ZCODE_HOME: join(root, 'home'),
+    ZCODE_FAKE_LOG: rpcLog,
   };
-  const pool = { acquire: async () => ({ client, release() {} }), rememberSession() {} };
+  const previous = Object.entries(environment).map(([key]) => [key, process.env[key]]);
+  Object.assign(process.env, environment);
+  let member;
+  let leaseOpened = 0;
   try {
-    const service = new AcpAgentService({
-      catId: 'zcode',
-      pool,
-      poolKey: { projectPath: tmpdir(), providerProfile: 'test' },
-      projectRoot: tmpdir(),
-      mcpSupport: true,
-      mcpServers: [
+    const model = 'GLM-5.2';
+    member = createConfiguredAcpMember({
+      config: { id: 'zcode', clientId: 'acp', defaultModel: model, mcpSupport: true },
+      acpConfig: { command: 'zcode', startupArgs: [] },
+      projectRoot: root,
+      model,
+    });
+    const messages = [];
+    for await (const message of member.service.invoke('Reply PONG', {
+      invocationId: 'inv-zcode-parity',
+      workingDirectory: root,
+      frozenAcpMcpServers: [
         {
           name: 'cat-cafe-collab',
           command: process.execPath,
-          args: [join(REPO_ROOT, 'packages', 'mcp-server', 'dist', 'collab.js')],
+          args: [fileURLToPath(new URL('../../../mcp-server/dist/collab.js', import.meta.url))],
           env: [],
         },
       ],
-    });
-    const messages = [];
-    for await (const message of service.invoke('post a status update', {
       callbackEnv: {
         CAT_CAFE_API_URL: 'http://127.0.0.1:3004',
         CAT_CAFE_INVOCATION_ID: 'inv-zcode-parity',
@@ -482,9 +471,15 @@ test('parity: ACP session carries the family MCP surface and never opens a read 
       messages.push(message);
     }
     assert.ok(!messages.some((message) => message.type === 'error'), JSON.stringify(messages));
+    assert.ok(messages.some((message) => message.type === 'text' && message.content === 'PONG'));
     assert.equal(leaseOpened, 0, 'the ordinary member must not open the host read lease');
-    assert.equal(requests.length, 1);
-    const servers = requests[0];
+    const sessions = readFileSync(rpcLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .filter(({ method }) => method === 'session/create');
+    assert.equal(sessions.length, 1);
+    const servers = sessions[0].mcpServers;
     assert.equal(servers.length, 1, 'exactly the family servers are mounted — no read descriptor replacement');
     const collab = servers[0];
     assert.equal(collab.name, 'cat-cafe-collab');
@@ -497,9 +492,12 @@ test('parity: ACP session carries the family MCP surface and never opens a read 
     );
     assert.equal(env.CAT_CAFE_CAT_ID, 'zcode', 'identity is present so the MCP server knows which member it serves');
   } finally {
-    if (prevCredsDir === undefined) delete process.env.CAT_CAFE_MCP_CREDS_DIR;
-    else process.env.CAT_CAFE_MCP_CREDS_DIR = prevCredsDir;
-    rmSync(credsDir, { recursive: true, force: true });
+    await member?.stop();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
