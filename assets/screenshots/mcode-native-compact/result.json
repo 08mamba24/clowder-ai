@@ -1,0 +1,27 @@
+{
+  "boundary": "Real production React components; controlled API, no model/native session invocation",
+  "base": "http://127.0.0.1:5418",
+  "results": [
+    {
+      "scenario": "observed",
+      "outcome": "passed"
+    },
+    {
+      "scenario": "not_needed",
+      "outcome": "passed"
+    },
+    {
+      "scenario": "failed",
+      "outcome": "passed"
+    },
+    {
+      "scenario": "unsupported",
+      "outcome": "passed"
+    },
+    {
+      "scenario": "unknown",
+      "outcome": "passed"
+    }
+  ],
+  "pageErrors": []
+}
