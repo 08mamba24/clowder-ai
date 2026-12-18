@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { catRegistry } from '@cat-cafe/shared';
 import { agentAdapterDeclaration } from '@clowder-ai/agent-contract';
@@ -19,7 +19,7 @@ import { createPluginNeutralHost } from '../../../dist/domains/plugin/host-surfa
 import { readWindowsJobOwnerRecords } from '../../../dist/utils/windows-job-owner.js';
 
 const operations = ['describe', 'detect', 'openSession', 'startTurn', 'cancel', 'release'];
-const testRoot = resolve(tmpdir());
+const testRoot = await realpath(tmpdir());
 const adapter = { id: 'echo', clientId: 'fixture', carriers: ['cli'], operations };
 const isolated = {
   protocolVersion: 2,

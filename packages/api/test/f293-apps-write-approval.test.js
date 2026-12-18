@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -36,7 +36,7 @@ const unsafeOverrides = [
 ];
 
 test('ordinary Codex keeps the selected account Apps preference and installs one Host write-approval rule', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'f293-ordinary-apps-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'f293-ordinary-apps-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, '.codex');
   const policy = join(root, 'policy');

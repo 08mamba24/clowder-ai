@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -102,7 +102,7 @@ async function shutdownRuntime(runtime, reason) {
 }
 
 async function tempRoot(label) {
-  const root = await mkdtemp(join(tmpdir(), label));
+  const root = await mkdtemp(join(await realpath(tmpdir()), label));
   roots.push(root);
   return root;
 }

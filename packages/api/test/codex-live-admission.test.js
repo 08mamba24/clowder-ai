@@ -1,6 +1,6 @@
 import './helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -14,7 +14,7 @@ import { officialAgentArchiveFixture } from './helpers/official-agent-archive-fi
 
 for (const followup of [false, true]) {
   test(`serial Live admission skips ordinary MCP only for the Live member; followup=${followup}`, async (t) => {
-    const root = mkdtempSync(join(tmpdir(), 'codex-live-admission-'));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'codex-live-admission-')));
     mkdirSync(join(root, '.codex'));
     mkdirSync(join(root, 'policy'));
     mkdirSync(join(root, '.cat-cafe'));

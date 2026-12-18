@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 function captureHostLogs(args, logDir) {
@@ -72,7 +72,7 @@ test('isolated text failures log only the lifecycle phase and a fixed reason', a
 });
 
 test('a real isolated child forwards only its first allowed stderr diagnostic and keeps no stderr tail', async (t) => {
-  const tempRoot = resolve(tmpdir());
+  const tempRoot = await realpath(tmpdir());
   const root = await mkdtemp(join(tempRoot, 'isolated-text-child-diagnostics-'));
   t.after(async () => {
     assert.equal(dirname(root), tempRoot);

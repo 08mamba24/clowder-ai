@@ -8,6 +8,9 @@ import Fastify from 'fastify';
 
 const require = createRequire(import.meta.url);
 
+// Capture inherited store roots before the test assigns its own fixture root.
+await import('../dist/config/test-config-write-guard.js');
+
 test('Claude quota passes only a verified native or managed login to the bounded two-model terminal', async (t) => {
   assert.equal(process.env.CAT_CAFE_TEST_SANDBOX, '1');
   const root = join(process.env.HOME, 'claude-quota-terminal');

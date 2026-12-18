@@ -227,13 +227,28 @@ test('the client version is negotiated and no undeliverable capability is advert
 test('concurrent creations cannot exceed the state limit (R2 P1-2)', async () => {
   const h = await harness({ createDelayMs: 20 });
   try {
+    // Drive the Host directly so all creations contend at once, independent of the socket backlog.
     const statuses = await Promise.all(
-      Array.from({ length: 140 }, (_, i) =>
-        post(h.url, identity(`bind-${i}`), { jsonrpc: '2.0', id: 1, method: 'tools/list' }).then((r) => r.status),
-      ),
+      Array.from({ length: 140 }, async (_, i) => {
+        let status;
+        const response = {
+          writeHead(code) {
+            status = code;
+            return this;
+          },
+          end() {},
+        };
+        await h.current.host.handle({ method: 'POST', headers: identity(`bind-${i}`) }, response, {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/list',
+        });
+        return status;
+      }),
     );
-    assert.ok(h.current.host.sessionCount <= 128, `sessionCount=${h.current.host.sessionCount}`);
-    assert.ok(statuses.every((status) => status === 200 || status === 503));
+    assert.equal(h.current.host.sessionCount, 128);
+    assert.equal(statuses.filter((status) => status === 200).length, 128);
+    assert.equal(statuses.filter((status) => status === 503).length, 12);
   } finally {
     h.close();
   }

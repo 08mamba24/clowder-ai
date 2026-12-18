@@ -1,7 +1,7 @@
 import './helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import fs, { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -14,7 +14,7 @@ import { directMcpContract } from './helpers/direct-mcp-contract.js';
 import { captureKimiMcpFixture, prepareKimiMcpFixture } from './helpers/kimi-native-fixture.js';
 
 async function fixture(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'kimi-mcp-injection-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'kimi-mcp-injection-'));
   const config = join(root, 'instance');
   const workspace = join(root, 'project');
   const dist = join(root, 'binary/packages/mcp-server/dist');

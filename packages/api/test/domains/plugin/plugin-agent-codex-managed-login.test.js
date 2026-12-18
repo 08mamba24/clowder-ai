@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createCodexAppServerTransport } from '../../../dist/config/native-accounts/codex-app-server-session.js';
@@ -19,7 +19,7 @@ import {
 } from '../../../dist/domains/plugin/runtime-composition.js';
 
 async function codexFixture(t, resolveAgentAdapterV2Transport) {
-  const temp = resolve(tmpdir());
+  const temp = await realpath(tmpdir());
   const projectRoot = await mkdtemp(join(temp, 'official-codex-login-'));
   const registry = new SessionImplementationRegistry();
   const runtime = createDormantPluginRuntimeComposition({
