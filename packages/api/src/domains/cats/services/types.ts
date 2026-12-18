@@ -669,7 +669,7 @@ export interface ProviderContinuityPrompt {
  */
 export interface ProviderCompactionObservation {
   readonly contextUsage?: { readonly usedTokens: number; readonly windowTokens: number };
-  /** The native compact succeeded, but subsequent usage metadata could not be refreshed. */
+  /** The native compact succeeded, but no reliable usage metadata was reported. */
   readonly contextUsageStatus?: 'unavailable';
   /** Stable, replay-suppressible identity for this compaction. */
   readonly eventId: string;

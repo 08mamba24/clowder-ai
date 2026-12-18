@@ -141,7 +141,8 @@ try {
     if (response.statusCode !== 200 || compact.outcome !== 'observed')
       throw Error(`native API control failed: ${JSON.stringify(compact)}`);
     if (sessions.get(record.id).compressionCount !== 1) throw Error('native compaction journal missing');
-    if (!sessions.get(record.id).contextHealth?.windowTokens) throw Error('native context usage was not refreshed');
+    if (compact.contextUsageStatus !== 'unavailable' && !sessions.get(record.id).contextHealth?.windowTokens)
+      throw Error('neither native usage nor an explicit unavailable result was reported');
     await app.close();
     const after = await text(id, 'Do not use tools. What exact code did I ask you to remember? Reply only that code.');
     if (!after.includes(nonce)) throw Error('same-session memory continuation failed');

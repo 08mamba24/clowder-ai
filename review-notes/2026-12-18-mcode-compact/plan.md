@@ -16,6 +16,6 @@ Claim guard: native command reduction/no-op/timeout tests + route owner/busy/sta
 
 代价：一次能力GET和用户主动点击时一次原生控制turn；无新增常驻进程/依赖/数据存储。复用现有UI，反馈完成/无需/失败。验收用独立MINIMAX_DATA_DIR和隔离Hub数据；不使用日用会话测试。
 
-Native usage_update 实测可能晚于 /compact response：若当前命令未收齐用量，通过原生只读 /context 查询 Budget，绝对deadline覆盖整段；已证明压缩先经onObserved提交epoch/日记，后续metadata缺失、失败或超时保留成功，另报用量暂未更新并刷新原记录。共享SessionChainStore持久化真实事件与新contextHealth，无需压缩不增计数。
+Native usage_update 实测可能晚于 /compact response。最终契约只采用本次 /compact 事件流中已收到的有效用量；缺失时返回成功并标注 contextUsageStatus=unavailable，侧栏刷新压缩记录并提示用量暂未更新。禁止为可选元数据再发 /context 或其他 prompt，因为 prompt 超时的取消会使真实 AcpClient 标记会话不安全、池封存原 ID。原 /compact/load 超时仍保留取消保护与底层 drain 后才释放的租约；不以放松封存规则换取续聊。共享 SessionChainStore 只持久化真实压缩事件和实际收到的用量，无需压缩不增计数。
 
 Convention gap: 内置graph覆盖fastapi-route，未覆盖此Fastify route；本次用上述可重跑rg和服务/路由/React测试核受影响consumer，不把0条图边解释为无影响。

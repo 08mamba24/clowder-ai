@@ -25,3 +25,17 @@ Finding source: message:0001797593996564-000131-907d2691，reviewed HEAD 83ccb4f
 - GREEN：Node 24.22.3，96 项后端定向（含 16 项真实 pool/service 冷/热、两个方向、single/multiplex、超时重入、初始化失败、不同会话并行），103 项侧栏测试，fork API171 + MCP6；API 与 web tsc、Biome error-level、diff check 通过。日志：/tmp/mcode-r2-{expanded,web,compat,tsc,web-tsc,biome}.log。
 - Chromium 六态通过，0 pageErrors。新增 usage_unavailable 走生产 React→HTTP→真实 Fastify handler→压缩控制器→内存 store，ACP 回复是明确标注的受控故障夹具；DOM 断言原记录计数=1。复用首轮四模型真实 native 同 session 续聊证据，本轮未重复模型调用。截图 usage_unavailable.png 与 result.json 在 assets/screenshots/mcode-native-compact。
 - 托管测试预览 5418 曾 running/origin=launchd，HTTP200。Hub preview 回执 unconfirmed/no_matching_client，未声称展示成功。结束后 launcher 回 registration_retired（exit3）、registered=false、commandGroup=absent；没有完整资源结算回执，不将其写成 full-stop。
+
+
+## PR #93 第二轮复审修复（最终行为）
+
+Finding source: message:0001797595622035-000159-37362856，reviewed HEAD 5af46c2e2952813f70fe1edb63b93dcce38919d3。
+
+上一轮只用 cancelSession 空实现验证可选读超时的成功回执，遗漏了真实客户端取消后的会话封存。根因属于可选元数据读取改变核心会话生命周期；审计本PR所有控制命令后，只有 mcode-native-compaction 的 /context 补读属于该型，现整条移除，包括 Budget 解析、metadata catch、超时成功分支及泛化 command 参数。实际 AcpClient 与 AcpProcessPool 的取消和封存逻辑未改。
+
+- 最终路径：session/load → /compact → 已证明的完成事件。用量只取 compact 自身 usage_update；缺失时立即 observed + contextUsageStatus=unavailable，不启动第二次 prompt。侧栏与 journal API 契约沿用已验证的上一轮结果。
+- RED：新增生产 Fastify→AcpAgentService→AcpProcessPool→真实 AcpClient 的 ACP 线级测试。只有 child 的协议回复受控，对 /context 回包延迟。旧版两个模式均回200且计数1，下一条普通invoke却因原ID封存失败。日志 /tmp/mcode-r3-red.log：6项中4过2失败，失败就是该续聊断言。
+- GREEN：同一夹具在新实现中不再触发可选读，4个“single/multiplex × 有/缺用量”场景均在原ID产生 session_init 和下一条 ACP prompt，无新建会话、无cancel。另2个真实compact超时正例仍取消并封存，证明保护没有被关闭。
+- Node24.22.3：133项后端定向、103项侧栏、fork API171 + MCP6全过；API TypeScript通过。日志 /tmp/mcode-r3-{green,web,compat,tsc-final}.log。新增回归位于 packages/api/test/acp/mcode-compaction-continuation.test.js。
+- 本轮UI/API成功响应未变，复用上一轮六态Chromium及首轮四模型真实CLI同会话续聊证据；未重复浏览器/模型调用。live-acceptance.mjs 已按最终契约接受有真实用量或明确unavailable，不能把旧/context统计作为必需条件。
+- 没有重启日用、修改配置或关闭会话安全机制；仍待新HEAD独立复审及合入后Alpha隔离验收。

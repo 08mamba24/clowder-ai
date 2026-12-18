@@ -17,17 +17,11 @@ export async function requestMcodeCompaction(input: {
   onSettled?: () => void;
 }): Promise<ProviderCompactionObservation | NativeCompactionNotNeeded> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let compacted: ProviderCompactionObservation | undefined;
   const operation = async () => {
     const loaded = await input.client.loadSession(input.sessionId, input.workingDirectory, []);
     if (expired) throw new Error('mcode_native_compaction_timeout');
     if (loaded.sessionId !== input.sessionId) throw new Error('mcode_native_session_mismatch');
-    const { events, text, stopReason } = await collectCommand(
-      input.client,
-      input.sessionId,
-      '/compact',
-      input.timeoutMs,
-    );
+    const { events, text, stopReason } = await collectCompaction(input.client, input.sessionId, input.timeoutMs);
     if (expired) throw new Error('mcode_native_compaction_timeout');
     if (stopReason !== 'end_turn') throw new Error('mcode_native_compaction_incomplete');
     if (text === 'No compaction is needed for this conversation yet.') return { outcome: 'not_needed' as const };
@@ -62,37 +56,20 @@ export async function requestMcodeCompaction(input: {
       runtimeSessionId: input.sessionId,
       evidenceRef: `mcode_acp_compact:${input.sessionId}:${input.invocationId}`,
     };
-    // Preserve the proven boundary even if the subsequent metadata read fails.
     await input.onObserved?.(event);
-    compacted = event;
-    if (contextUsage) return { ...event, contextUsage };
-    // Native usage_update may arrive after the command's response. /context is
-    // a built-in read, so refresh the completed native state without a model turn.
-    try {
-      if (expired) throw new Error('mcode_native_compaction_timeout');
-      const context = await collectCommand(input.client, input.sessionId, '/context', input.timeoutMs);
-      if (expired) throw new Error('mcode_native_compaction_timeout');
-      const budget = /^Budget: ([\d,]+) \/ ([\d,]+) tokens/m.exec(context.text);
-      if (context.stopReason !== 'end_turn' || !budget) throw new Error('mcode_context_usage_unavailable');
-      const usedTokens = Number(budget[1].replaceAll(',', ''));
-      const windowTokens = Number(budget[2].replaceAll(',', ''));
-      if (!Number.isSafeInteger(usedTokens) || !Number.isSafeInteger(windowTokens) || windowTokens <= 0)
-        throw new Error('mcode_context_usage_unavailable');
-      return { ...event, contextUsage: { usedTokens, windowTokens } };
-    } catch {
-      return { ...event, contextUsageStatus: 'unavailable' as const };
-    }
+    // Even read-only /context uses the prompt/cancel lifecycle. A timeout would
+    // seal this completed session. Optional usage must never start another turn.
+    return contextUsage ? { ...event, contextUsage } : { ...event, contextUsageStatus: 'unavailable' as const };
   };
   let expired = false;
   try {
     return await Promise.race([
       operation().finally(input.onSettled),
-      new Promise<ProviderCompactionObservation>((resolve, reject) => {
+      new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           expired = true;
           input.client.cancelSession(input.sessionId);
-          if (compacted) resolve({ ...compacted, contextUsageStatus: 'unavailable' });
-          else reject(new Error('mcode_native_compaction_timeout'));
+          reject(new Error('mcode_native_compaction_timeout'));
         }, input.timeoutMs);
       }),
     ]);
@@ -101,14 +78,9 @@ export async function requestMcodeCompaction(input: {
   }
 }
 
-async function collectCommand(
-  client: Pick<AcpClient, 'promptStream'>,
-  sessionId: string,
-  command: string,
-  timeoutMs: number,
-) {
+async function collectCompaction(client: Pick<AcpClient, 'promptStream'>, sessionId: string, timeoutMs: number) {
   const events = [];
-  const stream = client.promptStream(sessionId, command, { timeoutMs });
+  const stream = client.promptStream(sessionId, '/compact', { timeoutMs });
   let next = await stream.next();
   while (!next.done) {
     events.push(next.value);

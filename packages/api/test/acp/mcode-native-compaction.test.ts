@@ -37,6 +37,7 @@ test('mcode compact targets the same loaded session and observes an actual nativ
   const result = await requestMcodeCompaction(f.input);
   assert.equal('outcome' in result, false);
   assert.equal(result.runtimeSessionId, 'native-1');
+  assert.deepEqual(result.contextUsage, { usedTokens: 2000, windowTokens: 128000 });
   assert.deepEqual(f.calls, [
     ['load', 'native-1', '/isolated/project'],
     ['prompt', 'native-1', '/compact'],
@@ -109,45 +110,38 @@ test('native completion is authoritative even when rebuilding instructions incre
   assert.equal('outcome' in (await requestMcodeCompaction(f.input)), false);
 });
 
-test('late native usage is read through /context after a proven compact result', async () => {
-  const f = fixture();
-  f.client.promptStream = async function* (id, prompt) {
-    f.calls.push(['prompt', id, prompt]);
-    const text =
-      prompt === '/compact'
-        ? 'Compaction completed.\nMessages: 10 → 2\nTokens: 5,000 → 900'
-        : 'Context: ready\nBudget: 900 / 128,000 tokens (1%)';
-    yield { sessionId: id, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } };
-    return 'end_turn';
-  };
-  const result = await requestMcodeCompaction(f.input);
-  assert.deepEqual(result.contextUsage, { usedTokens: 900, windowTokens: 128000 });
-  assert.deepEqual(f.calls.at(-1), ['prompt', 'native-1', '/context']);
-});
-
-test('metadata failure preserves the native compaction already observed', async () => {
+test('missing native usage is reported without an optional prompt or cancellation', async () => {
   const f = fixture();
   const observed: unknown[] = [];
   f.client.promptStream = async function* (id, prompt) {
-    if (prompt === '/context') throw Error('metadata unavailable');
+    f.calls.push(['prompt', id, prompt]);
+    assert.equal(prompt, '/compact');
     yield {
       sessionId: id,
       update: {
         sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Compaction completed.\nMessages: 10 → 2' },
+        content: {
+          type: 'text',
+          text: 'Compaction completed.\nMessages: 10 → 2',
+        },
       },
     };
     return 'end_turn';
   };
   const result = await requestMcodeCompaction({
     ...f.input,
-    onObserved: async (e) => {
-      observed.push(e);
+    onObserved: async (event) => {
+      observed.push(event);
     },
   });
   assert.equal(result.contextUsageStatus, 'unavailable');
   assert.equal(result.runtimeSessionId, 'native-1');
+  assert.equal(result.contextUsage, undefined);
   assert.equal(observed.length, 1);
+  assert.deepEqual(f.calls, [
+    ['load', 'native-1', '/isolated/project'],
+    ['prompt', 'native-1', '/compact'],
+  ]);
 });
 
 test('a late load response after the deadline never starts /compact', async () => {
@@ -165,42 +159,4 @@ test('a late load response after the deadline never starts /compact', async () =
     f.calls.some((call) => Array.isArray(call) && call[0] === 'prompt'),
     false,
   );
-});
-
-test('a usage read deadline returns the proven native success and releases only after the read settles', async () => {
-  const f = fixture();
-  let finishRead!: () => void;
-  let settled = false;
-  f.client.promptStream = async function* (id, prompt) {
-    if (prompt === '/context') {
-      await new Promise<void>((resolve) => {
-        finishRead = resolve;
-      });
-    } else {
-      yield {
-        sessionId: id,
-        update: {
-          sessionUpdate: 'agent_message_chunk',
-          content: {
-            type: 'text',
-            text: 'Compaction completed.\nMessages: 10 → 2',
-          },
-        },
-      };
-    }
-    return 'end_turn';
-  };
-  const result = await requestMcodeCompaction({
-    ...f.input,
-    timeoutMs: 20,
-    onSettled: () => {
-      settled = true;
-    },
-  });
-  assert.equal(result.contextUsageStatus, 'unavailable');
-  assert.equal(result.runtimeSessionId, 'native-1');
-  assert.equal(settled, false);
-  finishRead();
-  await new Promise(setImmediate);
-  assert.equal(settled, true);
 });

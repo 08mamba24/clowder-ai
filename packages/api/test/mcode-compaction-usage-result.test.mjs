@@ -19,5 +19,5 @@ test('native completed compact with unavailable usage returns success and journa
   assert.equal(record.compressionCount, 1, 'callback plus returned event are one native compaction');
   assert.equal(record.cliSessionId, f.session.cliSessionId);
   assert.equal(record.contextHealth, undefined, 'missing usage must not invent a token estimate');
-  assert.deepEqual(f.calls, ['load', '/compact', '/context']);
+  assert.deepEqual(f.calls, ['load', '/compact']);
 });

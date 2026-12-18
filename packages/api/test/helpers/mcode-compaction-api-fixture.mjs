@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { requestMcodeCompaction } from '../../dist/domains/cats/services/agents/providers/acp/mcode-native-compaction.js';
 import { AgentRegistry } from '../../dist/domains/cats/services/agents/registry/AgentRegistry.js';
@@ -33,13 +34,14 @@ export async function createMcodeCompactionApiFixture() {
     },
     async *promptStream(sessionId, prompt) {
       calls.push(prompt);
+      assert.equal(prompt, '/compact', 'missing usage must not create another native prompt');
       yield {
         sessionId,
         update: {
           sessionUpdate: 'agent_message_chunk',
           content: {
             type: 'text',
-            text: prompt === '/compact' ? 'Compaction completed.\nMessages: 10 → 2' : 'Usage temporarily unavailable',
+            text: 'Compaction completed.\nMessages: 10 → 2',
           },
         },
       };
