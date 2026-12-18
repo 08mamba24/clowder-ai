@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { catRegistry } from '@cat-cafe/shared';
@@ -95,7 +95,7 @@ export async function prepareKimiMcpFixture(input) {
 }
 
 export async function kimiNativeFixture(t, { nested = true, capabilities = [] } = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'kimi-native-mcp-'));
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'kimi-native-mcp-'));
   const project = join(root, 'project');
   const cwd = nested ? join(project, 'nested') : project;
   const native = join(root, 'native');

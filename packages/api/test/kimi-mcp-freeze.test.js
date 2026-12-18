@@ -1,6 +1,15 @@
 import './helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -23,7 +32,7 @@ for (const scenario of [
   'nested-optional-changed',
 ]) {
   test(`Kimi native MCP writer consumes its admitted configuration: ${scenario}`, async (t) => {
-    const artifacts = join(tmpdir(), 'kimi-mcp-freeze');
+    const artifacts = join(realpathSync(tmpdir()), 'kimi-mcp-freeze');
     mkdirSync(artifacts, { recursive: true });
     const root = mkdtempSync(join(artifacts, 'fixture-'));
     t.diagnostic(`retained isolated Kimi MCP fixture: ${root}`);

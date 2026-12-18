@@ -10,7 +10,7 @@ import { readKimiCatalogConfig } from '../../helpers/kimi-catalog-config-fixture
 import { captureKimiMcpFixture, prepareKimiMcpFixture } from '../../helpers/kimi-native-fixture.js';
 
 function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), 'kimi-native-paths-'));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'kimi-native-paths-'));
   const modern = join(root, 'native-home');
   const legacy = join(root, 'legacy-home');
   const osHome = join(root, 'os-home');
