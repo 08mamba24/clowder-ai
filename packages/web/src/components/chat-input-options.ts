@@ -51,7 +51,7 @@ function buildBreedGroupOptions(cats: CatData[]): CatOption[] {
     .map(([key, { displayName, members }]) => ({
       id: `breed:${key}`,
       label: `@全体${displayName}`,
-      desc: `${displayName}全体 (${members.length}只)`,
+      desc: `${displayName}全体（${members.length} 只已启用）`,
       insert: `@全体${displayName} `,
       color: catColorVar(members[0].id, 'primary'),
       avatar: '',

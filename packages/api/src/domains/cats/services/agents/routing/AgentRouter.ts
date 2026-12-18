@@ -79,6 +79,7 @@ const routeTracer = trace.getTracer('cat-cafe-api', '0.1.0');
 
 const MENTION_TOKEN_BOUNDARY_RE = /[\s,.:;!?()[\]{}<>，。！？、：；（）【】《》「」『』〈〉]/;
 const HANDLE_CONTINUATION_RE = /[a-z0-9_.-]/;
+const GROUP_MENTION_CONTINUATION_RE = /^[\p{L}\p{M}\p{N}]/u;
 const QUOTE_BEFORE_MENTION_RE = /["'“”‘’]/;
 const DOMAIN_SUFFIX_START_RE = /[\p{L}\p{N}]/u;
 const BARE_URL_PREFIX_BEFORE_MENTION_RE = /(?:^|[^a-z0-9_-])(?:[a-z0-9-]+\.)+[a-z0-9-]+(?:\/[^\s@]*)*\/$/i;
@@ -1007,8 +1008,8 @@ export class AgentRouter {
    * Returns matched CatIds or null if no group mention found.
    * Called BEFORE individual parseMentions — group patterns are longer and take priority.
    *
-   * P1 fix: uses token boundary check (same regex as parseMentions) to avoid
-   * substring collisions like @allison→@all or @threadsafe→@thread.
+   * Group aliases must end before any word continuation, including Chinese text.
+   * This keeps an unknown family or a longer word from matching @全体 or a shorter family.
    * User-authored group mentions share the individual mention scanner, so a
    * valid token works inline while quotes, code blocks, and URLs remain inert.
    */
@@ -1026,7 +1027,13 @@ export class AgentRouter {
       forEachUserMentionCandidate(lowerMessage, (candidate) => {
         if (found >= 0) return;
         const end = matchMentionPatternEnd(lowerMessage, candidate, lowerPattern);
-        if (end !== null && isMentionEndBoundary(lowerMessage, end)) found = candidate;
+        if (
+          end !== null &&
+          isMentionEndBoundary(lowerMessage, end) &&
+          !GROUP_MENTION_CONTINUATION_RE.test(lowerMessage.slice(end))
+        ) {
+          found = candidate;
+        }
       });
       return found;
     };
@@ -1055,10 +1062,8 @@ export class AgentRouter {
       });
     }
 
-    const { byBreedId, byDisplayName } = collectBreedMentionGroups(
-      Object.values(catRegistry.getAllConfigs()).filter((cat) => Object.hasOwn(this.services, cat.id)),
-    );
-    // The visible alias addresses the named family. The ID alias still addresses that exact breed.
+    const { byBreedId, byDisplayName } = collectBreedMentionGroups(Object.values(catRegistry.getAllConfigs()));
+    // Match known aliases even when no member can run. Only expansion filters delivery targets.
     for (const [displayName, { members }] of byDisplayName) {
       patterns.push({
         pattern: `@全体${displayName}`,

@@ -67,11 +67,11 @@ describe('chat input mention option labels', () => {
     const options = buildCatOptions([
       { ...FAKE_CATS[0], id: 'qoder-max', breedId: 'qoder', breedDisplayName },
       { ...FAKE_CATS[0], id: 'qoder-flash', breedId: 'qoder-flash', breedDisplayName },
-      { ...MIXED_CATS[2], breedDisplayName },
+      { ...MIXED_CATS[2], id: 'qoder-disabled', breedId: 'qoder-disabled', breedDisplayName },
     ]);
     const groups = options.filter((option) => option.label === '@全体俄罗斯蓝猫');
 
-    expect(groups).toMatchObject([{ insert: '@全体俄罗斯蓝猫 ', desc: '俄罗斯蓝猫全体 (2只)' }]);
+    expect(groups).toMatchObject([{ insert: '@全体俄罗斯蓝猫 ', desc: '俄罗斯蓝猫全体（2 只已启用）' }]);
   });
 });
 
