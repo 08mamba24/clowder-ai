@@ -4,19 +4,25 @@ import type {
   PluginManagerUninstallRequest,
 } from '@cat-cafe/shared';
 import multipart from '@fastify/multipart';
-import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
+import type { FastifyInstance, FastifyPluginAsync, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { type EventAuditLog, getEventAuditLog } from '../domains/cats/services/orchestration/EventAuditLog.js';
 import type { PluginRuntimeCarrierRouter } from '../domains/plugin/carrier/runtime-carrier.js';
+import { NativePluginActionError } from '../domains/plugin/declared/native-plugin-actions.js';
 import {
   type PluginManagerPackageAssetPort,
   type PluginManagerPackageDocumentationPort,
   type PluginManagerService,
 } from '../domains/plugin/index.js';
+import { PluginAddressError } from '../domains/plugin/manager/addressing/plugin-addressed-targets.js';
+import type { createInitialPluginSetup } from '../domains/plugin/manager/initial-plugin-setup.js';
 import type { PluginManagerBindings } from '../domains/plugin/manager/plugin-manager-bindings.js';
 import { MAX_PLUGIN_PACKAGE_BYTES } from '../domains/plugin/official-package-archive.js';
+import { PluginSharedExtensionError } from '../domains/plugin/shared-extension/plugin-shared-extension.js';
 import { type CallbackAuthRegistry, registerCallbackAuthHook } from './callback-auth-prehandler.js';
-import { pluginAccessError, requirePluginWriteAccess } from './plugin-access-guards.js';
+import type { getDeletedCallbackThreadGuard } from './callback-scope-helpers.js';
+import { pluginAccessError, requirePluginReadAccess, requirePluginWriteAccess } from './plugin-access-guards.js';
+import { captureDirectToolCaller } from './plugin-direct-tool-caller.js';
 import { registerPluginManagerConfigurationRoute } from './plugin-manager-configuration-route.js';
 import { registerPluginManagerReadRoutes } from './plugin-manager-read-routes.js';
 import {
@@ -28,16 +34,20 @@ import {
   invalidRequest,
   lifecycleRevisionSchema,
   pluginIdSchema,
+  sendManagerError as sendBaseManagerError,
   sendContributionError,
-  sendManagerError,
   setEnabledSchema,
   uninstallSchema,
 } from './plugin-manager-route-contract.js';
 import { installPluginUpload, PluginManagerUploadError, readPluginUpload } from './plugin-manager-upload.js';
+import { warnPluginPackageFailure } from './plugin-package-diagnostics.js';
 
 type PluginManagerRouteService = Pick<
   PluginManagerService,
   | 'list'
+  | 'pdl'
+  | 'pdlIndex'
+  | 'pdlSubtree'
   | 'listLocal'
   | 'search'
   | 'searchLocal'
@@ -51,6 +61,8 @@ type PluginManagerRouteService = Pick<
 >;
 
 export interface PluginManagerRouteOptions {
+  readonly addressedTargets?: import('../domains/plugin/manager/addressing/plugin-addressed-targets.js').PluginAddressedTargets;
+  readonly initialSetup?: Pick<ReturnType<typeof createInitialPluginSetup>, 'snapshot' | 'retry'>;
   readonly manager: PluginManagerRouteService &
     Partial<Pick<PluginManagerService, 'configureBootstrapRoot' | 'repair'>>;
   readonly contributions?: Pick<PluginRuntimeCarrierRouter, 'listPluginTools' | 'callPluginTool'>;
@@ -58,7 +70,15 @@ export interface PluginManagerRouteOptions {
   readonly asset?: PluginManagerPackageAssetPort;
   readonly documentation?: PluginManagerPackageDocumentationPort;
   readonly auditLog?: Pick<EventAuditLog, 'append'>;
-  readonly callbackRegistry?: CallbackAuthRegistry;
+  readonly callbackRegistry?: CallbackAuthRegistry & { verifyLatest?: CallbackAuthRegistry['verify'] };
+  readonly threadStore?: Parameters<typeof getDeletedCallbackThreadGuard>[0];
+}
+
+function sendManagerError(reply: FastifyReply, error: unknown) {
+  if (error instanceof PluginSharedExtensionError) {
+    return reply.status(error.statusCode).send({ error: error.message, code: error.code });
+  }
+  return sendBaseManagerError(reply, error);
 }
 
 export function registerPluginManagerRoutes(app: FastifyInstance, options: PluginManagerRouteOptions): void {
@@ -71,6 +91,73 @@ export function registerPluginManagerRoutes(app: FastifyInstance, options: Plugi
   const accessOptions = { allowVerifiedCallbackPrincipal: true } as const;
 
   registerPluginManagerReadRoutes(app, options);
+
+  const { initialSetup } = options;
+  if (initialSetup) {
+    app.get('/api/plugin-manager/initial-setup', async (request, reply) => {
+      const access = requirePluginReadAccess(request);
+      if ('error' in access) return pluginAccessError(reply, access);
+      return initialSetup.snapshot();
+    });
+    app.post('/api/plugin-manager/initial-setup/retry', async (request, reply) => {
+      const access = requirePluginWriteAccess(request);
+      if ('error' in access) return pluginAccessError(reply, access);
+      return initialSetup.retry();
+    });
+  }
+
+  app.get('/api/plugin-manager/addressed-targets', async (request, reply) => {
+    const access = requirePluginReadAccess(request, accessOptions);
+    if ('error' in access) return pluginAccessError(reply, access);
+    const targets = (await options.addressedTargets?.list()) ?? [];
+    const knownTargets = (await options.addressedTargets?.known()) ?? [];
+    const listing = await options.manager.list();
+    const project = (target: (typeof knownTargets)[number]) => ({
+      kind: target.kind,
+      id: target.id,
+      pluginId: target.pluginId,
+      alias: target.alias,
+      displayName: target.displayName,
+      lifecycleRevision: target.lifecycleRevision,
+      addressRevision: target.addressRevision,
+      installed: target.installed,
+      enabled: target.enabled,
+      icon: target.icon
+        ? { type: 'png' as const, src: target.icon }
+        : (listing.plugins.find((plugin) => plugin.pluginId === target.pluginId)?.icon ?? 'blocks'),
+    });
+    return {
+      targets: targets.map((target) => project({ ...target, icon: target.icon, installed: true, enabled: true })),
+      knownTargets: knownTargets.map(project),
+    };
+  });
+
+  app.patch<{ Params: { instanceId: string } }>(
+    '/api/plugin-manager/instances/:instanceId/address',
+    async (request, reply) => {
+      const access = requirePluginWriteAccess(request, accessOptions);
+      if ('error' in access) return pluginAccessError(reply, access);
+      const input = z
+        .object({
+          alias: z.string().min(1).max(64),
+          icon: z.string().min(1).max(2048).nullable().optional(),
+          expectedRevision: lifecycleRevisionSchema,
+        })
+        .strict()
+        .safeParse(request.body);
+      if (!input.success) return invalidRequest(reply);
+      if (!options.addressedTargets) return reply.code(503).send({ error: 'Plugin addressing unavailable' });
+      try {
+        await options.addressedTargets.configure(request.params.instanceId, input.data);
+        return { ok: true };
+      } catch (error) {
+        return reply.code(409).send({
+          code: error instanceof PluginAddressError ? error.code : 'unavailable',
+          error: error instanceof Error ? error.message : 'Address update failed',
+        });
+      }
+    },
+  );
 
   app.post<{ Params: { pluginId: string } }>(
     '/api/plugin-manager/plugins/:pluginId/contributions/call',
@@ -85,25 +172,48 @@ export function registerPluginManagerRoutes(app: FastifyInstance, options: Plugi
           .status(503)
           .send({ error: 'Plugin contributions are unavailable', code: 'CONTRIBUTION_UNAVAILABLE' });
       }
+      let caller: ReturnType<typeof captureDirectToolCaller>;
+      const onAbort = () => caller?.close();
+      const onClose = () => {
+        if (!reply.raw.writableEnded) onAbort();
+      };
       try {
-        await appendContributionCallAudit(auditLog, {
-          operator: access.operator,
-          pluginId: parsedId.data,
-          contributionId: parsed.data.contributionId,
-          toolName: parsed.data.toolName,
-        });
-      } catch {
-        return reply.status(503).send({ error: 'Plugin audit log is unavailable', code: 'AUDIT_UNAVAILABLE' });
-      }
-      try {
+        caller = captureDirectToolCaller(request, options);
+        request.raw.on('aborted', onAbort);
+        reply.raw.on('close', onClose);
+        if (request.raw.aborted) onAbort();
+        try {
+          await appendContributionCallAudit(auditLog, {
+            operator: access.operator,
+            pluginId: parsedId.data,
+            contributionId: parsed.data.contributionId,
+            toolName: parsed.data.toolName,
+          });
+        } catch {
+          return reply.status(503).send({ error: 'Plugin audit log is unavailable', code: 'AUDIT_UNAVAILABLE' });
+        }
+        await caller?.assertCurrent();
         return await options.contributions.callPluginTool(
           parsedId.data,
           parsed.data.contributionId,
           parsed.data.toolName,
           parsed.data.arguments,
+          caller
+            ? {
+                ...caller.identity,
+                assertCurrent: caller.assertCurrent,
+                assertInvocationCurrent: caller.assertInvocationCurrent,
+              }
+            : undefined,
         );
       } catch (error) {
+        if (error instanceof NativePluginActionError)
+          return reply.status(error.statusCode).send({ error: error.message });
         return sendContributionError(reply, error);
+      } finally {
+        caller?.close();
+        request.raw.off('aborted', onAbort);
+        reply.raw.off('close', onClose);
       }
     },
   );
@@ -152,6 +262,15 @@ export function registerPluginManagerRoutes(app: FastifyInstance, options: Plugi
       const result = await options.manager.install(installRequest);
       return reply.status(201).send(result);
     } catch (error) {
+      warnPluginPackageFailure(
+        request,
+        {
+          operation: 'install',
+          sourceKind: installRequest.source.kind,
+          ...(installRequest.source.kind === 'catalog' ? { catalogId: installRequest.source.catalogId } : {}),
+        },
+        error,
+      );
       return sendManagerError(reply, error);
     }
   });
@@ -180,6 +299,7 @@ export function registerPluginManagerRoutes(app: FastifyInstance, options: Plugi
     try {
       return await options.manager.update(parsedId.data, parsed.data);
     } catch (error) {
+      warnPluginPackageFailure(request, { operation: 'update', pluginId: parsedId.data }, error);
       return sendManagerError(reply, error);
     }
   });
@@ -281,6 +401,7 @@ export const pluginManagerUploadRoutes: FastifyPluginAsync<PluginManagerRouteOpt
       );
       return reply.status(201).send(installed);
     } catch (error) {
+      warnPluginPackageFailure(request, { operation: 'install', sourceKind: 'local-archive' }, error);
       if (error instanceof PluginManagerUploadError) {
         return reply.status(error.status).send({ error: error.message, code: error.code });
       }

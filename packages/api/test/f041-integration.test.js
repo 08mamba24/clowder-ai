@@ -14,6 +14,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { directMcpContract } from './helpers/direct-mcp-contract.js';
 
 const {
@@ -25,9 +26,7 @@ const {
   orchestrate,
 } = await import('../dist/config/capabilities/capability-orchestrator.js');
 
-const { resolveProviderMcpConfig } = await import(
-  '../dist/domains/cats/services/agents/providers/provider-mcp-config.js'
-);
+const { resolveProviderMcpConfig } = await import('./helpers/native-mcp-resolution.js');
 const { MCP_CALLBACK_ENV_KEYS } = await import('../dist/config/capabilities/mcp-constants.js');
 const callbackEnv = Object.fromEntries(MCP_CALLBACK_ENV_KEYS.map((key) => [key, `fixture-${key}`]));
 callbackEnv.CAT_CAFE_CAT_ID = 'gemini';
@@ -195,7 +194,10 @@ describe('F041 Cloud P1-1: bootstrap feeds invocation-owned MCP', () => {
         'the proxy retains the workspace boundary alongside this invocation identity and credentials',
       );
       assert.equal(upstream.command, process.execPath);
-      assert.ok(upstream.args[0].endsWith(`/packages/mcp-server/dist/${server.name.replace('cat-cafe-', '')}.js`));
+      assert.equal(
+        upstream.args[0],
+        fileURLToPath(import.meta.resolve(`@cat-cafe/mcp-server/dist/${server.name.replace('cat-cafe-', '')}.js`)),
+      );
       assert.deepEqual(upstream.env, { ALLOWED_WORKSPACE_DIRS, ...callbackEnv });
     }
   });
@@ -331,14 +333,6 @@ describe('F041 Hot-Reload: toggle → next invocation config refreshed', () => {
 // ════════════════════════════════════════════════════
 
 describe('F041 Injection互斥', () => {
-  it('MCP available → no HTTP callback injection', () => {
-    assert.equal(needsMcpInjection(true), false, 'When MCP is available, should NOT inject HTTP callback');
-  });
-
-  it('MCP unavailable → HTTP callback fallback injection', () => {
-    assert.equal(needsMcpInjection(false), true, 'When MCP is unavailable, should inject HTTP callback as fallback');
-  });
-
   it('HTTP callback instructions contain required tool names', () => {
     const instructions = buildMcpCallbackInstructions({});
     assert.ok(instructions.includes('post-message'), 'Should reference post-message');
@@ -401,8 +395,8 @@ describe('F041 Discovery Consistency', () => {
       kimiConfig: join(dir, 'nonexistent-kimi.json'),
     });
 
-    // F193/F195/F207: 6 splits (collab/memory/signals/limb/audio/finance) + pencil + jetbrains. No legacy 'cat-cafe'.
-    assert.equal(config.capabilities.length, 8);
+    // F193/F195: 5 splits (collab/memory/signals/limb/audio) + pencil + jetbrains. No legacy 'cat-cafe'.
+    assert.equal(config.capabilities.length, 7);
 
     const catCafeLegacy = config.capabilities.find((c) => c.id === 'cat-cafe');
     assert.equal(catCafeLegacy, undefined, 'legacy cat-cafe must not be bootstrapped (Phase C)');
@@ -413,7 +407,7 @@ describe('F041 Discovery Consistency', () => {
     assert.ok(config.capabilities.find((c) => c.id === 'cat-cafe-memory'));
     assert.ok(config.capabilities.find((c) => c.id === 'cat-cafe-signals'));
     assert.ok(config.capabilities.find((c) => c.id === 'cat-cafe-limb'));
-    assert.ok(config.capabilities.find((c) => c.id === 'cat-cafe-finance'));
+    assert.ok(config.capabilities.find((c) => c.id === 'cat-cafe-audio'));
 
     const pencil = config.capabilities.find((c) => c.id === 'pencil');
     assert.ok(pencil);

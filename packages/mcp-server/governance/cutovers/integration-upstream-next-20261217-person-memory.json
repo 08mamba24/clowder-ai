@@ -1,0 +1,109 @@
+{
+  "resource": {
+    "kind": "family",
+    "resourceFamily": "person-memory"
+  },
+  "retiredNames": [
+    "cat_cafe_amend_person_interaction",
+    "cat_cafe_correct_person_claim",
+    "cat_cafe_forget_person",
+    "cat_cafe_forget_person_memory_proposal",
+    "cat_cafe_propose_person_memory",
+    "cat_cafe_redact_person_memory_item",
+    "cat_cafe_retire_person_claim"
+  ],
+  "canonicalNames": ["cat_cafe_revise_person_memory"],
+  "expectedProfiles": {
+    "cat_cafe_revise_person_memory": ["full"]
+  },
+  "rollbackRevision": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+  "composition": {
+    "protectedTargetSha": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+    "historicalManifestDigests": [
+      "sha256:2565573f38e65ee117c0c701588b8cb862758f3f7d7112da8b2a84e855602274",
+      "sha256:a39900d92b90fd25861100ba335831c6d4366220a4110f95dde9acb7c6e10285",
+      "sha256:d4f085aeefa06f7ade363fb82cb876e8aaff0cc963b61f6345940465320c6729"
+    ]
+  },
+  "layers": {
+    "mcp-definition": {
+      "status": "covered",
+      "consumers": [
+        "packages/mcp-server/src/canonical-server-tools.ts",
+        "packages/mcp-server/src/tool-registration-contract.ts",
+        "packages/mcp-server/src/tools/callback-tools.ts",
+        "packages/mcp-server/src/tools/person-memory-lifecycle-tools.ts",
+        "packages/mcp-server/src/tools/person-memory-revision-tool.ts"
+      ]
+    },
+    "runtime-catalog-profile": {
+      "status": "covered",
+      "consumers": [
+        "docs/guides/person-memory-maintenance.md",
+        "packages/mcp-server/governance/mcp-surface-baseline.json",
+        "packages/web/src/lib/capability-tips.seed.json"
+      ]
+    },
+    "prompt-l0": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": [
+        "cat_cafe_amend_person_interaction",
+        "cat_cafe_correct_person_claim",
+        "cat_cafe_forget_person",
+        "cat_cafe_forget_person_memory_proposal",
+        "cat_cafe_propose_person_memory",
+        "cat_cafe_redact_person_memory_item",
+        "cat_cafe_retire_person_claim"
+      ]
+    },
+    "skill-convention": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": [
+        "cat_cafe_amend_person_interaction",
+        "cat_cafe_correct_person_claim",
+        "cat_cafe_forget_person",
+        "cat_cafe_forget_person_memory_proposal",
+        "cat_cafe_propose_person_memory",
+        "cat_cafe_redact_person_memory_item",
+        "cat_cafe_retire_person_claim"
+      ]
+    },
+    "fixture-test": {
+      "status": "covered",
+      "consumers": [
+        "packages/mcp-server/test/memory-entry-contracts.test.js",
+        "packages/mcp-server/test/memory-entry-subtraction.test.js",
+        "packages/mcp-server/test/person-memory-cutover-manifest.test.ts",
+        "packages/mcp-server/test/person-memory-lifecycle-tools.test.js"
+      ]
+    },
+    "eval": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": [
+        "cat_cafe_amend_person_interaction",
+        "cat_cafe_correct_person_claim",
+        "cat_cafe_forget_person",
+        "cat_cafe_forget_person_memory_proposal",
+        "cat_cafe_propose_person_memory",
+        "cat_cafe_redact_person_memory_item",
+        "cat_cafe_retire_person_claim"
+      ]
+    },
+    "observability": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": [
+        "cat_cafe_amend_person_interaction",
+        "cat_cafe_correct_person_claim",
+        "cat_cafe_forget_person",
+        "cat_cafe_forget_person_memory_proposal",
+        "cat_cafe_propose_person_memory",
+        "cat_cafe_redact_person_memory_item",
+        "cat_cafe_retire_person_claim"
+      ]
+    }
+  }
+}

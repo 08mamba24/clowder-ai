@@ -1,13 +1,25 @@
 // F148: Hierarchical Context Transport — pure functions for smart window assembly.
 
 import type { HierarchicalContextConfig } from '../../../../../config/hierarchical-context-config.js';
-import type { PushRecallPresentation } from '../../../../memory/f200-types.js';
+import { sliceUnicodeSafe } from '../../../../../utils/unicode-safe-slice.js';
 import { getMessageDisplayName } from '../../context/ContextAssembler.js';
 import { formatPromptTimeRange } from '../../format-time.js';
 import type { StoredMessage } from '../../stores/ports/MessageStore.js';
 import type { ThreadMemorySourceRef } from '../../stores/ports/ThreadStore.js';
 
 // --- Phase D: Coverage Map (AC-D2) ---
+
+export interface ContextWindowSupplement {
+  readonly signal: {
+    readonly subjectKey: string;
+    readonly tokenBudget: number;
+    readonly currentMessageId?: string;
+    readonly recentUserMessageIds: readonly string[];
+    readonly maxReferences: number;
+    readonly timeoutMs: number;
+  };
+  render(prompt: string, sourceCount: number): string;
+}
 
 export interface CoverageMap {
   omitted: { count: number; timeRange: { from: number; to: number }; participants: string[] };
@@ -329,7 +341,7 @@ export function formatTombstone(tombstone: ContextTombstone): string {
 /**
  * F148: Scrub tool result payloads from non-terminal messages.
  * The last message's tool content is preserved verbatim.
- * Earlier messages with tool_result events get their content replaced with a digest line.
+ * Earlier standalone tool-result rows get a digest. Agent replies retain their body.
  */
 export function scrubToolPayloads(messages: readonly StoredMessage[]): StoredMessage[] {
   if (messages.length === 0) return [];
@@ -337,6 +349,8 @@ export function scrubToolPayloads(messages: readonly StoredMessage[]): StoredMes
   return messages.map((msg, i) => {
     // Last message: preserve verbatim
     if (i === messages.length - 1) return { ...msg };
+
+    if (msg.from?.kind === 'agent' || (!msg.from && msg.catId != null)) return { ...msg };
 
     // Only scrub messages that have tool_result events
     if (!hasToolResult(msg)) return { ...msg };
@@ -439,7 +453,9 @@ export function formatAnchors(anchors: ScoredMessage[], truncateLimit: number): 
   if (anchors.length === 0) return [];
   return anchors.map((a, i) => {
     const content =
-      a.message.content.length > truncateLimit ? `${a.message.content.slice(0, truncateLimit)}...` : a.message.content;
+      a.message.content.length > truncateLimit
+        ? `${sliceUnicodeSafe(a.message.content, 0, truncateLimit)}...`
+        : a.message.content;
     const speaker = getMessageDisplayName(a.message);
     const label = a.isPrimacy ? 'Thread opener' : `Anchor ${i + 1}/${anchors.length}`;
     return `[${label} @${speaker}: ${a.message.id}] ${content}`;
@@ -464,7 +480,12 @@ interface EvidenceSearchable {
   >;
 }
 
-export type RecalledEvidenceCandidate = PushRecallPresentation['candidates'][number];
+export interface RecalledEvidenceCandidate {
+  anchor: string;
+  rank: number;
+  sourcePath?: string;
+  docKind?: string;
+}
 
 export interface RecallEvidenceResult {
   query: string;
@@ -481,15 +502,6 @@ export interface RecallEvidenceResult {
  * Content-free: it states that history exists and how to drill it, never what
  * the candidates say.
  */
-export function formatRecallPointer(input: { label: string; candidateCount: number }): string {
-  return [
-    `[${input.label} — pointer only]`,
-    `${input.candidateCount} 条启发式候选未展开正文（未经当前适用性校验，不构成真相源）。`,
-    '需要时自行检索：cat_cafe_search_evidence(mode="hybrid") 或 cat_cafe_graph_resolve(anchor)。',
-    `[/${input.label}]`,
-  ].join('\n');
-}
-
 /**
  * F263: Strip structural envelope blocks that carry no semantic signal for
  * evidence search queries. Without this, raw `.slice(0, 300)` on messages
@@ -553,9 +565,13 @@ export async function recallEvidenceWithProvenance(
     const recentContent = recentMessages
       .filter((m) => m.content.length > 0)
       .slice(-2)
-      .map((m) => stripStructuralEnvelope(m.content).slice(0, 200))
+      .map((m) => sliceUnicodeSafe(stripStructuralEnvelope(m.content), 0, 200))
       .join(' ');
-    const compositeQuery = [threadTitle, stripStructuralEnvelope(currentUserMessage).slice(0, 300), recentContent]
+    const compositeQuery = [
+      threadTitle,
+      sliceUnicodeSafe(stripStructuralEnvelope(currentUserMessage), 0, 300),
+      recentContent,
+    ]
       .filter(Boolean)
       .join(' ')
       .trim();

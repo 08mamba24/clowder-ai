@@ -19,9 +19,9 @@ const ROOT = join(__dirname, '..');
 // Phase 1 manifest data (inline since the YAML was removed from tree)
 // ---------------------------------------------------------------------------
 
-// Only include the 45 active Tier 1 pipeline hooks (not N2, M1, M2, H1-H3)
+// Only include active Tier 1 pipeline hooks (not N2, M1, M2, H1-H3)
 const TIER1_HOOKS = [
-  // Session-init stage: L1-L7, S1-S13, B1, C1 (22 hooks)
+  // Session-init stage: L1-L7, S1-S2, S4-S6, S8-S9, S13, B1, C1
   {
     id: 'L1',
     name: '平行世界自我意识',
@@ -111,7 +111,8 @@ const TIER1_HOOKS = [
     transparencyTier: 'visible-by-default',
     governanceTier: 'immutable',
     inputs: [],
-    userExplanation: '代码哲学：愿景驱动 + 质量门禁 + TDD，改动围绕结果；同根因一起改，说不出失败路径的防护不加',
+    userExplanation:
+      '代码哲学：愿景驱动 + 质量门禁 + TDD，改动围绕结果；同根因一起改，真实用户旅程走不到或不值代价的防护不加',
   },
   {
     id: 'S1',
@@ -140,20 +141,6 @@ const TIER1_HOOKS = [
     governanceTier: 'immutable',
     inputs: ['restrictions'],
     userExplanation: '成员配置中明确声明的任务限制',
-  },
-  {
-    id: 'S3',
-    name: 'Pack Mask（能力覆盖）',
-    stage: 'session-init',
-    order: 1000,
-    template: 's3-pack-mask.md',
-    resolver: 'S3PackMaskResolver',
-    disableable: true,
-    safetyTier: 'readonly',
-    transparencyTier: 'opt-in-view',
-    governanceTier: 'human-gated',
-    inputs: ['packMasks'],
-    userExplanation: 'Pack 级别的能力遮罩声明',
   },
   {
     id: 'S4',
@@ -198,20 +185,6 @@ const TIER1_HOOKS = [
     userExplanation: '完成某步后主动 @ 下一步猫的触发点列表',
   },
   {
-    id: 'S7',
-    name: 'Pack 工作流',
-    stage: 'session-init',
-    order: 1400,
-    template: 's7-pack-workflows.md',
-    resolver: 'S7PackWorkflowsResolver',
-    disableable: true,
-    safetyTier: 'readonly',
-    transparencyTier: 'opt-in-view',
-    governanceTier: 'human-gated',
-    inputs: ['packWorkflows'],
-    userExplanation: 'Pack 特有的工作流步骤',
-  },
-  {
     id: 'S8',
     name: 'co-creator参考',
     stage: 'session-init',
@@ -238,48 +211,6 @@ const TIER1_HOOKS = [
     governanceTier: 'immutable',
     inputs: ['governanceDigest'],
     userExplanation: '当前的治理规则和决策记录摘要',
-  },
-  {
-    id: 'S10',
-    name: '护栏',
-    stage: 'session-init',
-    order: 1700,
-    template: 's10-guardrails.md',
-    resolver: 'S10GuardrailsResolver',
-    disableable: false,
-    safetyTier: 'readonly',
-    transparencyTier: 'visible-by-default',
-    governanceTier: 'immutable',
-    inputs: ['guardrails'],
-    userExplanation: '安全护栏和行为边界',
-  },
-  {
-    id: 'S11',
-    name: '默认行为',
-    stage: 'session-init',
-    order: 1800,
-    template: 's11-defaults.md',
-    resolver: 'S11DefaultsResolver',
-    disableable: true,
-    safetyTier: 'readonly',
-    transparencyTier: 'opt-in-view',
-    governanceTier: 'human-gated',
-    inputs: ['defaults'],
-    userExplanation: '未明确指定时的默认行为设置',
-  },
-  {
-    id: 'S12',
-    name: '世界驱动',
-    stage: 'session-init',
-    order: 1900,
-    template: 's12-world-driver.md',
-    resolver: 'S12WorldDriverResolver',
-    disableable: true,
-    safetyTier: 'readonly',
-    transparencyTier: 'opt-in-view',
-    governanceTier: 'human-gated',
-    inputs: ['worldDriver'],
-    userExplanation: '世界观和环境驱动的行为设置',
   },
   {
     id: 'S13',
@@ -324,7 +255,7 @@ const TIER1_HOOKS = [
     userExplanation: 'MCP 服务可用时注入的回调提示',
   },
 
-  // Per-turn stage: D1-D19, D21, R1-R2, N1 (23 hooks; D20 retired)
+  // Per-turn stage: D1-D11, D13-D17, D19, D21, R1-R2, N1 (21 hooks)
   {
     id: 'D1',
     name: '身份锚定',
@@ -480,20 +411,6 @@ const TIER1_HOOKS = [
     userExplanation: '自动触发的 skill 上下文',
   },
   {
-    id: 'D12',
-    name: '最近发言者',
-    stage: 'per-turn',
-    order: 1200,
-    template: 'd12-recent-speaker.md',
-    resolver: 'D12Resolver',
-    disableable: true,
-    safetyTier: 'readonly',
-    transparencyTier: 'opt-in-view',
-    governanceTier: 'human-gated',
-    inputs: ['activeParticipants'],
-    userExplanation: '最近在此 thread 发过言的成员（不表示正在执行）',
-  },
-  {
     id: 'D13',
     name: '路由策略',
     stage: 'per-turn',
@@ -562,20 +479,6 @@ const TIER1_HOOKS = [
     governanceTier: 'human-gated',
     inputs: ['guideCandidate'],
     userExplanation: '当前可触发的引导流程候选',
-  },
-  {
-    id: 'D18',
-    name: '世界上下文',
-    stage: 'per-turn',
-    order: 1800,
-    template: 'd18-world-context.md',
-    resolver: 'D18WorldContextResolver',
-    disableable: true,
-    safetyTier: 'readonly',
-    transparencyTier: 'opt-in-view',
-    governanceTier: 'human-gated',
-    inputs: ['worldContext'],
-    userExplanation: '当前世界/项目的环境上下文',
   },
   {
     id: 'D19',

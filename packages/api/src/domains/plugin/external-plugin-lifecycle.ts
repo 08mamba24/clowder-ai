@@ -1,6 +1,7 @@
 import { hasRetainedDesktopLoss } from './desktop-window-runtime/desktop-loss.js';
 import {
   logPluginStartFailure,
+  logPluginStopFailure,
   type PluginStartPhase,
   pluginStartFailureReport,
   startFailureRecord,
@@ -14,6 +15,7 @@ import {
   type PluginMaintenanceResult,
   type PluginMaintenanceResumeFailureCode,
 } from './external-plugin-lifecycle-types.js';
+import { isPluginStartupInterruption } from './external-runtime/types.js';
 import type { PluginInventoryTransaction } from './host-inventory/ports.js';
 import { normalizePluginInstanceAfterRestart } from './host-inventory/restart-recovery.js';
 import { withoutRuntimeFailure, withRuntimeFailure } from './host-inventory/runtime-failure-record.js';
@@ -28,16 +30,18 @@ export interface ExternalPluginRestartRecovery {
 }
 
 export interface ExternalPluginRestartRecoveryOptions {
-  /** Holds an instance's resume until the returned gate settles; undefined resumes it
-   * at once. A held instance takes no runtime authority while waiting, and a gate that
-   * never opens or fails leaves its enabled intent for the next boot. */
-  readonly resumeGate?: (instance: PluginInstanceRecord) => PromiseLike<unknown> | undefined;
+  /** A promise defers recovery, false leaves activation to package maintenance,
+   * and undefined resumes the installed instance immediately. */
+  readonly resumeGate?: (instance: PluginInstanceRecord) => PromiseLike<unknown> | false | undefined;
 }
 
-function currentInstance(transaction: PluginInventoryTransaction, instanceId: string): PluginInstanceRecord {
-  const instance = transaction.instances.get(instanceId);
+async function currentInstance(
+  transaction: PluginInventoryTransaction,
+  instanceId: string,
+): Promise<PluginInstanceRecord> {
+  const instance = await transaction.instances.get(instanceId);
   if (!instance) throw new PluginLifecycleError('INSTANCE_NOT_FOUND', `unknown plugin instance ${instanceId}`);
-  const current = transaction.instances.getCurrent(instance.pluginId);
+  const current = await transaction.instances.getCurrent(instance.pluginId);
   if (instance.lifecycleState !== 'installed' || current?.pluginInstanceId !== instanceId) {
     throw new PluginLifecycleError('STALE_INSTANCE', `${instanceId} is not the current installed instance`);
   }
@@ -132,7 +136,12 @@ export class ExternalPluginLifecycleService {
       const current = await this.readCurrent(instanceId);
       assertRevision(current, expectedRevision);
       const disabling = await this.advance(instanceId, expectedRevision, { activationState: 'disabling' });
-      await this.stopOrFail(instanceId, disabling.lifecycleRevision, PLUGIN_OWNER_UNINSTALLED_REASON);
+      // The owner's removal goes through even when the plugin's own stop cannot run (e.g. its module no longer loads).
+      try {
+        await this.options.supervisor.stop(instanceId, PLUGIN_OWNER_UNINSTALLED_REASON);
+      } catch (error) {
+        logPluginStopFailure(instanceId, PLUGIN_OWNER_UNINSTALLED_REASON, error);
+      }
       return this.advance(instanceId, disabling.lifecycleRevision, {
         lifecycleState: 'retired',
         activationState: 'disabled',
@@ -154,8 +163,7 @@ export class ExternalPluginLifecycleService {
       }
       const shouldResume =
         initial.activationState === 'enabled' &&
-        (await this.options.store.snapshot()).packages.find((pkg) => pkg.packageDigest === initial.packageDigest)
-          ?.manifest != null;
+        (await this.options.store.read.packages.get(initial.packageDigest))?.manifest != null;
       if (!shouldResume && !['stopped', 'crashed'].includes(initial.runtimeState)) {
         throw new PluginLifecycleError('INVALID_TRANSITION', 'dormant plugin maintenance requires a stopped runtime');
       }
@@ -244,8 +252,7 @@ export class ExternalPluginLifecycleService {
   }
 
   private async assertCompatible(instance: PluginInstanceRecord): Promise<void> {
-    const snapshot = await this.options.store.snapshot();
-    if (snapshot.packages.find((pkg) => pkg.packageDigest === instance.packageDigest)?.manifest == null)
+    if ((await this.options.store.read.packages.get(instance.packageDigest))?.manifest == null)
       throw new PluginLifecycleError('INVALID_TRANSITION', 'Plugin version is incompatible; update or reinstall it');
   }
 
@@ -273,41 +280,46 @@ export class ExternalPluginLifecycleService {
     options: ExternalPluginRestartRecoveryOptions = {},
   ): Promise<ExternalPluginRestartRecovery> {
     if (this.restartRecoveryStopped) return { recoveredInstances: 0, resumeRequested: 0 };
-    const recovery = await this.options.store.transaction((transaction) => {
+    const recovery = await this.options.store.transaction(async (transaction) => {
       let recoveredInstances = 0;
-      for (const instance of transaction.instances.list()) {
+      for (const instance of await transaction.instances.list(undefined, 'installed')) {
         const recovered = normalizePluginInstanceAfterRestart(instance, this.now());
         if (recovered === undefined) continue;
-        transaction.instances.put(recovered);
+        await transaction.instances.put(recovered);
         recoveredInstances += 1;
       }
-      const resumable = transaction.instances
-        .list()
-        .filter(
-          (instance) =>
-            instance.lifecycleState === 'installed' &&
-            transaction.packages.get(instance.packageDigest)?.manifest != null &&
-            transaction.instances.getCurrent(instance.pluginId)?.pluginInstanceId === instance.pluginInstanceId &&
-            instance.configReadiness === 'ready' &&
-            instance.activationState === 'enabled' &&
-            instance.runtimeState === 'stopped',
-        );
+      const resumable: PluginInstanceRecord[] = [];
+      for (const instance of await transaction.instances.list(undefined, 'installed')) {
+        if (
+          instance.lifecycleState !== 'installed' ||
+          instance.configReadiness !== 'ready' ||
+          instance.activationState !== 'enabled' ||
+          instance.runtimeState !== 'stopped'
+        )
+          continue;
+        const pkg = await transaction.packages.get(instance.packageDigest);
+        const current = await transaction.instances.getCurrent(instance.pluginId);
+        if (pkg?.manifest != null && current?.pluginInstanceId === instance.pluginInstanceId) resumable.push(instance);
+      }
       return { recoveredInstances, resumable };
     });
+    let resumeRequested = 0;
     for (const instance of recovery.resumable) {
+      const gate = options.resumeGate?.(instance);
+      if (gate === false) continue;
+      resumeRequested += 1;
       const resume = () => {
         if (this.restartRecoveryStopped) return;
         const pending = this.resumeAfterRestart(instance.pluginInstanceId).catch(() => undefined);
         this.pendingRestartResumes.add(pending);
         void pending.then(() => this.pendingRestartResumes.delete(pending));
       };
-      const gate = options.resumeGate?.(instance);
       if (gate === undefined) void resume();
       else void Promise.resolve(gate).then(resume, () => undefined);
     }
     return {
       recoveredInstances: recovery.recoveredInstances,
-      resumeRequested: recovery.resumable.length,
+      resumeRequested,
     };
   }
 
@@ -327,7 +339,9 @@ export class ExternalPluginLifecycleService {
       } catch (error) {
         const failedAt = this.now();
         this.reportStartFailure(current, 'restart_resume', error, failedAt);
-        if (!this.restartRecoveryStopped) await this.projectResumeFailure(instanceId, startFailureRecord(failedAt));
+        if (!this.restartRecoveryStopped) {
+          await this.projectResumeFailure(instanceId, startFailureRecord(failedAt), isPluginStartupInterruption(error));
+        }
       }
     });
   }
@@ -347,21 +361,25 @@ export class ExternalPluginLifecycleService {
     }
   }
 
-  private projectResumeFailure(instanceId: string, failure: ReturnType<typeof startFailureRecord>): Promise<void> {
-    return this.options.store.transaction((transaction) => {
-      const current = transaction.instances.get(instanceId);
+  private projectResumeFailure(
+    instanceId: string,
+    failure: ReturnType<typeof startFailureRecord>,
+    preserveEnabledIntent: boolean,
+  ): Promise<void> {
+    return this.options.store.transaction(async (transaction) => {
+      const current = await transaction.instances.get(instanceId);
       if (
         !current ||
         current.lifecycleState !== 'installed' ||
-        transaction.instances.getCurrent(current.pluginId)?.pluginInstanceId !== instanceId ||
+        (await transaction.instances.getCurrent(current.pluginId))?.pluginInstanceId !== instanceId ||
         current.activationState !== 'enabled' ||
         (current.runtimeState !== 'stopped' && current.runtimeState !== 'crashed')
       ) {
         return;
       }
-      transaction.instances.put({
+      await transaction.instances.put({
         ...withRuntimeFailure(current, failure.record),
-        activationState: 'error',
+        activationState: preserveEnabledIntent ? 'enabled' : 'error',
         runtimeState: 'stopped',
         lifecycleRevision: current.lifecycleRevision + 1,
         updatedAt: failure.record.occurredAt,
@@ -374,10 +392,10 @@ export class ExternalPluginLifecycleService {
     code: PluginMaintenanceResumeFailureCode,
     preserveEnabledIntent = false,
   ): Promise<void> {
-    return this.options.store.transaction((transaction) => {
-      const current = currentInstance(transaction, instanceId);
+    return this.options.store.transaction(async (transaction) => {
+      const current = await currentInstance(transaction, instanceId);
       const now = this.now();
-      transaction.instances.put({
+      await transaction.instances.put({
         ...withRuntimeFailure(current, { code, exitCode: null, signal: null, occurredAt: now }),
         activationState: preserveEnabledIntent
           ? 'enabled'
@@ -401,8 +419,8 @@ export class ExternalPluginLifecycleService {
       readonly at?: number;
     } = {},
   ): Promise<PluginInstanceRecord> {
-    return this.options.store.transaction((transaction) => {
-      const current = currentInstance(transaction, instanceId);
+    return this.options.store.transaction(async (transaction) => {
+      const current = await currentInstance(transaction, instanceId);
       assertRevision(current, expectedRevision);
       const base = options.failure
         ? withRuntimeFailure(current, options.failure.record)
@@ -415,7 +433,7 @@ export class ExternalPluginLifecycleService {
         lifecycleRevision: current.lifecycleRevision + 1,
         updatedAt: options.at ?? this.now(),
       };
-      transaction.instances.put(next);
+      await transaction.instances.put(next);
       return next;
     });
   }
@@ -450,12 +468,8 @@ export class ExternalPluginLifecycleService {
   }
 
   private async readCurrent(instanceId: string): Promise<PluginInstanceRecord> {
-    const snapshot = await this.options.store.snapshot();
-    const instance = snapshot.instances.find((candidate) => candidate.pluginInstanceId === instanceId);
+    const { instance, current } = (await this.options.store.readAuthority(instanceId)) ?? {};
     if (!instance) throw new PluginLifecycleError('INSTANCE_NOT_FOUND', `unknown plugin instance ${instanceId}`);
-    const current = snapshot.instances.find(
-      (candidate) => candidate.pluginId === instance.pluginId && candidate.lifecycleState === 'installed',
-    );
     if (current?.pluginInstanceId !== instanceId) {
       throw new PluginLifecycleError('STALE_INSTANCE', `${instanceId} is not the current installed instance`);
     }
@@ -476,7 +490,8 @@ export class ExternalPluginLifecycleService {
   private async stopOrFail(instanceId: string, revision: number, reason: string): Promise<void> {
     try {
       await this.options.supervisor.stop(instanceId, reason);
-    } catch {
+    } catch (error) {
+      logPluginStopFailure(instanceId, reason, error);
       await this.advance(instanceId, revision, { activationState: 'error' });
       throw new PluginLifecycleError('STOP_FAILED', 'official plugin runtime failed to stop');
     }

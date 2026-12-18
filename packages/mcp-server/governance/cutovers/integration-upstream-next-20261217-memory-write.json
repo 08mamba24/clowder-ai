@@ -1,0 +1,83 @@
+{
+  "resource": {
+    "kind": "family",
+    "resourceFamily": "memory-write"
+  },
+  "retiredNames": [
+    "cat_cafe_defer_person_memory_delta",
+    "cat_cafe_forget_deferred_person_memory",
+    "cat_cafe_record_proactive_memory_abstention",
+    "cat_cafe_retain_memory_callback",
+    "cat_cafe_withdraw_deferred_person_memory"
+  ],
+  "canonicalNames": [],
+  "expectedProfiles": {},
+  "rollbackRevision": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+  "composition": {
+    "protectedTargetSha": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+    "historicalManifestDigests": [
+      "sha256:c9fab32fcfbd23040bc2766385ef5a8a225bab764749ede5570b14c47b1d24d2",
+      "sha256:f79a3478d8b1ecfbcc3d5b6a4ec4395493eca27e59e3e0e85436926f03cb8585"
+    ]
+  },
+  "layers": {
+    "mcp-definition": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/src/index.ts",
+        "packages/api/src/routes/callback-memory-routes.ts",
+        "packages/api/src/routes/callbacks.ts",
+        "packages/mcp-server/src/canonical-server-tools.ts",
+        "packages/mcp-server/src/tools/callback-memory-tools.ts",
+        "packages/mcp-server/src/tools/callback-tools.ts",
+        "packages/mcp-server/src/tools/index.ts",
+        "packages/mcp-server/src/tools/proactive-memory-opportunity-tool.ts"
+      ]
+    },
+    "runtime-catalog-profile": {
+      "status": "covered",
+      "consumers": [
+        "docs/guides/person-memory-maintenance.md",
+        "packages/mcp-server/governance/mcp-surface-baseline.json"
+      ]
+    },
+    "prompt-l0": {
+      "status": "covered",
+      "consumers": ["assets/prompt-templates/c1-mcp-callback.md"]
+    },
+    "skill-convention": {
+      "status": "covered",
+      "consumers": ["cat-cafe-skills/refs/mcp-callbacks.md"]
+    },
+    "fixture-test": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/test/callback-routes.test.js",
+        "packages/api/test/mcp-prompt-injector.test.js",
+        "packages/api/test/memory/callback-memory-di.test.js",
+        "packages/mcp-server/test/callback-tools.test.js",
+        "packages/mcp-server/test/degradation-tools-integration.test.js",
+        "packages/mcp-server/test/memory-entry-subtraction.test.js",
+        "packages/mcp-server/test/proactive-memory-opportunity-tool.test.js"
+      ]
+    },
+    "eval": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": [
+        "cat_cafe_defer_person_memory_delta",
+        "cat_cafe_forget_deferred_person_memory",
+        "cat_cafe_record_proactive_memory_abstention",
+        "cat_cafe_retain_memory_callback",
+        "cat_cafe_withdraw_deferred_person_memory"
+      ]
+    },
+    "observability": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/src/infrastructure/telemetry/instruments.ts",
+        "packages/api/src/routes/callback-auth-system-message.ts"
+      ]
+    }
+  }
+}

@@ -36,6 +36,7 @@ import {
   type ActionSuccessorFence,
   actionSuccessorFencesMatch,
 } from '../../../../ball-custody/ActionSuccessorAdmissionContract.js';
+import { isTaskHandoffSource } from '../../../../ball-custody/task-handoff-source.js';
 import type { CloudDispatchProvenance } from '../../cloud-bridge/types.js';
 import type { LifecycleAppendRecoveryInput } from '../../stores/lifecycle-append-recovery.js';
 import { type LifecycleWakeCoverageInput, ordinaryWakeCoverageEligible } from '../../stores/lifecycle-wake-coverage.js';
@@ -44,13 +45,20 @@ import {
   assertQueueMessageReplay,
   type IMessageStore,
   isTimelinePublished,
+  type LifecyclePreAdmissionFailureInput,
   LifecycleResponseInputsChangedError,
   type LifecycleResponseTerminalPatch,
   messageIdempotencyScope,
+  preAdmissionFailureIdempotencyKey,
   reusesProseRouting,
   type StoredMessage,
 } from '../../stores/ports/MessageStore.js';
 import type { ToolExecutionPolicy } from '../../types.js';
+import {
+  crossThreadFailureReturnInput,
+  crossThreadFailureReturnSourceId,
+  isCrossThreadSource,
+} from './cross-thread-failure-return.js';
 import { compareLifecycleQueueEntries } from './message-lifecycle-queue-order.js';
 import type { OwnerAuthProvenance } from './owner-auth-provenance.js';
 import { InMemoryQueueLedgerStore } from './queue-ledger/InMemoryQueueLedgerStore.js';
@@ -67,17 +75,7 @@ import { isOwnerRecoverableRoutingTarget } from './queue-routing-recovery-policy
 
 export type QueueEntry = QueueLedgerEntry;
 
-/** Sent or uncertain input still belongs to its original run, even while its row is queued. */
-export function hasInFlightLifecycleAppend(entry: Pick<QueueEntry, 'delivery'>): boolean {
-  return (
-    hasPendingLifecycleAppend(entry) ||
-    Object.values(entry.delivery.appendRecoveryByTarget ?? {}).some((failure) => failure.acceptance === 'unknown')
-  );
-}
-
-function hasPendingLifecycleAppend(entry: Pick<QueueEntry, 'delivery'>): boolean {
-  return Object.keys(entry.delivery.appendPendingByTarget ?? {}).length > 0;
-}
+export class QueueAdmissionTargetUnavailableError extends Error {}
 
 type QueueAttemptSettlementOutcome = 'handled' | 'failed' | 'interrupted' | 'cancelled';
 
@@ -92,9 +90,16 @@ type LifecycleTargetRetirementResult =
   | { outcome: 'retired'; rowStatus: 'claimed' | 'queued' | 'absent' }
   | { outcome: 'state_changed' };
 
+export type QueueSendStage = 'queueAdmissionLookup' | 'queueAdmissionTargets' | 'queueAdmissionAtomicWrite';
+type MeasureQueueSend = <T>(stage: QueueSendStage, operation: () => T | Promise<T>) => T | Promise<T>;
+
 export interface QueueEnqueueInput {
+  /** Set by the owner message route. The queue binds it to the committed source and current runtime. */
+  ownerOpening?: boolean;
   /** Server-owned deliberate repeat keeps the originally selected recipient. */
   exactTargets?: boolean;
+  /** A public named recipient passed preflight; later unavailability must not choose another member. */
+  allowConversationFallback?: false;
   /** Consumer observers register after commit and before the shared drain notification. Not persisted. */
   onQueueEntriesAdmitted?: (entries: readonly QueueEntry[], message?: StoredMessage) => void | Promise<void>;
   threadId: string;
@@ -105,6 +110,7 @@ export interface QueueEnqueueInput {
   ownerAuthProvenance: OwnerAuthProvenance;
   executionScope?: QueueLedgerEntry['execution']['executionScope'];
   idempotencyKey?: string;
+  clientMessageId?: string;
   content: string;
   messageId?: string | null;
   from: MessageFrom;
@@ -269,7 +275,21 @@ function isOrdinaryBodyReadEntry(entry: Pick<QueueEntry, 'sourceCategory' | 'exe
   );
 }
 
+/** Public message target selection and continue do not acquire a domain carrier's work. */
+export function isQueueMessageSelectionEligible(entry: QueueEntry): boolean {
+  return (
+    !isSystemPinnedQueueEntry(entry) &&
+    (entry.kind === 'conversation_input' ||
+      (entry.kind === 'message_wake' &&
+        entry.sourceCategory === 'a2a' &&
+        isOrdinaryBodyReadEntry(entry) &&
+        !entry.execution.cloudDispatchProvenance &&
+        !entry.execution.requiresExactCloudDispatchProvenance))
+  );
+}
+
 export class InvocationQueue {
+  readonly ownerOpeningGeneration = randomUUID();
   static readonly STALE_PROCESSING_THRESHOLD_MS = 600_000;
 
   private readonly log = createModuleLogger('invocation-queue');
@@ -403,6 +423,49 @@ export class InvocationQueue {
     );
   }
 
+  private resolveAdmissionInput(
+    input: QueueEnqueueInput,
+    targetKinds?: ReadonlyMap<string, 'member' | 'plugin'>,
+  ): QueueEnqueueInput {
+    if (!this.admissionPolicy.resolvePreResolvedTargets) return input;
+    const implicit =
+      input.from.kind === 'system' &&
+      (input.kind === 'private_input' || input.kind === 'conversation_input') &&
+      !input.exactTargets &&
+      input.allowConversationFallback !== false &&
+      !input.executionScope &&
+      !input.actionSuccessorFence &&
+      !input.waitContinuationCarrier &&
+      !input.cloudDispatchProvenance &&
+      !input.requiresExactCloudDispatchProvenance &&
+      !input.liveSessionId &&
+      !input.a2aParentInvocationId &&
+      Object.keys(input.authorIntentByCatId ?? {}).length === 0 &&
+      input.sourceCategory !== 'a2a_failure';
+    const memberTargets = input.targetCats.filter((id) => targetKinds?.get(id) !== 'plugin');
+    const members = this.admissionPolicy.resolvePreResolvedTargets(memberTargets, implicit);
+    if (memberTargets.length > 0 && members.length === 0)
+      throw new QueueAdmissionTargetUnavailableError('Queue admission has no valid target');
+    if (memberTargets.length === input.targetCats.length) return { ...input, targetCats: members };
+    // Plugin IDs were confirmed by inventory for this request. Recheck members at commit,
+    // and reject the entire mixed set if any member failed (never silently drop a sibling).
+    if (members.length !== memberTargets.length) throw new Error('Queue admission target identity changed');
+    let memberIndex = 0;
+    return {
+      ...input,
+      targetCats: [
+        ...new Set(input.targetCats.map((id) => (targetKinds?.get(id) === 'plugin' ? id : members[memberIndex++]))),
+      ],
+    };
+  }
+
+  /** A receipt probe carries the immutable producer request, before any current routing choice. */
+  private privateAdmissionProbe(input: QueueEnqueueInput, sourceId: string, enqueuedAt: number) {
+    return input.kind === 'private_input'
+      ? this.createLedgerRows(input, sourceId, enqueuedAt, undefined, undefined, false, undefined, false)[0]!
+      : null;
+  }
+
   private createLedgerRows(
     input: QueueEnqueueInput,
     sourceId: string,
@@ -411,11 +474,21 @@ export class InvocationQueue {
     replayEntries?: readonly QueueLedgerEntry[],
     reuseResolvedTargets = false,
     requestedTargetCats?: readonly string[],
+    resolveTargets = true,
+    targetKinds?: ReadonlyMap<string, 'member' | 'plugin'>,
   ): QueueLedgerEntry[] {
     InvocationQueue.requireAdmissionContract({ ...input, messageId: messageId ?? input.messageId });
     // A stable source reuses its winning policy, including an exact parent or
     // fallback. Only genuinely new admissions consult the current defaults.
     const replay = replayEntries?.find((entry) => entry.id === queueEntryId(sourceId));
+    if (this.admissionPolicy.resolvePreResolvedTargets) {
+      requestedTargetCats ??= input.targetCats;
+      if (replay && !isDeepStrictEqual(replay.payload.requestedTargetCats ?? replay.targets, requestedTargetCats)) {
+        throw new Error(`Queue admission identity conflict: ${sourceId}`);
+      }
+      if (resolveTargets)
+        input = replay ? { ...input, targetCats: [...replay.targets] } : this.resolveAdmissionInput(input, targetKinds);
+    }
     if (
       requestedTargetCats &&
       replay?.payload.requestedTargetCats &&
@@ -444,6 +517,7 @@ export class InvocationQueue {
           };
     return createQueueLedgerAdmission({
       sourceId,
+      ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
       threadId: input.threadId,
       owner: queueOwner(input),
       kind: input.kind,
@@ -455,7 +529,9 @@ export class InvocationQueue {
         : {}),
       content: input.content,
       ...(messageId ? { messageId } : {}),
-      ...(input.routingWarnings ? { routingWarnings: input.routingWarnings } : {}),
+      ...((replay ? replay.payload.routingWarnings : input.routingWarnings)
+        ? { routingWarnings: replay ? replay.payload.routingWarnings : input.routingWarnings }
+        : {}),
       ...(authorIntentByCatId ? { authorIntentByCatId } : {}),
       intent: input.intent,
       ownerAuthProvenance: input.ownerAuthProvenance,
@@ -505,7 +581,9 @@ export class InvocationQueue {
     return projected;
   }
 
-  async hydrateFromLedger(messageStore?: Pick<IMessageStore, 'getById'>): Promise<number> {
+  async hydrateFromLedger(
+    messageStore?: Pick<IMessageStore, 'getById'> & Partial<Pick<IMessageStore, 'advanceLifecycleInputDispatch'>>,
+  ): Promise<number> {
     this.queues.clear();
     this.admittedEntries.clear();
     this.ledgerClaimIds.clear();
@@ -513,15 +591,103 @@ export class InvocationQueue {
     for (const threadId of await this.ledgerStore.listThreadIds()) {
       const rows: QueueLedgerEntry[] = [];
       for (const row of await this.ledgerStore.list(threadId)) {
-        if (row.status !== 'claimed' || !row.claimId) {
-          rows.push(row);
-          continue;
+        let source = row.payload.messageId ? await messageStore?.getById(row.payload.messageId) : undefined;
+        for (const ref of source?.lifecycle?.dispatchRefs ?? []) {
+          const pending = row.delivery.appendPendingByTarget?.[ref.targetId];
+          const recovery = row.delivery.appendRecoveryByTarget?.[ref.targetId];
+          const legacy =
+            pending?.responseMessageId === ref.statusMessageId
+              ? pending
+              : recovery?.responseMessageId === ref.statusMessageId
+                ? recovery
+                : undefined;
+          if (!source || !legacy || ref.appendDelivery) continue;
+          if (!messageStore?.advanceLifecycleInputDispatch)
+            throw new Error('Legacy Append upgrade needs its History writer');
+          const upgraded = await messageStore.advanceLifecycleInputDispatch(source.id, {
+            orderKey: source.lifecycle!.orderKey,
+            ...(source.lifecycle!.producerInvocationId
+              ? { producerInvocationId: source.lifecycle!.producerInvocationId }
+              : {}),
+            targetId: ref.targetId,
+            statusMessageId: ref.statusMessageId,
+            ...(ref.phase === 'settled'
+              ? { phase: 'settled' as const }
+              : { phase: 'dispatched' as const, dispatchedAt: ref.dispatchedAt ?? source.timestamp }),
+            appendDelivery: {
+              dispatchStarted: 'dispatchStarted' in legacy ? legacy.dispatchStarted : true,
+              ...('requiresCompletion' in legacy && legacy.requiresCompletion ? { requiresCompletion: true } : {}),
+            },
+          });
+          if (upgraded.kind !== 'applied' && upgraded.kind !== 'replayed')
+            throw new Error('Legacy Append facts did not persist');
+          source = upgraded.message;
         }
-        rows.push(...(await this.reconcileClaimedLedgerEntry(row, messageStore)));
+        let current: QueueLedgerEntry | null = row;
+        if (row.status === 'claimed' && row.claimId) {
+          current = (await this.reconcileClaimedLedgerEntry(row, messageStore))[0] ?? null;
+        } else {
+          const retired = row.targets.filter((target) =>
+            source?.lifecycle?.dispatchRefs?.some((ref) => ref.targetId === target),
+          );
+          if (retired.length) {
+            const result = await this.ledgerStore.reconcileTargets(threadId, row.id, [], retired, {});
+            if (result.outcome !== 'updated' && result.outcome !== 'replayed')
+              throw new Error('Legacy Append Queue did not converge');
+            current = result.entry ?? null;
+          }
+        }
+        if (current && (current.delivery.appendPendingByTarget || current.delivery.appendRecoveryByTarget)) {
+          const claimId = randomUUID();
+          const claimed = await this.ledgerStore.claim(threadId, current.id, claimId, Date.now());
+          if (claimed.outcome !== 'claimed') throw new Error('Legacy Append pending cleanup lost its claim');
+          const clean = structuredClone(claimed.entries[0]!);
+          const legacyTargets = new Set([
+            ...Object.keys(clean.delivery.appendPendingByTarget ?? {}),
+            ...Object.keys(clean.delivery.appendRecoveryByTarget ?? {}),
+          ]);
+          for (const target of legacyTargets) {
+            if (!clean.targets.includes(target)) continue;
+            const previous = clean.delivery.authorIntentByTarget?.[target];
+            clean.delivery.authorIntentByTarget = {
+              ...clean.delivery.authorIntentByTarget,
+              [target]: {
+                requested: 'next_work',
+                ...(previous?.carrierCapability ? { carrierCapability: previous.carrierCapability } : {}),
+              },
+            };
+          }
+          delete clean.delivery.appendPendingByTarget;
+          delete clean.delivery.appendRecoveryByTarget;
+          if (clean.delivery.routingHeldTargetIds)
+            clean.delivery.routingHeldTargetIds = clean.delivery.routingHeldTargetIds.filter(
+              (target) => !legacyTargets.has(target),
+            );
+          const result = await this.ledgerStore.commit(threadId, clean.id, claimId, 'queued', Date.now(), clean);
+          if (result.outcome !== 'updated') throw new Error('Legacy Append pending cleanup did not commit');
+          current = result.entry;
+        }
+        if (current) rows.push(current);
       }
       count += this.cacheLedgerEntries(rows).length;
     }
     return count;
+  }
+
+  /** Restore the local projection of already committed control edges after a lost acknowledgement. */
+  async reprojectFailureWakes(source: StoredMessage, targetIds: readonly string[]): Promise<void> {
+    const originThreadId = isCrossThreadSource(source) ? source.extra?.crossPost?.sourceThreadId : undefined;
+    for (const ref of source.lifecycle?.dispatchRefs ?? []) {
+      if (ref.phase !== 'settled' || !targetIds.includes(ref.targetId)) continue;
+      const sourceId = originThreadId
+        ? crossThreadFailureReturnSourceId(source.id, ref.statusMessageId)
+        : ref.statusMessageId;
+      const wake = await this.ledgerStore.get(originThreadId ?? source.threadId, queueEntryId(sourceId));
+      if (wake?.kind === 'private_input' && wake.sourceCategory === 'a2a_failure') {
+        const entries = this.cacheLedgerEntries([wake]);
+        if (originThreadId) await this.notifyAdmission(wake.threadId, entries);
+      }
+    }
   }
 
   private async reconcileClaimedLedgerEntry(
@@ -534,18 +700,9 @@ export class InvocationQueue {
       const terminal = await this.ledgerStore.commit(row.threadId, row.id, row.claimId, 'withdrawn', Date.now());
       return terminal.outcome === 'updated' ? [terminal.entry] : [];
     }
-    const dispatchedTargets = new Set(
-      source?.lifecycle?.dispatchRefs
-        ?.filter(
-          (ref) =>
-            !row.delivery.appendPendingByTarget?.[ref.targetId] ||
-            ref.appendAcceptance === 'accepted' ||
-            (!row.delivery.appendPendingByTarget?.[ref.targetId]?.requiresCompletion &&
-              ref.inputRead?.status === 'read'),
-        )
-        .map((ref) => ref.targetId) ?? [],
-    );
+    const dispatchedTargets = new Set(source?.lifecycle?.dispatchRefs?.map((ref) => ref.targetId) ?? []);
     const claimedTargets = row.claimedTargetIds ?? [];
+    if (row.sourceCategory === 'a2a' && source) await this.reprojectFailureWakes(source, row.targets);
     if (claimedTargets.length > 0 && claimedTargets.every((targetId) => dispatchedTargets.has(targetId))) {
       // A response lifecycle is the durable receiver. A crash after that
       // History commit may leave the short Queue claim behind; retire only
@@ -568,31 +725,32 @@ export class InvocationQueue {
     threadId: string,
     entryIds: readonly string[],
     messageStore: Pick<IMessageStore, 'getById'>,
+    expectedAttempts?: readonly QueueEntry[],
   ): Promise<boolean> {
     let converged = true;
     for (const entryId of entryIds) {
       const row = await this.ledgerStore.get(threadId, entryId);
+      const expected = expectedAttempts?.find((attempt) => attempt.id === entryId);
+      // A delayed recovery belongs to its original claim, not whichever sibling now owns the row.
+      if (expectedAttempts && row?.status === 'claimed' && row.claimId !== expected?.claimId) continue;
       if (!row) {
         this.ledgerClaimIds.delete(entryId);
         this.removeCachedEntry(threadId, entryId);
-        this.forgetAdmittedEntries(threadId, entryId);
         continue;
       }
       if (row.status !== 'claimed' || !row.claimId) {
         this.ledgerClaimIds.delete(entryId);
         this.removeCachedEntry(threadId, entryId);
-        this.forgetAdmittedEntries(threadId, entryId);
         if (row.status === 'queued') this.cacheLedgerEntries([row]);
         else converged = false;
         continue;
       }
       const remaining = await this.reconcileClaimedLedgerEntry(row, messageStore);
-      this.ledgerClaimIds.delete(entryId);
+      if (this.ledgerClaimIds.get(entryId) === row.claimId) this.ledgerClaimIds.delete(entryId);
       this.removeCachedEntry(threadId, entryId);
-      this.forgetAdmittedEntries(threadId, entryId);
       this.cacheLedgerEntries(remaining);
       const durable = await this.ledgerStore.get(threadId, entryId);
-      if (durable?.status === 'claimed') converged = false;
+      if (durable?.status === 'claimed' && durable.claimId === row.claimId) converged = false;
     }
     return converged;
   }
@@ -601,14 +759,23 @@ export class InvocationQueue {
     const sourceId = InvocationQueue.persistentSourceId(input);
     const enqueuedAt = this.nextEnqueuedAt();
     const existing = await this.ledgerStore.get(input.threadId, queueEntryId(sourceId));
-    const rows = this.createLedgerRows(
-      input,
-      sourceId,
-      enqueuedAt,
-      input.messageId ?? undefined,
-      existing ? [existing] : undefined,
-    );
-    const result = await this.ledgerStore.enqueue(rows, input.from.kind === 'user' ? MAX_QUEUE_DEPTH : undefined);
+    const probe = this.privateAdmissionProbe(input, sourceId, enqueuedAt);
+    const replay = probe ? await this.ledgerStore.replayPrivateAdmission(probe) : null;
+    const rows = replay
+      ? []
+      : this.createLedgerRows(
+          input,
+          sourceId,
+          enqueuedAt,
+          input.messageId ?? undefined,
+          existing ? [existing] : undefined,
+          false,
+          undefined,
+          true,
+          existing ? undefined : await this.admissionPolicy.resolveTargetKinds?.(input.targetCats),
+        );
+    const result =
+      replay ?? (await this.ledgerStore.enqueue(rows, input.from.kind === 'user' ? MAX_QUEUE_DEPTH : undefined));
     if (result.outcome === 'full') return { outcome: 'full' };
     if (result.outcome === 'conflict') throw new Error(`Queue admission identity conflict: ${sourceId}`);
     const entries = this.cacheLedgerEntries(result.entries);
@@ -640,7 +807,25 @@ export class InvocationQueue {
     messageStore: IMessageStore,
   ): Promise<EnqueueResult & { entries?: QueueEntry[]; notice?: StoredMessage }> {
     const sourceId = InvocationQueue.persistentSourceId(input);
-    const rows = this.createLedgerRows(input, sourceId, this.nextEnqueuedAt(), undefined);
+    const enqueuedAt = this.nextEnqueuedAt();
+    const probe = this.privateAdmissionProbe(input, sourceId, enqueuedAt);
+    const replay = probe ? await this.ledgerStore.replayPrivateAdmission(probe) : null;
+    if (replay?.outcome === 'conflict') throw new Error(`Queue admission identity conflict: ${sourceId}`);
+    const existing = await this.ledgerStore.get(input.threadId, queueEntryId(sourceId));
+    const rows =
+      replay && probe
+        ? [probe]
+        : this.createLedgerRows(
+            input,
+            sourceId,
+            enqueuedAt,
+            undefined,
+            existing ? [existing] : undefined,
+            false,
+            undefined,
+            true,
+            existing ? undefined : await this.admissionPolicy.resolveTargetKinds?.(input.targetCats),
+          );
     const result = await messageStore.appendNoticeWithPrivateQueueAdmission(notice, rows, this.ledgerStore);
     if (result.outcome === 'full') return { outcome: 'full' };
     const entries = this.cacheLedgerEntries(result.entries);
@@ -661,15 +846,21 @@ export class InvocationQueue {
       throw new Error('synchronous durable Queue admission requires the in-memory ledger');
     }
     const sourceId = InvocationQueue.persistentSourceId(input);
+    const enqueuedAt = this.nextEnqueuedAt();
+    const probe = this.privateAdmissionProbe(input, sourceId, enqueuedAt);
+    const replay = probe ? this.ledgerStore.replayPrivateAdmissionNow(probe) : null;
     const existing = this.ledgerStore.getNow(input.threadId, queueEntryId(sourceId));
-    const rows = this.createLedgerRows(
-      input,
-      sourceId,
-      this.nextEnqueuedAt(),
-      input.messageId ?? undefined,
-      existing ? [existing] : undefined,
-    );
-    const result = this.ledgerStore.enqueueNow(rows, input.from.kind === 'user' ? MAX_QUEUE_DEPTH : undefined);
+    const rows = replay
+      ? []
+      : this.createLedgerRows(
+          input,
+          sourceId,
+          enqueuedAt,
+          input.messageId ?? undefined,
+          existing ? [existing] : undefined,
+        );
+    const result =
+      replay ?? this.ledgerStore.enqueueNow(rows, input.from.kind === 'user' ? MAX_QUEUE_DEPTH : undefined);
     if (result.outcome === 'full') return { outcome: 'full' };
     if (result.outcome === 'conflict') throw new Error(`Queue admission identity conflict: ${sourceId}`);
     const entries = this.cacheLedgerEntries(result.entries);
@@ -741,6 +932,7 @@ export class InvocationQueue {
     messageStore: IMessageStore,
     message: AppendMessageInput,
     input: QueueEnqueueInput,
+    measure: MeasureQueueSend = (_stage, operation) => operation(),
   ): Promise<EnqueueMessageResult> {
     if (
       (message.threadId ?? 'default') !== input.threadId ||
@@ -778,10 +970,13 @@ export class InvocationQueue {
       throw new Error('Exact Queue admission cannot use prose routing provenance');
     }
     const requestedTargetCats = [...input.targetCats];
-    const committed = message.idempotencyKey
-      ? await messageStore.getByIdempotencyKey(input.userId, messageIdempotencyScope(message), message.idempotencyKey)
-      : null;
-    const committedRow = committed ? await this.ledgerStore.get(input.threadId, queueEntryId(committed.id)) : null;
+    const { committed, committedRow } = await measure('queueAdmissionLookup', async () => {
+      const committed = message.idempotencyKey
+        ? await messageStore.getByIdempotencyKey(input.userId, messageIdempotencyScope(message), message.idempotencyKey)
+        : null;
+      const committedRow = committed ? await this.ledgerStore.get(input.threadId, queueEntryId(committed.id)) : null;
+      return { committed, committedRow };
+    });
     if (committed && !committedRow) {
       // The pending row retires when its receiver adopts the input. History still
       // owns the winning source: repeated send acknowledges it without resolving
@@ -790,33 +985,72 @@ export class InvocationQueue {
       assertQueueMessageReplay(committed, message);
       return { outcome: 'enqueued', message: committed, entries: [], deduped: true };
     }
-    input = {
-      ...input,
-      targetCats:
-        committedRow && !exactTargets
+    const targetKinds = await measure('queueAdmissionTargets', async () => {
+      if (!committed && !committedRow && !exactTargets && input.from.kind === 'system') {
+        input = this.resolveAdmissionInput(input, await this.admissionPolicy.resolveTargetKinds?.(input.targetCats));
+      }
+      input = {
+        ...input,
+        targetCats: committedRow
           ? [...committedRow.targets]
-          : await this.resolveSendTargets(input.targetCats, input.threadId, input.content, exactTargets),
-    };
+          : await this.resolveSendTargets(
+              input.targetCats,
+              input.threadId,
+              input.content,
+              exactTargets || input.allowConversationFallback === false,
+            ),
+      };
+      return committed ? undefined : this.admissionPolicy.resolveTargetKinds?.(input.targetCats);
+    });
     const enqueuedAt = this.nextEnqueuedAt();
-    const result = await messageStore.appendWithQueueLedgerAdmission(
-      message,
-      (messageId, replayEntries, replaySource) => {
-        // The store supplies the actual winner, including commits after our preflight.
-        // Only an unchanged prose request may reuse its derived expansion and intent.
-        const reuseProse = replaySource && reusesProseRouting(replaySource, message);
-        const replay = reuseProse ? replayEntries?.find((entry) => entry.id === queueEntryId(messageId)) : undefined;
-        return this.createLedgerRows(
-          replay ? { ...input, intent: replay.execution.intent } : input,
-          messageId,
-          enqueuedAt,
-          messageId,
-          replayEntries,
-          reuseResolvedTargets,
-          reuseProse ? (replay?.payload.requestedTargetCats ?? replaySource.mentions) : requestedTargetCats,
-        );
-      },
-      this.ledgerStore,
-      input.from.kind === 'user' ? MAX_QUEUE_DEPTH : undefined,
+    const result = await measure('queueAdmissionAtomicWrite', () =>
+      messageStore.appendWithQueueLedgerAdmission(
+        message,
+        (messageId, replayEntries, replaySource) => {
+          // The store supplies the actual winner, including commits after our preflight.
+          // Only an unchanged prose request may reuse its derived expansion and intent.
+          const reuseProse = replaySource && reusesProseRouting(replaySource, message);
+          const replay = reuseProse ? replayEntries?.find((entry) => entry.id === queueEntryId(messageId)) : undefined;
+          // Async policy already selected canonical recipients. Validate those identities
+          // at commit without interpreting a newly disabled successor as another predecessor.
+          const admissionInput =
+            committed || replaySource
+              ? input
+              : this.resolveAdmissionInput({ ...input, exactTargets: true }, targetKinds);
+          const rows = this.createLedgerRows(
+            {
+              ...(replay ? { ...admissionInput, intent: replay.execution.intent } : admissionInput),
+              ...(message.from.kind === 'user' && message.idempotencyKey
+                ? { clientMessageId: message.idempotencyKey }
+                : {}),
+            },
+            messageId,
+            enqueuedAt,
+            messageId,
+            replayEntries,
+            reuseResolvedTargets,
+            reuseProse ? (replay?.payload.requestedTargetCats ?? replaySource.mentions) : requestedTargetCats,
+            false,
+          );
+          const openingGeneration = replaySource
+            ? replayEntries?.find((entry) => entry.id === queueEntryId(messageId))?.delivery.ownerOpeningGeneration
+            : input.ownerOpening &&
+                input.kind === 'conversation_input' &&
+                !input.sourceCategory &&
+                input.ownerAuthProvenance === 'strict' &&
+                input.from.kind === 'user'
+              ? this.ownerOpeningGeneration
+              : undefined;
+          if (openingGeneration) {
+            rows.forEach((row) => {
+              row.delivery.ownerOpeningGeneration = openingGeneration;
+            });
+          }
+          return rows;
+        },
+        this.ledgerStore,
+        input.from.kind === 'user' ? MAX_QUEUE_DEPTH : undefined,
+      ),
     );
     if (result.outcome === 'full') return { outcome: 'full' };
 
@@ -835,42 +1069,168 @@ export class InvocationQueue {
     };
   }
 
-  /** One storage transaction for a terminal response bubble and its outbound A2A fan-out. */
+  /** One transaction for a prestart target's failure and its exact caller wake. */
+  async terminalizeClaimedAdmissionFailure(
+    messageStore: IMessageStore,
+    source: StoredMessage,
+    entry: QueueEntry,
+    targetId: string | readonly string[],
+    reason: LifecyclePreAdmissionFailureInput['reason'],
+    content?: string,
+  ) {
+    if (!entry.claimId && entry.status !== 'processing')
+      throw new Error('pre-admission failure requires its Queue claim or retired prestart attempt');
+    const requestedTargets = typeof targetId === 'string' ? [targetId] : [...targetId].sort();
+    const caller = queueEntryCallerCatId(entry);
+    const crossThread = isCrossThreadSource(source);
+    const returnToCaller =
+      entry.sourceCategory === 'a2a' &&
+      caller &&
+      (crossThread || !requestedTargets.includes(caller)) &&
+      source.from?.kind === 'agent' &&
+      source.from.catId === caller &&
+      source.userId === queueEntryOwnerId(entry) &&
+      source.threadId === entry.threadId &&
+      source.visibility !== 'whisper' &&
+      !source.deletedAt &&
+      (!entry.execution.a2aTriggerMessageId || entry.execution.a2aTriggerMessageId === source.id);
+    const committed = await messageStore.getByIdempotencyKey(
+      'system',
+      source.threadId,
+      preAdmissionFailureIdempotencyKey(entry.id, requestedTargets),
+    );
+    const failureContent =
+      content ??
+      (reason === 'invalid_explicit_target'
+        ? `唤起 ${requestedTargets.join('、')} 失败：指定的接收对象当前无效。`
+        : `唤起 ${requestedTargets.join('、')} 失败：成员的执行绑定无法通过准入。`);
+    const failure = await messageStore.commitLifecyclePreAdmissionFailure({
+      sourceMessageId: source.id,
+      expectedEntryId: entry.id,
+      requestedTargets,
+      reason,
+      content: failureContent,
+      failedAt: committed?.timestamp ?? Math.max(Date.now(), source.timestamp),
+      claim: {
+        ...(entry.claimId ? { id: entry.claimId } : {}),
+        ledger: this.ledgerStore,
+        ...(returnToCaller
+          ? {
+              makeWake: (failureId: string) => {
+                if (crossThread) {
+                  const input = crossThreadFailureReturnInput(
+                    source,
+                    failureId,
+                    requestedTargets,
+                    entry.execution.ownerAuthProvenance,
+                  );
+                  return createQueueLedgerAdmission({
+                    ...input,
+                    targetCatIds: input.targetCats,
+                    owner: entry.owner,
+                    enqueuedAt: this.nextEnqueuedAt(),
+                  })[0]!;
+                }
+                return createQueueLedgerAdmission({
+                  kind: 'private_input',
+                  from: { kind: 'system', service: 'message_delivery' },
+                  threadId: entry.threadId,
+                  owner: entry.owner,
+                  sourceCategory: 'a2a_failure',
+                  sourceId: failureId,
+                  content: '',
+                  targetCatIds: [caller],
+                  ownerAuthProvenance: entry.execution.ownerAuthProvenance,
+                  intent: 'execute',
+                  autoExecute: true,
+                  a2aTriggerMessageId: failureId,
+                  a2aParentInvocationId: entry.execution.a2aParentInvocationId,
+                  enqueuedAt: this.nextEnqueuedAt(),
+                })[0]!;
+              },
+            }
+          : {}),
+      },
+    });
+    if (failure.kind !== 'applied' && failure.kind !== 'replayed') return failure;
+    if (returnToCaller) {
+      const returned = crossThread
+        ? crossThreadFailureReturnInput(
+            source,
+            failure.failureMessage.id,
+            requestedTargets,
+            entry.execution.ownerAuthProvenance,
+          )
+        : undefined;
+      const wake = await this.ledgerStore.get(
+        returned?.threadId ?? entry.threadId,
+        queueEntryId(returned?.sourceId ?? failure.failureMessage.id),
+      );
+      if (wake) {
+        const entries = this.cacheLedgerEntries([wake]);
+        if (crossThread) await this.notifyAdmission(wake.threadId, entries);
+      }
+    }
+    return failure;
+  }
+
+  /** One storage transaction for a response, local fan-out and exact cross-thread failure returns. */
   async terminalizeResponseAndEnqueueDurable(
     messageStore: IMessageStore,
     responseMessageId: string,
     terminalPatch: LifecycleResponseTerminalPatch,
-    input: QueueEnqueueInput,
+    input: QueueEnqueueInput | undefined,
+    failureReturns: readonly QueueEnqueueInput[] = [],
   ): Promise<EnqueueMessageResult> {
     const source = await messageStore.getById(responseMessageId);
     if (
       !source ||
-      source.threadId !== input.threadId ||
-      source.userId !== input.userId ||
-      source.content === undefined ||
-      JSON.stringify(source.from) !== JSON.stringify(input.from)
-    ) {
+      (input &&
+        (source.threadId !== input.threadId ||
+          source.userId !== input.userId ||
+          JSON.stringify(source.from) !== JSON.stringify(input.from)))
+    )
       throw new Error('lifecycle Queue source does not match its execution work item');
+    const rows: QueueLedgerEntry[] = [];
+    if (input) {
+      const existing = await this.ledgerStore.get(input.threadId, queueEntryId(responseMessageId));
+      rows.push(
+        ...this.createLedgerRows(
+          { ...input, sourceId: responseMessageId, messageId: responseMessageId },
+          responseMessageId,
+          source.timestamp,
+          responseMessageId,
+          existing ? [existing] : undefined,
+          false,
+          undefined,
+          true,
+          existing ? undefined : await this.admissionPolicy.resolveTargetKinds?.(input.targetCats),
+        ),
+      );
     }
-    const canonicalInput: QueueEnqueueInput = {
-      ...input,
-      sourceId: responseMessageId,
-      messageId: responseMessageId,
-    };
-    const existing = await this.ledgerStore.get(input.threadId, queueEntryId(responseMessageId));
-    const rows = this.createLedgerRows(
-      canonicalInput,
-      responseMessageId,
-      source.timestamp,
-      responseMessageId,
-      existing ? [existing] : undefined,
-    );
+    for (const failureReturn of failureReturns) {
+      if (!failureReturn.sourceId) throw new Error('failure return requires an exact source identity');
+      // This exact caller was already admitted. Preserve it even if temporarily unavailable;
+      // the normal private-input execution boundary decides its deliverability.
+      rows.push(
+        ...this.createLedgerRows(
+          failureReturn,
+          failureReturn.sourceId,
+          source.timestamp,
+          undefined,
+          undefined,
+          false,
+          undefined,
+          false,
+        ),
+      );
+    }
     const result = await messageStore.commitLifecycleResponseTerminalWithQueueLedgerAdmission(
       responseMessageId,
       terminalPatch,
       rows,
       this.ledgerStore,
-      input.from.kind === 'user' ? MAX_QUEUE_DEPTH : undefined,
+      input?.from.kind === 'user' ? MAX_QUEUE_DEPTH : undefined,
     );
     if (result.kind === 'full') return { outcome: 'full' };
     if (result.kind === 'conflict' && result.reason === 'inputs_changed')
@@ -881,7 +1241,15 @@ export class InvocationQueue {
       );
     }
     const projected = this.cacheLedgerEntries(result.entries);
-    await this.notifyAdmission(input.threadId, projected, result.message, input.onQueueEntriesAdmitted);
+    for (const threadId of new Set(projected.map((entry) => entry.threadId))) {
+      const sameThread = threadId === source.threadId;
+      await this.notifyAdmission(
+        threadId,
+        projected.filter((entry) => entry.threadId === threadId),
+        sameThread ? result.message : undefined,
+        sameThread ? input?.onQueueEntriesAdmitted : undefined,
+      );
+    }
     const primary = projected[0];
     return {
       outcome: 'enqueued',
@@ -913,7 +1281,17 @@ export class InvocationQueue {
     }
     const enqueuedAt = this.nextEnqueuedAt();
     const existing = await this.ledgerStore.get(input.threadId, queueEntryId(messageId));
-    const rows = this.createLedgerRows(input, messageId, enqueuedAt, messageId, existing ? [existing] : undefined);
+    const rows = this.createLedgerRows(
+      input,
+      messageId,
+      enqueuedAt,
+      messageId,
+      existing ? [existing] : undefined,
+      false,
+      undefined,
+      true,
+      existing ? undefined : await this.admissionPolicy.resolveTargetKinds?.(input.targetCats),
+    );
     const result = await messageStore.enqueueExistingMessageWithQueueLedgerAdmission(
       messageId,
       rows,
@@ -962,10 +1340,29 @@ export class InvocationQueue {
     }
     const anchor = await this.ledgerStore.get(input.threadId, entryId);
     if (!anchor) return { outcome: 'not_found' as const, entries: [] };
+    const targetKinds = await this.admissionPolicy.resolveTargetKinds?.([...input.targetCats, bindTargetCatId]);
+    if (
+      !this.resolveAdmissionInput(
+        { ...input, targetCats: [bindTargetCatId], exactTargets: true },
+        targetKinds,
+      ).targetCats.includes(bindTargetCatId)
+    ) {
+      throw new Error('Queue target expansion has no valid target');
+    }
     const siblingInput: QueueEnqueueInput = { ...input, sourceId: messageId, messageId };
     const siblingRows =
       siblingInput.targetCats.length > 0
-        ? this.createLedgerRows(siblingInput, messageId, anchor.enqueuedAt, messageId).map((row) => ({
+        ? this.createLedgerRows(
+            siblingInput,
+            messageId,
+            anchor.enqueuedAt,
+            messageId,
+            undefined,
+            false,
+            undefined,
+            true,
+            targetKinds,
+          ).map((row) => ({
             ...row,
             ...(anchor.position !== undefined ? { position: anchor.position } : {}),
           }))
@@ -1000,12 +1397,22 @@ export class InvocationQueue {
     if (current && queueEntryOwnerId(current) !== userId) {
       throw new Error('Queue target reconciliation owner mismatch');
     }
+    const targetKinds = await this.admissionPolicy.resolveTargetKinds?.(addTargetIds);
+    const resolveTargets = this.admissionPolicy.resolvePreResolvedTargets;
+    const validAdditions = resolveTargets
+      ? addTargetIds.filter((id) => targetKinds?.get(id) === 'plugin' || resolveTargets([id], false).includes(id))
+      : addTargetIds;
+    const validIntent = Object.fromEntries(
+      Object.entries(authorIntentByTarget).filter(
+        ([id]) => validAdditions.includes(id) || current?.targets.includes(id),
+      ),
+    );
     const result = await this.ledgerStore.reconcileTargets(
       threadId,
       entryId,
-      addTargetIds,
+      validAdditions,
       removeTargetIds,
-      authorIntentByTarget,
+      validIntent,
     );
     if (result.outcome === 'updated' || result.outcome === 'replayed') {
       this.removeCachedEntry(threadId, entryId);
@@ -1110,6 +1517,21 @@ export class InvocationQueue {
     return removed.map((entry) => structuredClone(entry));
   }
 
+  /** A completed execution releases only its local attempts; pending or live siblings keep theirs. */
+  forgetAdmittedTargets(threadId: string, entryId: string, targetCatIds: readonly string[]): void {
+    const entries = this.admittedEntries.get(entryId);
+    if (!entries) return;
+    const completed = new Set(targetCatIds);
+    const remaining = entries.filter((entry) => {
+      if (entry.threadId !== threadId) return true;
+      entry.targets = entry.targets.filter((target) => !completed.has(target));
+      for (const target of completed) this.admittedAttemptEvidence.get(entry)?.delete(target);
+      return entry.targets.length > 0;
+    });
+    if (remaining.length === 0) this.admittedEntries.delete(entryId);
+    else this.admittedEntries.set(entryId, remaining);
+  }
+
   private cacheLedgerClaim(entries: readonly QueueLedgerEntry[], claimId: string): QueueEntry[] {
     const projected = this.cacheLedgerEntries(entries);
     for (const entry of projected) {
@@ -1158,7 +1580,7 @@ export class InvocationQueue {
   }
 
   /**
-   * Bind one public conversation input to the selected member and persist
+   * Bind one ordinary public message to the selected member and persist
    * the operator's non-interrupting delivery choice. This is the Queue-panel
    * counterpart of composer admission: the same row either appends to the
    * exact current run or remains ordinary next work without canceling it.
@@ -1172,7 +1594,7 @@ export class InvocationQueue {
     at = Date.now(),
   ): Promise<QueueEntry | null> {
     const entry = this.findEntry(threadId, userId, entryId);
-    if (!entry || entry.status !== 'queued' || entry.kind !== 'conversation_input' || isSystemPinnedQueueEntry(entry)) {
+    if (!entry || entry.status !== 'queued' || !isQueueMessageSelectionEligible(entry)) {
       return null;
     }
     const assignsTargetlessConversation = entry.targets.length === 0;
@@ -1266,31 +1688,7 @@ export class InvocationQueue {
     return restoredAll;
   }
 
-  /** Persist first-handoff custody before any native call; release its short claim only after History admission. */
-  async prepareLifecycleAppendHandoff(
-    entry: QueueEntry,
-    pending: NonNullable<QueueEntry['delivery']['appendPendingByTarget']>,
-    releaseClaim = false,
-  ): Promise<void> {
-    const current = await this.ledgerStore.get(entry.threadId, entry.id);
-    const claimId = this.ledgerClaimIds.get(entry.id);
-    if (!current || current.status !== 'claimed' || !claimId || current.claimId !== claimId)
-      throw new Error('Append preparation lost its original Queue claim');
-    const replacement = structuredClone(current);
-    replacement.delivery.appendPendingByTarget = { ...replacement.delivery.appendPendingByTarget, ...pending };
-    replacement.delivery.routingHeldTargetIds = [
-      ...new Set([...(replacement.delivery.routingHeldTargetIds ?? []), ...Object.keys(pending)]),
-    ];
-    const result = await this.ledgerStore.commit(entry.threadId, entry.id, claimId, 'claimed', Date.now(), replacement);
-    if (result.outcome !== 'updated') throw new Error('Append preparation did not commit');
-    this.cacheLedgerEntries([result.entry]);
-    if (releaseClaim && !(await this.restoreClaimedEntries(entry.threadId, [entry.id])))
-      throw new Error('Append handoff claim release did not commit');
-  }
-
   async recoverLifecycleAppend(messageStore: IMessageStore, input: LifecycleAppendRecoveryInput) {
-    // A lost store reply cannot justify dropping the original Queue owner. Replay
-    // this one atomic transaction, never the provider call or source admission.
     const commit = () => messageStore.commitLifecycleAppendRecovery(input, this.ledgerStore);
     let result;
     try {
@@ -1299,51 +1697,21 @@ export class InvocationQueue {
       result = await commit();
     }
     if (result.kind === 'applied' || result.kind === 'replayed') {
-      if (result.entry.status !== 'claimed') this.ledgerClaimIds.delete(result.entry.id);
-      this.forgetAdmittedEntries(result.entry.threadId, result.entry.id);
-      this.cacheLedgerEntries([result.entry]);
+      const source = result.messages[0]!;
+      const entryId = queueEntryId(source.id);
+      this.removeCachedEntry(source.threadId, entryId);
+      if (result.entry) this.cacheLedgerEntries([result.entry]);
+      if (result.entry?.status !== 'claimed') this.ledgerClaimIds.delete(entryId);
+      if (result.resumed) this.forgetAdmittedTargets(source.threadId, entryId, [input.failure.targetId]);
     }
     return result;
-  }
-
-  async retireReadAppendRecovery(
-    threadId: string,
-    messageId: string,
-    targetId: string,
-    responseMessageId: string,
-    completed = false,
-  ): Promise<boolean> {
-    const entryId = queueEntryId(messageId);
-    const entry = await this.ledgerStore.get(threadId, entryId);
-    if (
-      !entry ||
-      (entry.delivery.appendRecoveryByTarget?.[targetId]?.responseMessageId !== responseMessageId &&
-        entry.delivery.appendPendingByTarget?.[targetId]?.responseMessageId !== responseMessageId)
-    )
-      return false;
-    if (entry.delivery.appendPendingByTarget?.[targetId]?.requiresCompletion && !completed) return false;
-    const result = await this.ledgerStore.reconcileTargets(threadId, entryId, [], [targetId], {});
-    if (result.outcome !== 'updated' && result.outcome !== 'replayed') return false;
-    this.removeCachedEntry(threadId, entryId);
-    if (result.entry) this.cacheLedgerEntries([result.entry]);
-    return true;
   }
 
   /** Claim one queued row before an external withdrawal side effect. */
   async claimQueuedEntryForWithdrawal(threadId: string, userId: string, entryId: string): Promise<QueueEntry | null> {
     const entry = this.findEntry(threadId, userId, entryId);
-    // Withdrawal stops future work; an uncertain *finished* handoff stays in
-    // History and does not permanently veto this owner action. True recall
-    // still uses hasInFlightLifecycleAppend because it retracts source content.
-    if (!entry || entry.status !== 'queued' || hasPendingLifecycleAppend(entry)) return null;
-    const claimed = await this.claimLedgerEntry(entry);
-    // The cache can predate a concurrent Append. Inspect the canonical claim
-    // before any History cancellation or ledger withdrawal side effect.
-    if (claimed && hasPendingLifecycleAppend(claimed)) {
-      await this.restoreClaimedEntries(threadId, [claimed.id]);
-      return null;
-    }
-    return claimed;
+    if (!entry || entry.status !== 'queued') return null;
+    return this.claimLedgerEntry(entry);
   }
 
   /** Freeze the source entry for one message before its withdrawal side effect. */
@@ -1359,8 +1727,7 @@ export class InvocationQueue {
     if (matches.length === 0 || matches.some((entry) => queueEntryOwnerId(entry) !== userId)) {
       return { outcome: 'not_found' };
     }
-    if (matches.some((entry) => entry.status !== 'queued' || hasInFlightLifecycleAppend(entry)))
-      return { outcome: 'processing' };
+    if (matches.some((entry) => entry.status !== 'queued')) return { outcome: 'processing' };
     const claimId = randomUUID();
     const claimed = await this.ledgerStore.claimPrefix(
       threadId,
@@ -1372,13 +1739,6 @@ export class InvocationQueue {
       return { outcome: claimed.outcome === 'not_found' ? 'not_found' : 'processing' };
     }
     const entries = this.cacheLedgerClaim(claimed.entries, claimId);
-    if (entries.some(hasInFlightLifecycleAppend)) {
-      await this.restoreClaimedEntries(
-        threadId,
-        entries.map((entry) => entry.id),
-      );
-      return { outcome: 'processing' };
-    }
     return { outcome: 'claimed', entries };
   }
 
@@ -1399,6 +1759,25 @@ export class InvocationQueue {
     if (committed.outcome !== 'updated') return null;
     this.ledgerClaimIds.delete(entryId);
     return this.removeCachedEntry(threadId, entryId);
+  }
+
+  /** Retire one private recipient through the existing target CAS, preserving sibling claims. */
+  async withdrawQueuedPrivateTarget(
+    threadId: string,
+    userId: string,
+    entryId: string,
+    catId: string,
+  ): Promise<QueueEntry | null> {
+    const entry = await this.ledgerStore.get(threadId, entryId);
+    if (entry?.kind !== 'private_input' || queueEntryOwnerId(entry) !== userId || !entry.targets.includes(catId))
+      return null;
+    // Private inputs cannot Append. Target reconciliation atomically refuses
+    // an already claimed recipient while allowing a different sibling to run.
+    const result = await this.ledgerStore.reconcileTargets(threadId, entryId, [], [catId], {});
+    if (result.outcome === 'state_changed') return null;
+    this.removeCachedEntry(threadId, entryId);
+    if ('entry' in result && result.entry) this.cacheLedgerEntries([result.entry]);
+    return result.outcome === 'updated' ? { ...entry, targets: [catId] } : null;
   }
 
   /** Persist explicit ordering through the same claim/commit CAS as dequeue. */
@@ -1548,6 +1927,7 @@ export class InvocationQueue {
         source &&
         source.userId === userId &&
         source.threadId === threadId &&
+        !isTaskHandoffSource(source) &&
         source.visibility !== 'whisper' &&
         isTimelinePublished(source) &&
         !source.recall &&
@@ -1584,7 +1964,6 @@ export class InvocationQueue {
       !entry.targets.includes(targetCatId) ||
       !isOrdinaryQueueTargetEligible(entry, targetCatId) ||
       !isOrdinaryBodyReadEntry(entry) ||
-      entry.delivery.appendRecoveryByTarget?.[targetCatId] ||
       entry.payload.messageId !== messageId
     ) {
       return null;
@@ -1913,9 +2292,9 @@ export class InvocationQueue {
     return { outcome: 'retired', rowStatus: reconciled.entry ? 'queued' : 'absent' };
   }
 
-  async rollbackProcessingDurable(threadId: string, entryId: string): Promise<boolean> {
+  async rollbackProcessingDurable(threadId: string, entryId: string, expectedClaimId?: string): Promise<boolean> {
     const claimId = this.ledgerClaimIds.get(entryId);
-    if (!claimId) return false;
+    if (!claimId || (expectedClaimId !== undefined && claimId !== expectedClaimId)) return false;
     const restored = await this.ledgerStore.restore(threadId, entryId, claimId);
     if (restored.outcome !== 'updated') return false;
     this.ledgerClaimIds.delete(entryId);
@@ -1941,24 +2320,45 @@ export class InvocationQueue {
     terminalOutcome: QueueAttemptSettlementOutcome = 'handled',
     failureReason?: QueueTargetAttemptTerminalReason,
     terminalAt = Date.now(),
+    expectedAttempt?: QueueEntry,
   ): Promise<QueueEntry | null> {
-    const admitted = this.forgetAdmittedEntries(threadId, entryId);
-    if (admitted[0]) return admitted[0];
-    const snapshot = this.findEntryAcrossUsers(threadId, entryId);
-    if (!snapshot || snapshot.status !== 'claimed') return null;
-    const claimId = this.ledgerClaimIds.get(entryId);
-    if (!claimId) return null;
-    const committed = await this.ledgerStore.commit(threadId, entryId, claimId, 'withdrawn', terminalAt);
+    const snapshot = expectedAttempt ?? this.findEntryAcrossUsers(threadId, entryId);
+    if (!snapshot || snapshot.status !== 'claimed') {
+      if (expectedAttempt) {
+        const admitted = this.findAdmittedEntry(threadId, entryId, expectedAttempt.targets[0]);
+        const removed = admitted ? structuredClone(admitted) : null;
+        this.forgetAdmittedTargets(threadId, entryId, expectedAttempt.targets);
+        return removed;
+      }
+      return this.forgetAdmittedEntries(threadId, entryId)[0] ?? null;
+    }
+    // The attempt carries its original claim. Never borrow a newer sibling's token from the cache.
+    const claimId = snapshot.claimId;
+    const claimedTargetIds = snapshot.claimedTargetIds;
+    if (!claimId || !claimedTargetIds || (claimedTargetIds.length === 0 && snapshot.targets.length > 0)) return null;
+    const committed = await this.ledgerStore.commit(
+      threadId,
+      entryId,
+      claimId,
+      'withdrawn',
+      terminalAt,
+      undefined,
+      // A targetless admission failure retires the empty row under the same claim token.
+      claimedTargetIds.length > 0 ? claimedTargetIds : undefined,
+    );
     if (committed.outcome !== 'updated') return null;
-    this.ledgerClaimIds.delete(entryId);
-    return this.removeCachedEntry(threadId, entryId);
+    if (this.ledgerClaimIds.get(entryId) === claimId) this.ledgerClaimIds.delete(entryId);
+    this.removeCachedEntry(threadId, entryId);
+    const remaining = await this.ledgerStore.get(threadId, entryId);
+    if (remaining) this.cacheLedgerEntries([remaining]);
+    return committed.entry;
   }
 
   async removeProcessedDurable(threadId: string, userId: string, entryId: string): Promise<QueueEntry | null> {
     const snapshot =
       this.getEntrySnapshot(threadId, userId, entryId) ?? this.findAdmittedEntry(threadId, entryId, undefined, userId);
     if (!snapshot) return null;
-    return this.removeProcessedAcrossUsersDurable(threadId, entryId);
+    return this.removeProcessedAcrossUsersDurable(threadId, entryId, 'handled', undefined, Date.now(), snapshot);
   }
 
   /** Terminalize one exact row without manufacturing a rollback path. */
@@ -2083,8 +2483,39 @@ export class InvocationQueue {
 
   /** Exact process-local Queue snapshot fence used by explicit row actions. */
   snapshotRevision(threadId: string, userId: string): string {
+    // A claim fences its own row separately. Other rows should see the same
+    // revision before and during a reversible claim, and after its restoration.
+    const rows = this.list(threadId, userId).map(
+      ({
+        claimId,
+        claimedAt,
+        claimedTargetIds,
+        claimedFromTargetless,
+        retiringGroupId,
+        status,
+        delivery: { steerRequestedAt, ...delivery },
+        ...row
+      }) => ({
+        ...row,
+        delivery,
+        status: status === 'claimed' ? 'queued' : status,
+        ...(claimedFromTargetless ? { targets: [] } : {}),
+      }),
+    );
     return createHash('sha256')
-      .update(JSON.stringify(this.list(threadId, userId)))
+      .update(
+        JSON.stringify(rows, (_key, value: unknown) => {
+          // Redis can reorder object keys when it restores a claimed row.
+          // Keep queue and target order, but ignore object insertion order.
+          if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+          const fields = value as Record<string, unknown>;
+          return Object.fromEntries(
+            Object.keys(fields)
+              .sort()
+              .map((key) => [key, fields[key]]),
+          );
+        }),
+      )
       .digest('base64url');
   }
 
@@ -2185,7 +2616,6 @@ export class InvocationQueue {
     catId: string,
     parentInvocationId: string | undefined,
   ): boolean {
-    if (entry.delivery.appendRecoveryByTarget?.[catId]) return false;
     // All ordinary sources follow the same saved policy and exact-parent fence.
     const authorIntent = entry.delivery.authorIntentByTarget?.[catId];
     return Boolean(
@@ -2238,6 +2668,15 @@ export class InvocationQueue {
       for (const e of q) if (e.status === 'queued') queued.push(e);
     }
     return queued.sort(InvocationQueue.compareEntries).map((entry) => ({ ...entry }));
+  }
+
+  /** Short claims still own their remaining recipients' positions until durable handoff or restoration. */
+  listPendingAcrossUsers(threadId: string): QueueEntry[] {
+    return [...this.queues.values()]
+      .filter((entries) => this.queueMatchesThread(entries, threadId))
+      .flatMap((entries) => entries.filter((entry) => entry.status === 'queued' || entry.status === 'claimed'))
+      .sort(InvocationQueue.compareEntries)
+      .map((entry) => structuredClone(entry));
   }
 
   /** One entry of the thread by id, whichever user owns it. */

@@ -1,7 +1,7 @@
 import { resolveEnvReferences } from '../../utils/env-references.js';
 
 /** Invocation credentials belong to the native MCP transport, never its tool arguments. */
-const TRANSPORT_KEYS = [
+export const INVOCATION_TRANSPORT_ENV_KEYS = [
   'CAT_CAFE_API_URL',
   'CAT_CAFE_INVOCATION_ID',
   'CAT_CAFE_CALLBACK_TOKEN',
@@ -17,7 +17,16 @@ export function pluginMcpEnvironment(
 ): Record<string, string> | undefined {
   const env = server.env ? resolveEnvReferences(server.env, referenceEnvironment) : undefined;
   if (server.source !== 'plugin' || !env?.CLOWDER_PLUGIN_ACTION_TOKEN) return env;
-  for (const key of TRANSPORT_KEYS) {
+  return bindPluginMcpEnvironment(env, invocationEnvironment);
+}
+
+/** Bind current transport credentials without re-expanding an admitted environment. */
+export function bindPluginMcpEnvironment(
+  environment: Record<string, string>,
+  invocationEnvironment: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const env = { ...environment };
+  for (const key of INVOCATION_TRANSPORT_ENV_KEYS) {
     delete env[key];
     const value = invocationEnvironment[key];
     if (value) env[key] = value;

@@ -5,7 +5,7 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 import { packageDirectoryName } from '../../external-runtime/filesystem-package-locator.js';
 import type { PluginManifestValidator } from '../../external-runtime/package-staging.js';
 import { stageVerifiedPackageArchive } from '../../external-runtime/package-staging.js';
-import type { PluginPackageProvenance } from '../../host-inventory/types.js';
+import type { PluginDependencyClosure, PluginPackageProvenance } from '../../host-inventory/types.js';
 import { resolveNpmInvocation } from '../npm-invocation.js';
 
 import type {
@@ -341,6 +341,7 @@ export class FilesystemBuiltinPluginPackageMaterializer implements BuiltinPlugin
     readonly packageDigest: string;
     readonly packageName?: string;
     readonly sourceKind: PluginPackageProvenance['kind'];
+    readonly dependencyClosure?: PluginDependencyClosure;
   }): Promise<MaterializedBuiltinPluginPackage> {
     await mkdir(this.materializationsRoot, { recursive: true, mode: 0o700 });
     const root = await mkdtemp(resolve(this.materializationsRoot, '.builtin-'));
@@ -349,6 +350,7 @@ export class FilesystemBuiltinPluginPackageMaterializer implements BuiltinPlugin
       located = await stageVerifiedPackageArchive({
         artifactRoot: resolve(this.packagesRoot, packageDirectoryName(input.packageDigest)),
         packagesRoot: root,
+        ownsPackagesRoot: true,
         packageDigest: input.packageDigest,
         tarBin: this.tarBin,
         ...(this.options.validateManifest === undefined ? {} : { validateManifest: this.options.validateManifest }),
@@ -365,7 +367,12 @@ export class FilesystemBuiltinPluginPackageMaterializer implements BuiltinPlugin
         Object.keys(packageJson.dependencies).length + Object.keys(packageJson.optionalDependencies).length;
       const registryOnly = input.sourceKind === 'catalog';
       const shippedDependencyRoot =
-        dependencyCount > 0 && !registryOnly ? await dependencyDirectory(located.rootDir) : undefined;
+        dependencyCount > 0 && input.dependencyClosure === 'shipped'
+          ? await dependencyDirectory(located.rootDir)
+          : undefined;
+      if (dependencyCount > 0 && input.dependencyClosure === 'shipped' && shippedDependencyRoot === undefined) {
+        throw metadataError('builtin plugin archive is missing its shipped dependency closure');
+      }
       if (dependencyCount > 0 && shippedDependencyRoot === undefined) {
         const shrinkwrap = await readDependencyShrinkwrap(located.rootDir, packageJson, registryOnly);
         const env = installEnvironment(root, registryOnly);
@@ -390,21 +397,12 @@ export class FilesystemBuiltinPluginPackageMaterializer implements BuiltinPlugin
         });
       }
       await located.verifyIntegrity();
-      let released = false;
       return {
         rootDir: located.rootDir,
         ...(dependencyCount === 0 ? {} : { dependencyRoot: shippedDependencyRoot ?? resolve(root, 'node_modules') }),
         manifest: located.manifest,
         verifyIntegrity: located.verifyIntegrity,
-        release: async () => {
-          if (released) return;
-          released = true;
-          try {
-            await located?.release();
-          } finally {
-            await rm(root, { recursive: true, force: true });
-          }
-        },
+        release: located.release,
       };
     } catch (error) {
       await located?.release().catch(() => undefined);

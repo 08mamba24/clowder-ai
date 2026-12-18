@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { PluginManagerPackageAssetError } from '../domains/plugin/index.js';
+import { createRequestStageTracker } from '../utils/request-stage-progress.js';
 import { pluginAccessError, requirePluginOwnerLocalAccess, requirePluginReadAccess } from './plugin-access-guards.js';
 import {
   invalidRequest,
@@ -13,6 +14,38 @@ import type { PluginManagerRouteOptions } from './plugin-manager-routes.js';
 
 export function registerPluginManagerReadRoutes(app: FastifyInstance, options: PluginManagerRouteOptions): void {
   const accessOptions = { allowVerifiedCallbackPrincipal: true } as const;
+  app.get('/api/plugin-manager/pdl', async (request, reply) => {
+    const access = requirePluginReadAccess(request, accessOptions);
+    if ('error' in access) return pluginAccessError(reply, access);
+    try {
+      // #2102: optional stage timeline surfaced through connection_diagnostic.
+      return await options.manager.pdl(createRequestStageTracker(request));
+    } catch (error) {
+      return sendManagerError(reply, error);
+    }
+  });
+  app.get<{ Params: { pluginId: string } }>('/api/plugin-manager/pdl/:pluginId/index', async (request, reply) => {
+    const access = requirePluginReadAccess(request, accessOptions);
+    if ('error' in access) return pluginAccessError(reply, access);
+    const parsedId = pluginIdSchema.safeParse(request.params.pluginId);
+    if (!parsedId.success) return invalidRequest(reply);
+    try {
+      return await options.manager.pdlIndex(parsedId.data, createRequestStageTracker(request));
+    } catch (error) {
+      return sendManagerError(reply, error);
+    }
+  });
+  app.get<{ Params: { pluginId: string } }>('/api/plugin-manager/pdl/:pluginId', async (request, reply) => {
+    const access = requirePluginReadAccess(request, accessOptions);
+    if ('error' in access) return pluginAccessError(reply, access);
+    const parsedId = pluginIdSchema.safeParse(request.params.pluginId);
+    if (!parsedId.success) return invalidRequest(reply);
+    try {
+      return await options.manager.pdlSubtree(parsedId.data);
+    } catch (error) {
+      return sendManagerError(reply, error);
+    }
+  });
   app.get('/api/plugin-manager/plugins', async (request, reply) => {
     const access = requirePluginReadAccess(request, accessOptions);
     if ('error' in access) return pluginAccessError(reply, access);

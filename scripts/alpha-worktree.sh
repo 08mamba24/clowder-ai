@@ -43,6 +43,7 @@ FORCE=false
 RUN_INSTALL=true
 SYNC_BEFORE_START=true
 QUICK_START=true
+FOREGROUND_START=false
 ALPHA_EMPTY_REDIS_ALLOWED=false
 START_ARGS=()
 SOURCE_ONLY=false
@@ -58,7 +59,7 @@ Clowder AI Alpha Worktree Manager
 Usage:
   ./scripts/alpha-worktree.sh init   [--dir PATH] [--branch NAME] [--remote NAME] [--no-install]
   ./scripts/alpha-worktree.sh sync   [--dir PATH] [--branch NAME] [--remote NAME] [--force] [--no-install]
-  ./scripts/alpha-worktree.sh start  [--dir PATH] [--branch NAME] [--remote NAME] [--force] [--no-sync] [--no-install] [--no-quick] [--allow-empty-redis] [--] [start-dev args...]
+  ./scripts/alpha-worktree.sh start  [--dir PATH] [--branch NAME] [--remote NAME] [--force] [--no-sync] [--no-install] [--no-quick] [--foreground] [--allow-empty-redis] [--] [start-dev args...]
   ./scripts/alpha-worktree.sh status [--dir PATH] [--branch NAME] [--remote NAME]
   ./scripts/alpha-worktree.sh stop   [--dir PATH]
   ./scripts/alpha-worktree.sh init|start --instance NAME --ports WEB,API,PREVIEW,REDIS [--allow-empty-redis]
@@ -114,23 +115,25 @@ abs_path() {
   printf '%s/%s\n' "${dir%/}" "${base%/}"
 }
 
+# Launcher-owned Git calls must not start monitors while preparing or inspecting Alpha.
+# Keep the checkout's configuration; disable fsmonitor for each operation only.
 require_git_repo() {
-  alpha_git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || die "project dir is not a git repository: $PROJECT_DIR"
 }
 
 worktree_exists() {
   # Drain the registry: grep -q can SIGPIPE awk/git after a match under pipefail.
-  alpha_git -C "$PROJECT_DIR" worktree list --porcelain | awk '/^worktree / {print substr($0, 10)}' | grep -Fx "$ALPHA_DIR" >/dev/null
+  alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" worktree list --porcelain | awk '/^worktree / {print substr($0, 10)}' | grep -Fx "$ALPHA_DIR" >/dev/null
 }
 
 legacy_worktree_exists() {
   [ "$LEGACY_ALPHA_DIR" != "$ALPHA_DIR" ] || return 1
-  alpha_git -C "$PROJECT_DIR" worktree list --porcelain | awk '/^worktree / {print substr($0, 10)}' | grep -Fx "$LEGACY_ALPHA_DIR" >/dev/null
+  alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" worktree list --porcelain | awk '/^worktree / {print substr($0, 10)}' | grep -Fx "$LEGACY_ALPHA_DIR" >/dev/null
 }
 
 ensure_remote_exists() {
-  alpha_git -C "$PROJECT_DIR" remote get-url "$REMOTE_NAME" >/dev/null 2>&1 \
+  alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" remote get-url "$REMOTE_NAME" >/dev/null 2>&1 \
     || die "remote '$REMOTE_NAME' not found"
 }
 
@@ -156,7 +159,7 @@ is_api_running() {
 
 ensure_alpha_clean() {
   local dirty
-  dirty=$(alpha_git -C "$ALPHA_DIR" status --short -uno 2>/dev/null || true)
+  dirty=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" status --short -uno 2>/dev/null || true)
   if [ -n "$dirty" ] && [ "$FORCE" != "true" ]; then
     die "alpha worktree has local changes. Commit/stash first, or re-run with --force."
   fi
@@ -165,30 +168,30 @@ ensure_alpha_clean() {
 ensure_alpha_branch() {
   local branch dirty
 
-  branch=$(alpha_git -C "$ALPHA_DIR" rev-parse --abbrev-ref HEAD)
+  branch=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" rev-parse --abbrev-ref HEAD)
   if [ "$branch" = "$ALPHA_BRANCH" ]; then
     return 0
   fi
 
-  dirty=$(alpha_git -C "$ALPHA_DIR" status --short -uno 2>/dev/null || true)
+  dirty=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" status --short -uno 2>/dev/null || true)
   if [ -n "$dirty" ] && [ "$FORCE" != "true" ]; then
     die "alpha worktree is on branch '$branch' with local changes. Commit/stash first, or re-run with --force."
   fi
 
-  alpha_git -C "$ALPHA_DIR" fetch "$REMOTE_NAME" main
+  alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" fetch "$REMOTE_NAME" main
 
-  if [ "$branch" = "$LEGACY_ALPHA_BRANCH" ] && ! alpha_git -C "$PROJECT_DIR" show-ref --verify --quiet "refs/heads/$ALPHA_BRANCH"; then
+  if [ "$branch" = "$LEGACY_ALPHA_BRANCH" ] && ! alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" show-ref --verify --quiet "refs/heads/$ALPHA_BRANCH"; then
     info "renaming legacy branch '$LEGACY_ALPHA_BRANCH' to '$ALPHA_BRANCH'"
-    alpha_git -C "$ALPHA_DIR" branch -m "$LEGACY_ALPHA_BRANCH" "$ALPHA_BRANCH"
-    alpha_git -C "$ALPHA_DIR" branch --set-upstream-to="$REMOTE_NAME/main" "$ALPHA_BRANCH" >/dev/null 2>&1 || true
+    alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" branch -m "$LEGACY_ALPHA_BRANCH" "$ALPHA_BRANCH"
+    alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" branch --set-upstream-to="$REMOTE_NAME/main" "$ALPHA_BRANCH" >/dev/null 2>&1 || true
     return 0
   fi
 
   info "repairing alpha worktree branch from '$branch' to '$ALPHA_BRANCH'"
-  if alpha_git -C "$PROJECT_DIR" show-ref --verify --quiet "refs/heads/$ALPHA_BRANCH"; then
-    alpha_git -C "$ALPHA_DIR" checkout "$ALPHA_BRANCH"
+  if alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" show-ref --verify --quiet "refs/heads/$ALPHA_BRANCH"; then
+    alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" checkout "$ALPHA_BRANCH"
   else
-    alpha_git -C "$ALPHA_DIR" checkout -B "$ALPHA_BRANCH" "$REMOTE_NAME/main"
+    alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" checkout -B "$ALPHA_BRANCH" "$REMOTE_NAME/main"
   fi
 }
 
@@ -227,7 +230,7 @@ install_alpha_dependencies() {
   # Always clear production env flags — Claude Code shell often has NODE_ENV=production,
   # which causes pnpm to skip devDependencies and break web builds.
   alpha_env env -u NODE_ENV -u npm_config_production -u NPM_CONFIG_PRODUCTION \
-    pnpm -C "$ALPHA_DIR" install --frozen-lockfile
+    pnpm -C "$ALPHA_DIR" install --frozen-lockfile --config.confirmModulesPurge=false
 }
 
 ensure_alpha_dependencies() {
@@ -333,7 +336,7 @@ migrate_legacy_alpha_worktree() {
   fi
 
   info "migrating legacy main-test worktree from $LEGACY_ALPHA_DIR to $ALPHA_DIR"
-  alpha_git -C "$PROJECT_DIR" worktree move "$LEGACY_ALPHA_DIR" "$ALPHA_DIR"
+  alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" worktree move "$LEGACY_ALPHA_DIR" "$ALPHA_DIR"
 }
 
 # The managed Alpha workspace root is exported from PROJECT_DIR
@@ -349,7 +352,7 @@ migrate_legacy_alpha_worktree() {
 # identity is read from the physical path only; the caller environment and
 # git configuration stay untouched.
 git_probe() {
-  alpha_git -C "$1" "${@:2}" 2>/dev/null
+  alpha_git -c core.fsmonitor=false -C "$1" "${@:2}" 2>/dev/null
 }
 
 wrapper_primary_checkout_ok() {
@@ -413,14 +416,15 @@ init_alpha_worktree() {
   fi
 
   info "fetching $REMOTE_NAME/main"
-  alpha_git -C "$PROJECT_DIR" fetch "$REMOTE_NAME" main
+  alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" fetch "$REMOTE_NAME" main
 
-  if alpha_git -C "$PROJECT_DIR" show-ref --verify --quiet "refs/heads/$ALPHA_BRANCH"; then
+  if alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" show-ref --verify --quiet "refs/heads/$ALPHA_BRANCH"; then
     info "adding existing branch '$ALPHA_BRANCH' to $ALPHA_DIR"
-    alpha_git -C "$PROJECT_DIR" worktree add "$ALPHA_DIR" "$ALPHA_BRANCH"
+    alpha_env node "$SCRIPT_DIR/lib/worktree-checkout.mjs" "$PROJECT_DIR" "$ALPHA_DIR" "$ALPHA_BRANCH"
   else
     info "creating branch '$ALPHA_BRANCH' from $REMOTE_NAME/main"
-    alpha_git -C "$PROJECT_DIR" worktree add "$ALPHA_DIR" -b "$ALPHA_BRANCH" "$REMOTE_NAME/main"
+    alpha_env node "$SCRIPT_DIR/lib/worktree-checkout.mjs" \
+      "$PROJECT_DIR" "$ALPHA_DIR" "$REMOTE_NAME/main" "$ALPHA_BRANCH"
   fi
 
   if [ "$RUN_INSTALL" = "true" ]; then
@@ -441,17 +445,17 @@ sync_alpha_worktree() {
   ensure_alpha_branch
 
   info "syncing alpha worktree with $REMOTE_NAME/main (ff-only)"
-  alpha_git -C "$ALPHA_DIR" fetch "$REMOTE_NAME" main
-  alpha_git -C "$ALPHA_DIR" merge --ff-only "$REMOTE_NAME/main"
+  alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" fetch "$REMOTE_NAME" main
+  alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" merge --ff-only "$REMOTE_NAME/main"
 
   if [ "$RUN_INSTALL" = "true" ]; then
     install_alpha_dependencies
 
     local lock_drift
-    lock_drift=$(alpha_git -C "$ALPHA_DIR" diff --name-only 2>/dev/null || true)
+    lock_drift=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" diff --name-only 2>/dev/null || true)
     if [ "$lock_drift" = "pnpm-lock.yaml" ]; then
       info "lock drift detected — stashing instead of committing"
-      alpha_git -C "$ALPHA_DIR" stash push -m "alpha-lock-drift-auto-stash" -- pnpm-lock.yaml
+      alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" stash push -m "alpha-lock-drift-auto-stash" -- pnpm-lock.yaml
     fi
   fi
 
@@ -471,13 +475,13 @@ status_alpha_worktree() {
   fi
 
   local branch head dirty ahead behind api_running env_source_display resolved_env
-  branch=$(alpha_git -C "$ALPHA_DIR" rev-parse --abbrev-ref HEAD)
-  head=$(alpha_git -C "$ALPHA_DIR" rev-parse --short HEAD)
-  dirty=$(alpha_git -C "$ALPHA_DIR" status --short | wc -l | awk '{print $1}')
+  branch=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" rev-parse --abbrev-ref HEAD)
+  head=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" rev-parse --short HEAD)
+  dirty=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" status --short | wc -l | awk '{print $1}')
 
-  alpha_git -C "$ALPHA_DIR" fetch "$REMOTE_NAME" main >/dev/null 2>&1 || true
-  ahead=$(alpha_git -C "$ALPHA_DIR" rev-list --count "$REMOTE_NAME/main..HEAD" 2>/dev/null || echo "0")
-  behind=$(alpha_git -C "$ALPHA_DIR" rev-list --count "HEAD..$REMOTE_NAME/main" 2>/dev/null || echo "0")
+  alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" fetch "$REMOTE_NAME" main >/dev/null 2>&1 || true
+  ahead=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" rev-list --count "$REMOTE_NAME/main..HEAD" 2>/dev/null || echo "0")
+  behind=$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" rev-list --count "HEAD..$REMOTE_NAME/main" 2>/dev/null || echo "0")
   api_running="no"
   if is_api_running; then
     api_running="yes"
@@ -506,26 +510,69 @@ status_alpha_worktree() {
 
 stop_alpha_daemon() {
   warn_if_wrapper_not_primary_checkout
-  local root daemon_state_path
+  local root daemon_state_path caller_deployment_id="${CAT_CAFE_DEPLOYMENT_ID-}"
+  local daemon_rc=0 preview_rc=0 port
+  local unowned_ports=()
   root="$(abs_path "$ALPHA_DIR")"
   [ -d "$root" ] || die "alpha root not found: $root"
   export CAT_CAFE_DEPLOYMENT_ID=alpha
+
   daemon_state_path="$(alpha_env node "$SCRIPT_DIR/daemon-state.mjs" path \
     --home "$HOME" \
     --project-root "$root" \
     --deployment-id alpha)"
   if [ -f "$daemon_state_path" ]; then
-    alpha_env node "$SCRIPT_DIR/daemon-state.mjs" stop \
+    if alpha_env node "$SCRIPT_DIR/daemon-state.mjs" stop \
       --home "$HOME" \
       --project-root "$root" \
-      --deployment-id alpha
+      --deployment-id alpha; then
+      info "live daemon stop: stopped ($daemon_state_path)"
+    else
+      daemon_rc=$?
+      echo "[alpha-worktree] ERROR: live daemon stop failed (exit $daemon_rc): $daemon_state_path" >&2
+    fi
+  else
+    info "live daemon stop: no active daemon record ($daemon_state_path)"
   fi
-  # Managed Hub previews are the canonical cross-invocation Alpha launcher. Its
-  # ownership record proves the exact process group before anything is stopped.
-  alpha_env node "$SCRIPT_DIR/preview-process.mjs" stop \
-    --port "$ALPHA_FRONTEND_PORT" --cwd "$PROJECT_DIR" --json
+
+  # Managed Hub previews are the cross-invocation Alpha launcher. Settle or stop
+  # preview registration independently using the caller's original host identity.
+  if [ -n "$caller_deployment_id" ]; then
+    export CAT_CAFE_DEPLOYMENT_ID="$caller_deployment_id"
+  else
+    unset CAT_CAFE_DEPLOYMENT_ID
+  fi
+  if alpha_env node "$SCRIPT_DIR/preview-process.mjs" stop \
+    --port "$ALPHA_FRONTEND_PORT" --cwd "$PROJECT_DIR" --json; then
+    preview_rc=0
+    info "preview registration: stopped cleanly (exit 0)"
+  else
+    preview_rc=$?
+    if [ "$preview_rc" -eq 3 ]; then
+      info "preview registration: dead prior registration retired (exit 3; prior cleanup status unknown, original completion preserved)"
+    else
+      echo "[alpha-worktree] ERROR: preview registration stop/settlement failed (exit $preview_rc)" >&2
+    fi
+  fi
+
   if is_api_running; then
-    die "Alpha API remains on $ALPHA_API_PORT without a proven managed owner"
+    unowned_ports+=("$ALPHA_API_PORT")
+  fi
+  for port in "$ALPHA_FRONTEND_PORT" "$ALPHA_API_PORT" "$ALPHA_PREVIEW_GATEWAY_PORT" "${ALPHA_COLLECTIVE_SERVICE_PORT:-5211}"; do
+    if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+      case " ${unowned_ports[*]-} " in
+        *" $port "*) ;;
+        *) unowned_ports+=("$port") ;;
+      esac
+    fi
+  done
+
+  if [ "${#unowned_ports[@]}" -gt 0 ]; then
+    echo "[alpha-worktree] ERROR: Alpha listener(s) remain without a proven managed owner on port(s): ${unowned_ports[*]}" >&2
+  fi
+
+  if [ "$daemon_rc" -ne 0 ] || { [ "$preview_rc" -ne 0 ] && [ "$preview_rc" -ne 3 ]; } || [ "${#unowned_ports[@]}" -gt 0 ]; then
+    die "Alpha stop incomplete (daemon_rc=$daemon_rc preview_rc=$preview_rc unowned_ports=${unowned_ports[*]-none})"
   fi
 }
 
@@ -540,7 +587,7 @@ stop_alpha_daemon() {
 # quick-start for unchanged worktrees.
 build_alpha_stale_packages() {
   local head_commit
-  head_commit="$(alpha_git -C "$ALPHA_DIR" rev-parse HEAD 2>/dev/null || echo "")"
+  head_commit="$(alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" rev-parse HEAD 2>/dev/null || echo "")"
 
   # Order: shared first (api/mcp-server depend on it), then api, then mcp-server.
   if needs_rebuild "$ALPHA_DIR/packages/shared/dist/index.js" \
@@ -618,6 +665,18 @@ start_alpha_worktree() {
   if [ "$QUICK_START" = "true" ]; then
     cmd+=("--quick")
   fi
+  local has_daemon_arg=false arg
+  for arg in ${START_ARGS[@]+"${START_ARGS[@]}"}; do
+    case "$arg" in
+      --daemon|-d)
+        has_daemon_arg=true
+        ;;
+    esac
+  done
+  if [ "$has_daemon_arg" != "true" ] && [ -z "${CAT_CAFE_PREVIEW_EXPIRES_AT:-}" ] && [ "$FOREGROUND_START" != "true" ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
+    info "non-interactive standard Alpha start: enabling --daemon ownership record"
+    cmd+=("--daemon")
+  fi
 
   exec env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
     -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_CONFIG "${cmd[@]}" ${START_ARGS[@]+"${START_ARGS[@]}"}
@@ -686,6 +745,11 @@ while [ "$SOURCE_ONLY" != "true" ] && [ $# -gt 0 ]; do
     --no-sync)
       NAMED_ALPHA_DISALLOWED_OPTIONS=true
       SYNC_BEFORE_START=false
+      shift
+      ;;
+    --foreground)
+      NAMED_ALPHA_DISALLOWED_OPTIONS=true
+      FOREGROUND_START=true
       shift
       ;;
     --no-quick)

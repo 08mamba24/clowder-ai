@@ -9,15 +9,16 @@ import { execFile } from 'node:child_process';
 import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
+import type { ProjectBootstrapStarter } from '../domains/plugin/host-surface/memory/project-index-provider.js';
 import { findMonorepoRoot } from '../utils/monorepo-root.js';
 import { redirectRuntimeProjectPath, validateExternalProjectPathDetailed } from '../utils/persistent-project-path.js';
-import { resolveHeaderUserId } from '../utils/request-identity.js';
+import { resolveDirectLocalAuthorizationUserId } from '../utils/request-identity.js';
 
 const VALID_MODES = ['clone', 'init', 'skip'] as const;
 type SetupMode = (typeof VALID_MODES)[number];
 
 export interface ProjectSetupRouteOptions {
-  memoryBootstrapService?: { bootstrap: (projectPath: string, options?: unknown) => Promise<unknown> };
+  memoryBootstrapService?: { bootstrap: ProjectBootstrapStarter };
   socketManager?: { emitToUser(userId: string, event: string, data: unknown): void };
   /** Override Clowder AI root for testing — avoids polluting real registry (#926) */
   catCafeRoot?: string;
@@ -139,7 +140,7 @@ export const projectSetupRoute: FastifyPluginAsync<ProjectSetupRouteOptions> = a
     throw new Error(`Unable to resolve persistent ${deploymentDefaults.brand.name} root for project setup`);
 
   app.post('/api/projects/setup', async (request, reply) => {
-    const userId = resolveHeaderUserId(request);
+    const userId = resolveDirectLocalAuthorizationUserId(request, { requireOwnerSession: true });
     if (!userId) {
       reply.status(401);
       return { error: 'Identity required (X-Cat-Cafe-User header)' };
@@ -219,26 +220,20 @@ export const projectSetupRoute: FastifyPluginAsync<ProjectSetupRouteOptions> = a
     }
 
     // F152 Phase B: indexing is Clowder AI-owned state and remains non-blocking.
-    if (opts?.memoryBootstrapService) {
+    if (opts?.memoryBootstrapService && userId) {
       opts.memoryBootstrapService
         .bootstrap(validated, {
-          onProgress: (p: unknown) => {
+          ownerUserId: userId,
+          onProgress: (p) => {
             if (userId && opts.socketManager) {
               opts.socketManager.emitToUser(userId, 'index:progress', {
-                ...(p as Record<string, unknown>),
+                ...p,
                 projectPath: validated,
               });
             }
           },
         })
-        .then((raw: unknown) => {
-          const result = raw as {
-            status: string;
-            docsIndexed?: number;
-            durationMs?: number;
-            summary?: unknown;
-            error?: string;
-          };
+        .then((result) => {
           if (!userId || !opts.socketManager) return;
           if (result.status === 'ready') {
             opts.socketManager.emitToUser(userId, 'index:complete', {
@@ -250,7 +245,7 @@ export const projectSetupRoute: FastifyPluginAsync<ProjectSetupRouteOptions> = a
           } else if (result.status === 'failed') {
             opts.socketManager.emitToUser(userId, 'index:failed', {
               projectPath: validated,
-              error: result.error ?? 'Unknown error',
+              error: result.error,
             });
           }
         })

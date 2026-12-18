@@ -22,7 +22,7 @@ async function setCustomModel(page, value, en = false) {
 // Real SettingsShell, MemberListPage, MemberSettingsPage and browser.
 // HTTP is an isolated fixture; API persistence has its own Fastify test.
 test('Gemini Native entry saves an explicit isolated profile without trustedWorkspaces, survives reload, and keeps legacy CLI retired', async () => {
-  const { context, page, state } = await scene(1440, false, false, false, {
+  const { context, page, state } = await scene(1440, false, false, {
     accounts: [
       {
         id: 'gemini',
@@ -84,7 +84,7 @@ test('Gemini Native entry saves an explicit isolated profile without trustedWork
 });
 
 test('official ACP is selectable with an isolated personal profile, saves without trustedWorkspaces, and survives reload', async () => {
-  const { context, page, state } = await scene(1440, false, false, false, {
+  const { context, page, state } = await scene(1440, false, false, {
     accounts: [
       {
         id: 'gemini',
@@ -149,7 +149,7 @@ test('official ACP is selectable with an isolated personal profile, saves withou
 for (const language of ['zh', 'en']) {
   test(`Native automatic approval and restricted mode save without a workspace list and survive reload (${language})`, async () => {
     const en = language === 'en';
-    const { context, page, state } = await scene(1024, false, false, false, {
+    const { context, page, state } = await scene(1024, false, false, {
       accounts: [
         {
           id: 'gemini',

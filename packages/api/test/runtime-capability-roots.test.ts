@@ -4,11 +4,19 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type TestContext, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { resolveAcpMcpServers } from '../src/config/capabilities/agent-mcp/acp-mcp-resolver.js';
+import {
+  captureProviderMcpConfig,
+  materializeProviderMcpConfig,
+} from '../src/config/capabilities/agent-mcp/native-mcp-plan.js';
 import { resolveInvokeCapabilityRoot } from '../src/config/capabilities/invoke-capability-root.js';
 import { resolveStartupCliConfigContext } from '../src/config/capabilities/startup-cli-config.js';
-import { resolveAcpMcpServers } from '../src/domains/cats/services/agents/providers/acp/acp-mcp-resolver.js';
-import { resolveProviderMcpConfigResolution } from '../src/domains/cats/services/agents/providers/provider-mcp-config.js';
 import { directMcpContract } from './helpers/direct-mcp-contract.js';
+
+async function resolveProviderMcpConfigResolution(input: Parameters<typeof captureProviderMcpConfig>[0]) {
+  return materializeProviderMcpConfig(await captureProviderMcpConfig(input), input);
+}
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'runtime-capability-roots-'));
@@ -66,7 +74,7 @@ test('native MCP admission reads the configuration root and leaves its file unch
   const server = result.servers['cat-cafe-collab'];
   const { upstream: spec } = directMcpContract(server);
   assert.equal(spec.command, process.execPath);
-  assert.deepEqual(spec.args, [join(f.dist, 'collab.js')]);
+  assert.deepEqual(spec.args, [fileURLToPath(import.meta.resolve('@cat-cafe/mcp-server/dist/collab.js'))]);
   assert.ok((await readFile(f.file)).equals(before));
 });
 
@@ -76,9 +84,9 @@ test('a declared invalid configuration root is rejected instead of falling back 
   await assert.rejects(resolveInvokeCapabilityRoot(f.binary), /persistent global capabilities root/i);
 });
 
-test('ACP builtins use runtime binaries while external MCP paths remain relative to their configuration', async (t) => {
+test('ACP builtins use the API package while external MCP paths remain relative to their configuration', async (t) => {
   const f = await fixture(t);
-  const result = await resolveAcpMcpServers(f.config, ['cat-cafe-collab', 'external'], undefined, {
+  const result = await resolveAcpMcpServers(f.config, ['cat-cafe-collab', 'external'], {
     capabilitiesConfig: {
       version: 1,
       capabilities: [
@@ -93,7 +101,9 @@ test('ACP builtins use runtime binaries while external MCP paths remain relative
     },
     configSourceRoot: f.config,
   });
-  assert.deepEqual(result.find((server) => server.name === 'cat-cafe-collab')?.args, [join(f.dist, 'collab.js')]);
+  assert.deepEqual(result.find((server) => server.name === 'cat-cafe-collab')?.args, [
+    fileURLToPath(import.meta.resolve('@cat-cafe/mcp-server/dist/collab.js')),
+  ]);
   assert.deepEqual(result.find((server) => server.name === 'external')?.args, ['./external.js']);
 });
 
@@ -107,7 +117,7 @@ test('empty and unreadable explicit registries do not fall back to enabled runti
   await writeFile(f.file, '{"version":2,"capabilities":[]}');
   assert.deepEqual((await resolveProviderMcpConfigResolution(input)).servers, {});
   assert.deepEqual(
-    await resolveAcpMcpServers(f.config, [], undefined, {
+    await resolveAcpMcpServers(f.config, [], {
       mcpSupport: true,
       capabilitiesConfig: { version: 2, capabilities: [] },
     }),
@@ -138,5 +148,8 @@ test('an explicit same-root registry remains authoritative when missing or corru
 test('ACP rejects a missing explicitly selected registry even when binary and config roots coincide', async (t) => {
   const f = await fixture(t);
   process.env.CAT_CAFE_CONFIG_ROOT = f.binary;
-  await assert.rejects(resolveAcpMcpServers(f.binary, [], undefined, { mcpSupport: true }), /missing or unreadable/);
+  await assert.rejects(
+    resolveAcpMcpServers(f.binary, [], { mcpSupport: true, capabilitiesConfig: null }),
+    /missing or unreadable/,
+  );
 });

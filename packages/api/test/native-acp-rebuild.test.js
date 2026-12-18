@@ -2,8 +2,8 @@ import './helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { catRegistry } from '@cat-cafe/shared';
-import { AcpAgentService } from '../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js';
 import { AcpSessionBindingError } from '../dist/domains/cats/services/agents/providers/acp/active-session-cache.js';
+import { createRebuildFixtureService } from './helpers/acp-rebuild-fixture.js';
 
 catRegistry.register('native-rebuild-test', {
   ...catRegistry.tryGet('opus').config,
@@ -57,28 +57,15 @@ function fixture({ resumeSupport, loadSessionError, sealLeaseAfterFirstAcquire =
       calls.push('prompt');
       prompted.push(input.prompt ?? input);
       yield { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'reply' } } };
+      return 'end_turn';
     },
   };
-  const pool = {
-    async acquire(poolKey) {
-      acquireCount += 1;
-      // After the first acquire, model the pool handing out a sealed lease for
-      // the retired session id (canResumeRequestedSession=false).
-      const sealedLease = sealLeaseAfterFirstAcquire && acquireCount > 1;
-      return { client, poolKey, release() {}, ...(sealedLease ? { canResumeRequestedSession: false } : {}) };
+  const service = createRebuildFixtureService('native-rebuild-test', client, (requestedId) => ({
+    resumeAvailable: !(sealLeaseAfterFirstAcquire && ++acquireCount > 1),
+    sealRequestedSession() {
+      sealed.push(requestedId);
     },
-    sealSession(poolKey, sessionId) {
-      sealed.push(sessionId);
-    },
-  };
-  const service = new AcpAgentService({
-    catId: 'native-rebuild-test',
-    pool,
-    poolKey: { projectPath: '/tmp', providerProfile: 'native' },
-    projectRoot: '/tmp',
-    providerName: 'dsh',
-    modelName: '',
-  });
+  }));
   return {
     calls,
     sealed,

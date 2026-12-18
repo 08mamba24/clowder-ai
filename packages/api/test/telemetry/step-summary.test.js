@@ -5,8 +5,7 @@
  *   live/restored, missing marker, dual-track tool counts, width derivation,
  *   and the descriptive-only contract (no normative fields synthesized).
  * - Source-level: counter wiring (instruments + dispatch-span),
- *   recordAgentLoop wiring (span-helpers + invoke-single-cat), Claude parser
- *   emits agent_loop on message_stop, AgentMessageType extension.
+ *   recordAgentLoop wiring (span-helpers + invoke-single-cat) and Worker event projection.
  */
 
 if (!process.env.NODE_ENV) process.env.NODE_ENV = 'test';
@@ -44,16 +43,15 @@ test('F153 Phase I: span-helpers.ts exports recordAgentLoop, sets agent_loop.cou
   assert.ok(src.includes('agentLoopCounts'), 'Should use WeakMap counter (same pattern as toolCallCounts)');
 });
 
-test('F153 Phase I: Claude parser emits agent_loop AgentMessage at message_stop', () => {
-  const src = readFileSync(
-    resolve(__dirname, '../../src/domains/cats/services/agents/providers/claude-ndjson-parser.ts'),
-    'utf8',
+test('F153 Phase I: the V2 Worker loop marker projects to telemetry-only AgentMessage', async () => {
+  const { agentAdapterV2EventSchema } = await import('@clowder-ai/agent-contract');
+  const { projectSessionEvent } = await import(
+    '../../dist/domains/cats/services/agents/session-contract/event-projection.js'
   );
-  assert.ok(src.includes("s.type === 'message_stop'"), 'Should detect message_stop event');
-  assert.ok(
-    src.includes("type: 'agent_loop' as const"),
-    'Should return { type: agent_loop } AgentMessage (not null) at message_stop',
-  );
+  const marker = agentAdapterV2EventSchema.parse({ type: 'agent_loop' });
+  const [message] = projectSessionEvent(marker, { catId: 'opus', metadata: {} });
+  assert.equal(message.type, 'agent_loop');
+  assert.equal(message.content, undefined);
 });
 
 test('F153 Phase I: AgentMessageType union extends with agent_loop', () => {
@@ -459,40 +457,4 @@ test('Full coverage: agent_loop_partial is false when all invocations have the a
   const summary = computeStepSummary(spans, 'trace-full');
   assert.equal(summary.agent_loop_count, 5);
   assert.equal(summary.agent_loop_partial, false);
-});
-
-// ── Frontend wiring (AC-I1, AC-I4) ─────────────────────────────────
-
-test('F153 Phase I: HubTraceTree renders StepSummaryPanel with route scope', () => {
-  const treeSrc = readFileSync(resolve(__dirname, '../../../web/src/components/HubTraceTree.tsx'), 'utf8');
-  const panelSrc = readFileSync(resolve(__dirname, '../../../web/src/components/StepSummaryPanel.tsx'), 'utf8');
-  assert.ok(
-    treeSrc.includes("import { StepSummaryPanel } from './StepSummaryPanel'"),
-    'HubTraceTree should use the canonical StepSummaryPanel component',
-  );
-  assert.ok(panelSrc.includes('/api/telemetry/step-summary'), 'Should fetch step-summary endpoint');
-  assert.ok(panelSrc.includes("count === null ? '—'"), "Null sub-counts must render '—' (non-degradation, AC-I4)");
-  assert.ok(panelSrc.includes('Restored (history)'), 'Should badge restored traces');
-  assert.ok(
-    treeSrc.includes('selectedRouteSpanId'),
-    'Should derive selected route span id from the trace tree selection',
-  );
-  assert.ok(
-    treeSrc.includes('routeSpanId={selectedRouteSpanId}'),
-    'Should pass the selected route span id into StepSummaryPanel, not only define the prop',
-  );
-  assert.ok(
-    treeSrc.includes("selectedSpanData?.name === 'cat_cafe.route'"),
-    'Only selected cat_cafe.route spans should scope the Step Summary panel',
-  );
-  assert.ok(panelSrc.includes('setLoading(true);'), 'Route/trace changes should reset loading before refetching');
-  assert.ok(
-    panelSrc.includes('setData(null);'),
-    'Route/trace changes should clear stale summary data before refetching',
-  );
-  assert.ok(
-    panelSrc.includes('if (!response.ok)'),
-    'Non-OK step-summary responses must not keep stale metrics rendered',
-  );
-  assert.ok(panelSrc.includes('agent_loop_partial'), 'Should handle partial coverage indicator');
 });

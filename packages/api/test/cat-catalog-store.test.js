@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { relationshipPrimerRelativePath } from '@cat-cafe/shared/profile-contract';
 import { selectFakeCodexHome } from './helpers/fake-codex-home.js';
 
 const { bootstrapCatCatalog, resolveCatCatalogPath, writeCatCatalog } = await import(
@@ -13,7 +14,6 @@ const { createRuntimeCat, deleteRuntimeCat, readRuntimeCatCatalog, updateRuntime
   '../dist/config/runtime-cat-catalog.js'
 );
 const { resolveCatGitAuthorName } = await import('../dist/config/cat-git-identity.js');
-const { FileProfileRepository } = await import('../dist/domains/cats/services/profile/ProfileRepository.js');
 const { getAcpConfig, getRoster, loadResolvedCatConfig, toAllCatConfigs, _resetCachedConfig } = await import(
   '../dist/config/cat-config-loader.js'
 );
@@ -393,7 +393,7 @@ describe('cat-catalog-store', () => {
       roles: ['owner'],
       lead: false,
       available: true,
-      evaluation: 'co-creator / 大当家',
+      evaluation: 'co-creator',
     });
     assert.deepEqual(
       Object.keys(runtimeCatalog.roster ?? {}).sort(),
@@ -848,6 +848,66 @@ describe('cat-catalog-store', () => {
     assert.equal(customBreed?.variants[0]?.accountRef, undefined);
   });
 
+  it('retires the persisted legacy gpt-dot runtime identity without losing its historical presentation', () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'cat-catalog-store-retired-gpt-dot-'));
+    const templatePath = join(projectRoot, 'cat-template.json');
+    writeFileSync(templatePath, JSON.stringify(validConfig(), null, 2));
+
+    const runtimeConfig = validConfig();
+    runtimeConfig.breeds[0].variants.push({
+      id: 'gpt-dot-default',
+      catId: 'gpt-dot',
+      name: '砚砚',
+      displayName: '砚砚 · dot',
+      nickname: '云端砚砚',
+      avatar: '/avatars/gpt-pro.png',
+      color: { primary: '#D4835A', secondary: '#F4E6DD' },
+      mentionPatterns: ['@dot'],
+      roleDescription: '在原对话相处与协作的长期云端家猫。',
+      clientId: 'openai',
+      carrier: 'app_server',
+      defaultModel: 'ChatGPT dot',
+      provider: 'openai-chatgpt-pro',
+      mcpSupport: true,
+    });
+    runtimeConfig.roster['gpt-dot'] = {
+      family: 'ragdoll',
+      roles: ['assistant'],
+      lead: false,
+      available: true,
+      evaluation: '砚砚 · dot',
+    };
+    mkdirSync(join(projectRoot, '.cat-cafe'), { recursive: true });
+    writeFileSync(join(projectRoot, '.cat-cafe', 'cat-catalog.json'), JSON.stringify(runtimeConfig, null, 2));
+
+    const catalogPath = bootstrapCatCatalog(projectRoot, templatePath);
+    const hydrated = JSON.parse(readFileSync(catalogPath, 'utf-8'));
+    const retired = hydrated.breeds[0].variants.find((variant) => variant.catId === 'gpt-dot');
+
+    assert.ok(retired, 'historical messages still need the persisted member presentation');
+    assert.equal(retired.displayName, '砚砚 · dot');
+    assert.equal(retired.avatar, '/avatars/gpt-pro.png');
+    assert.equal(retired.provider, undefined, 'the retired identity must not compete for the cloud provider');
+    assert.equal(retired.carrier, undefined, 'the retired identity must not retain an executable carrier');
+    assert.equal(retired.mcpSupport, false);
+    assert.deepEqual(retired.mentionPatterns, ['@gpt-dot'], 'the plugin can claim the legacy @dot alias');
+    assert.equal(hydrated.roster['gpt-dot'].available, false, 'the historical identity must not be routable');
+
+    bootstrapCatCatalog(projectRoot, templatePath);
+    assert.deepEqual(JSON.parse(readFileSync(catalogPath, 'utf-8')), hydrated, 'retirement is idempotent');
+
+    retired.provider = 'custom-provider';
+    retired.mentionPatterns = ['@custom-dot'];
+    hydrated.roster['gpt-dot'] = { ...hydrated.roster['gpt-dot'], available: true };
+    writeFileSync(catalogPath, JSON.stringify(hydrated, null, 2));
+    bootstrapCatCatalog(projectRoot, templatePath);
+    const repurposed = JSON.parse(readFileSync(catalogPath, 'utf-8'));
+    const custom = repurposed.breeds[0].variants.find((variant) => variant.catId === 'gpt-dot');
+    assert.equal(custom.provider, 'custom-provider', 'later owner edits are not mistaken for legacy bytes');
+    assert.deepEqual(custom.mentionPatterns, ['@custom-dot']);
+    assert.equal(repurposed.roster['gpt-dot'].available, true);
+  });
+
   it('persists new template variants into matching existing runtime breeds during bootstrap', () => {
     const projectRoot = mkdtempSync(join(tmpdir(), 'cat-catalog-store-agy-opus-'));
     const templatePath = writeRepoTemplateWithStaleAgyOpusCatalog(projectRoot);
@@ -1193,11 +1253,7 @@ describe('cat-catalog-store', () => {
       cli: { command: 'claude', outputFormat: 'stream-json' },
     });
     const before = toAllCatConfigs(readRuntimeCatCatalog(projectRoot)).opus55;
-    const beforeProfiles = new FileProfileRepository({
-      dataDir: projectRoot,
-      relationshipKeyForCat: () => before.relationshipKey,
-    });
-    const beforePrimer = beforeProfiles.primerPath(beforeProfiles.scope('default-user', 'opus55'));
+    const beforePrimer = relationshipPrimerRelativePath(before.relationshipKey);
 
     updateRuntimeCat(projectRoot, 'opus55', { breedId: 'ragdoll' });
 
@@ -1234,16 +1290,8 @@ describe('cat-catalog-store', () => {
       before.relationshipKey,
       'breed migration must not collapse relationship identity',
     );
-    const afterProfiles = new FileProfileRepository({
-      dataDir: projectRoot,
-      relationshipKeyForCat: () => after.relationshipKey,
-    });
-    assert.equal(afterProfiles.primerPath(afterProfiles.scope('default-user', 'opus55')), beforePrimer);
-    assert.equal(
-      afterProfiles.scopeForPinnedPrimerTarget('default-user', 'opus55', 'relationship/opus55-primer.md')
-        .relationshipKey,
-      'opus55',
-    );
+    assert.equal(relationshipPrimerRelativePath(after.relationshipKey), beforePrimer);
+    assert.equal(beforePrimer, 'relationship/opus55-primer.md');
     assert.equal(resolveCatGitAuthorName('opus55', after.breedId, after.defaultModel), 'Ragdoll-Opus-5.5');
     assert.equal(toAllCatConfigs(catalog).opus.name, '布偶猫');
   });
@@ -1773,6 +1821,38 @@ describe('cat-catalog-store', () => {
     const migrated = rawCatalog.breeds.find((breed) => breed.id === 'siamese').variants[0];
     assert.deepEqual(migrated.cli, { command: 'agy', outputFormat: 'plainText', defaultArgs: [] });
     assert.equal(migrated.defaultModel, 'Gemini 3.1 Pro (High)');
+  });
+
+  it('preserves explicit AGY model tiers across catalog save and reload', () => {
+    for (const [catId, defaultModel, expectedModel] of [
+      ['gemini38', 'Gemini 3.8 Flash (Low)', 'Gemini 3.8 Flash (Low)'],
+      ['gemini', 'Gemini 3.1 Pro (Low)', 'Gemini 3.1 Pro (Low)'],
+      ['gemini35', 'gemini-3.8-flash-high', 'Gemini 3.6 Flash (High)'],
+      ['gemini35', 'gemini-3.8-flash-medium', 'Gemini 3.8 Flash (Medium)'],
+      ['gemini35', 'gemini-3.8-flash-low', 'Gemini 3.8 Flash (Low)'],
+    ]) {
+      const projectRoot = mkdtempSync(join(tmpdir(), 'cat-catalog-store-'));
+      const templatePath = join(projectRoot, 'cat-template.json');
+      const template = makeF127BootstrapTemplate();
+      writeFileSync(templatePath, JSON.stringify(template, null, 2));
+
+      const catalog = makeF127BootstrapTemplate();
+      const variant = catalog.breeds.find((breed) => breed.id === 'siamese').variants[0];
+      variant.catId = catId;
+      variant.clientId = 'google';
+      variant.defaultModel = defaultModel;
+      variant.cli = { command: 'agy', outputFormat: 'plainText', defaultArgs: [] };
+      delete variant.provider;
+      writeCatCatalog(projectRoot, catalog);
+
+      bootstrapCatCatalog(projectRoot, templatePath);
+      const first = readFileSync(resolveCatCatalogPath(projectRoot), 'utf8');
+      const afterFirst = JSON.parse(first).breeds.find((breed) => breed.id === 'siamese').variants[0];
+      assert.equal(afterFirst.defaultModel, expectedModel, `${catId} explicit tier`);
+
+      bootstrapCatCatalog(projectRoot, templatePath);
+      assert.equal(readFileSync(resolveCatCatalogPath(projectRoot), 'utf8'), first, `${catId} repeated read stable`);
+    }
   });
 
   it('preserves built-in Gemini fallback model ids when custom CLI args prevent carrier migration', () => {

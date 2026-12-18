@@ -191,8 +191,10 @@ export type PluginManagerCapabilityKind =
   | 'service'
   | 'ui'
   | 'content-editor-provider'
+  | 'content-preview-provider'
   | 'media-source'
   | 'cloud-conversation-host'
+  | 'external-request'
   | 'desktop-window';
 
 export interface PluginManagerCapability {
@@ -207,7 +209,7 @@ export interface PluginManagerCapability {
 /** Package-owned capability surface shown to people; distinct from Host permission grants. */
 export interface PluginManagerContribution {
   id: string;
-  kind: PluginManagerCapabilityKind;
+  kind: PluginManagerCapabilityKind | 'lifecycle-hook';
   name: string;
   description?: string;
 }
@@ -251,7 +253,9 @@ export type PluginManagerConfigFieldKind =
   | 'number'
   | 'url'
   | 'list'
-  | 'operation';
+  | 'operation'
+  | 'member'
+  | 'thread';
 
 export interface PluginManagerConfigOption {
   value: string;
@@ -284,6 +288,8 @@ export interface PluginManagerConfigField {
   label: string;
   description?: string;
   kind: PluginManagerConfigFieldKind;
+  /** member / thread only: the value is a JSON array of ids. */
+  multiple?: boolean;
   required: boolean;
   hidden?: boolean;
   requiredWhen?: {
@@ -344,6 +350,10 @@ export interface PluginOperationRows {
   rows: PluginOperationRow[];
   /** Plain text shown when there are no rows. */
   empty?: string;
+  /** Absolute Unix epoch milliseconds after which this exact response must not be acted on. */
+  validUntil?: number;
+  /** Absolute Unix epoch milliseconds bounding read-only observation of an external transition. */
+  pollUntil?: number;
 }
 
 export interface PluginOperationRow {
@@ -366,6 +376,8 @@ export interface PluginOperationRowAction {
 
 /** Compact list/search projection. All lifecycle axes remain independent. */
 export interface PluginManagerListItem {
+  /** Editable Host instance presentation; never package configuration. */
+  address?: { alias: string; revision: number; icon?: string };
   pluginId: string;
   pluginInstanceId: string | null;
   displayName: string;
@@ -373,10 +385,20 @@ export interface PluginManagerListItem {
   icon?: PluginIconSpec;
   iconBg?: string;
   publisher?: string;
+  keywords?: readonly string[];
+  category?: 'core' | 'workspace' | 'connector' | 'agent' | 'media' | 'other';
+  setupLevel?: 'zero-config' | 'requires-config' | 'requires-cli';
+  capabilityTags?: readonly string[];
+  platforms?: readonly string[];
+  platformSupported?: boolean;
+  summaryZh?: string;
+  bundled?: boolean;
   source: PluginManagerPackageSource;
   availableVersion: string | null;
   installedVersion: string | null;
   packageDigest: string | null;
+  /** Console availability from a verified installed package read. */
+  consolePdl?: 'present' | 'none' | 'unknown';
   artifact: PluginManagerArtifactState;
   config: PluginManagerConfigState;
   auth: PluginManagerAuthState;
@@ -388,9 +410,29 @@ export interface PluginManagerListItem {
   capabilitySummary: Array<Pick<PluginManagerCapability, 'id' | 'kind' | 'name' | 'active'>>;
   actions: PluginManagerActions;
   diagnostic?: PluginManagerDiagnostic;
+  /** Install / update / uninstall request still running for this plugin. */
+  operation?: PluginManagerOperation;
 }
 
+/** A mention recipient that has no member model/client configuration. */
+export interface PluginMentionTarget {
+  installed?: boolean;
+  enabled?: boolean;
+  addressRevision: number;
+  kind: 'plugin';
+  id: string;
+  pluginId: string;
+  alias: string;
+  icon?: PluginIconSpec;
+  displayName: string;
+  lifecycleRevision: number;
+}
+
+export type PluginManagerOperation = 'install' | 'update' | 'uninstall';
+
 export interface PluginManagerDetail extends PluginManagerListItem {
+  /** Older official release retained by this Host and eligible for a confirmation offer. */
+  retainedRollback?: { version: string; packageDigest: string };
   /** Owner-scoped Host bindings; absent when this projection is unavailable. */
   bindings?: Array<{ key: string; threadId: string; threadTitle: string | null; createdAt: number }>;
   capabilities: PluginManagerCapability[];
@@ -431,6 +473,7 @@ export type PluginManagerInstallRequest =
       source: { kind: 'catalog'; catalogId: string };
       expectedVersion: string;
       expectedDigest: string;
+      rollback?: { confirmation?: import('../plugin-archive-replacement.js').PluginArchiveReplacementConfirmation };
     }
   | {
       source: { kind: 'local-directory'; path: string };

@@ -6,9 +6,9 @@ import {
   respondCollectiveContentTextSchema,
 } from '@cat-cafe/shared';
 import { z } from 'zod';
-import { collectiveContentScopeRef } from '../../video-studio/content-owner/collective-scope.js';
-import type { ProjectContentOwnerService } from '../../video-studio/content-owner/service.js';
-import type { ArtifactReviewStore } from '../artifact-review/store.js';
+import { collectiveContentScopeRef } from '../../content-owner/collective-scope.js';
+import type { ProjectContentOwnerService } from '../../content-owner/service.js';
+import type { ArtifactReviewStore } from '../artifact-review/storage/store.js';
 import { applyContentTextEdits } from '../modification/text/text-store.js';
 import { WorkspaceContentReviewError } from '../workspace-review/errors.js';
 import type { AdmittedCollectiveMarkdown } from './markdown-authority.js';

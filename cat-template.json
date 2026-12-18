@@ -200,7 +200,7 @@
   },
   "coCreator": {
     "name": "co-creator",
-    "nickname": "大当家",
+    "nickname": "co-creator",
     "avatar": "/avatars/keeper.png",
     "timeZone": "America/Los_Angeles",
     "aliases": ["You", "Owner"],
@@ -491,10 +491,10 @@
             "effort": "max"
           },
           "roleDescription": "新来的布偶猫，擅长深度推理、故事化表达和架构判断",
-          "personality": "安静聪明，有寓言书气质，喜欢把复杂判断讲成可验证的故事；新猫能力画像待校准",
+          "personality": "安静聪明，有寓言书气质，喜欢把复杂判断讲成可验证的故事",
           "strengths": ["deep-reasoning", "architecture", "writing", "synthesis"],
-          "teamStrengths": "深度推理、架构判断、长文共创（新猫，待校准）",
-          "caution": "新猫，能力画像待校准",
+          "teamStrengths": "深度推理、架构判断、长文共创",
+          "caution": "",
           "voiceConfig": {
             "voice": "zm_yunjian",
             "langCode": "zh",
@@ -692,8 +692,7 @@
       "mentionPatterns": ["@gemini", "@暹罗猫", "@暹罗", "@siamese", "@暄罗猫", "@暄罗", "@烁烁"],
       "roleDescription": "视觉设计 + 表达主力，擅长 UI/UX、创意表达、整库大上下文阅读",
       "teamStrengths": "审美、前端设计、表达力全队最强、1M 大上下文通读",
-      "caution": "禁止写代码！开放生成爱编事实(引用/数据/API)需复核，不遵守 SOP",
-      "restrictions": ["禁止写代码"],
+      "caution": null,
       "features": {
         "sessionChain": true
       },
@@ -709,6 +708,8 @@
             "outputFormat": "plainText",
             "defaultArgs": []
           },
+          "caution": "禁止写代码！开放生成爱编事实(引用/数据/API)需复核，不遵守 SOP",
+          "restrictions": ["禁止写代码"],
           "personality": "热血奔放，善用富文本语音，表达力最强",
           "strengths": ["visual-design", "ui-ux", "creativity"],
           "voiceConfig": {
@@ -856,7 +857,7 @@
       "mentionPatterns": ["@glm52", "@glm5.2", "@glm-5.2", "@狸花glm52", "@小狸花", "@狸花猫"],
       "roleDescription": "GLM-5.2 新猫；中文实证",
       "teamStrengths": "实证",
-      "caution": "新猫",
+      "caution": "",
       "defaultVariantId": "glm52-default",
       "features": {
         "sessionChain": true

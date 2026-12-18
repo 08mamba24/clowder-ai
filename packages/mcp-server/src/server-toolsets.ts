@@ -12,13 +12,25 @@ import { protectToolResponse } from './tool-response-budget.js';
 import type { PostMessageRegistrationPrincipal } from './tools/callback-tools.js';
 import {
   authorizeInvocationTool,
+  currentWatcherAdmission,
   getInvocationAuthSignal,
   resolveInvocationRequestSignal,
+  withWatcherToolCall,
 } from './tools/invocation-auth.js';
+import { searchEvidenceWatcherContract } from './tools/memory-find-watcher.js';
+import { withMemoryReadPolicy } from './tools/memory-read-access.js';
+import { admitWatcherTool, boundWatcherToolResponse } from './watcher-tool-guard.js';
 
 export { CANONICAL_TOOL_REGISTRY } from './canonical-server-tools.js';
 
 type ToolDef = FamilyToolDefinition;
+
+/** Preserve registry order for the opt-in DSH projection. Claude keeps native tool discovery. */
+export const ALWAYS_VISIBLE_TOOL_NAMES = Object.freeze(
+  CANONICAL_TOOL_REGISTRY.filter((tool) => tool.policy.schemaDelivery.policy === 'always-visible').map(
+    (tool) => tool.name,
+  ),
+);
 
 /** Compatibility exports. Their contents are projections, never independent allowlists. */
 export const READONLY_ALLOWED_TOOLS = derivedProfileSet(CANONICAL_TOOL_REGISTRY, 'readonly');
@@ -32,6 +44,7 @@ export const DESKTOP_CLOUD_PRO_PHASE0_ALLOWED_TOOLS = derivedProfileSet(
 const KNOWN_DESKTOP_MODES = new Set(['fable-phase0', 'cloud-pro-phase0', 'live-companion']);
 
 export interface ToolsetEnv {
+  watcher?: boolean;
   readonly?: boolean;
   hasAgentKey?: boolean;
   desktopMode?: string;
@@ -57,6 +70,12 @@ export interface ToolsetEnv {
    * tool. `undefined` means no durable policy and the profile surface applies.
    */
   allowedToolNames?: readonly string[];
+  /**
+   * Visibility projection for the opt-in core pilot.
+   * Shrink-only: registration intersects it with the profile/durable policy; it
+   * can never widen what the member is authorized to call.
+   */
+  visibleToolNames?: readonly string[];
 }
 
 /**
@@ -71,7 +90,30 @@ export function parseToolsetEnv(env: NodeJS.ProcessEnv = process.env): ToolsetEn
     (!env.CAT_CAFE_NATIVE_TURN_CREDENTIAL_FILE || !env.CAT_CAFE_NATIVE_CONNECTION_ID)
   )
     throw new Error('Live companion requires native invocation binding');
+  let allowedToolNames: string[] | undefined;
+  if (env.CAT_CAFE_WATCHER_TOOL_NAMES !== undefined) {
+    const names: unknown = JSON.parse(env.CAT_CAFE_WATCHER_TOOL_NAMES);
+    if (
+      !Array.isArray(names) ||
+      !names.every((name) => typeof name === 'string' && CANONICAL_TOOL_REGISTRY.some((tool) => tool.name === name))
+    )
+      throw new Error('Invalid watcher tool surface');
+    allowedToolNames = [...new Set(names as string[])];
+  }
+  let visibleToolNames: string[] | undefined;
+  if (env.CAT_CAFE_VISIBLE_TOOL_NAMES !== undefined) {
+    const names: unknown = JSON.parse(env.CAT_CAFE_VISIBLE_TOOL_NAMES);
+    if (
+      !Array.isArray(names) ||
+      !names.every((name) => typeof name === 'string' && CANONICAL_TOOL_REGISTRY.some((tool) => tool.name === name))
+    )
+      throw new Error('Invalid visible tool surface');
+    visibleToolNames = [...new Set(names as string[])];
+  }
   return {
+    watcher: allowedToolNames !== undefined,
+    ...(allowedToolNames ? { allowedToolNames } : {}),
+    ...(visibleToolNames ? { visibleToolNames } : {}),
     readonly: env.CAT_CAFE_READONLY === 'true',
     // Credential USABILITY, not env presence (#1494): a '{}' variant map, bad
     // JSON, a blank secret, or a path to a missing sidecar resolve zero keys
@@ -153,10 +195,6 @@ export function buildSignalTools(env?: ToolsetEnv): readonly ToolDef[] {
   return buildFamilyTools('signals', env);
 }
 
-export function buildFinanceTools(env?: ToolsetEnv): readonly ToolDef[] {
-  return buildFamilyTools('finance', env);
-}
-
 export function buildAudioTools(env?: ToolsetEnv): readonly ToolDef[] {
   return buildFamilyTools('audio', env);
 }
@@ -192,12 +230,7 @@ type RegisterToolConfig = {
     destructiveHint: boolean;
     openWorldHint: boolean;
   };
-  _meta?: Record<string, unknown>;
 };
-
-export function projectSchemaDeliveryMeta(definition: Pick<ToolDef, 'policy'>): Record<string, unknown> | undefined {
-  return definition.policy.schemaDelivery.policy === 'always-visible' ? { 'anthropic/alwaysLoad': true } : undefined;
-}
 
 function resolvePostMessageRegistrationPrincipal(env: ToolsetEnv): PostMessageRegistrationPrincipal {
   if (process.env.CAT_CAFE_NATIVE_TURN_CREDENTIAL_FILE) return 'invocation';
@@ -219,36 +252,50 @@ function registerTools(server: McpServer, tools: readonly ToolDef[], env: Toolse
   ) => RegisteredTool;
   const principal = resolvePostMessageRegistrationPrincipal(env);
   const allowedToolNames = env.allowedToolNames ? new Set(env.allowedToolNames) : null;
+  const visibleToolNames = env.visibleToolNames ? new Set(env.visibleToolNames) : null;
   for (const tool of tools) {
     // The durable invocation policy is an exact allowlist, not a profile:
     // unregistered tools fail closed at tools/call.
     if (allowedToolNames && !allowedToolNames.has(tool.name)) continue;
+    // Phase-3 visibility is a separate, shrink-only projection.
+    if (visibleToolNames && !visibleToolNames.has(tool.name)) continue;
     const annotations = tool.annotations;
-    const deliveryMeta = projectSchemaDeliveryMeta(tool);
     const registered = registerExplicit(
       tool.name,
       {
-        ...projectRegistrationContract(tool, principal),
+        ...(env.watcher && tool.name === 'cat_cafe_search_evidence'
+          ? searchEvidenceWatcherContract
+          : projectRegistrationContract(tool, principal)),
         annotations,
-        ...(deliveryMeta ? { _meta: deliveryMeta } : {}),
       },
       async (args: never, extra: { signal: AbortSignal; _meta?: unknown; requestId?: string | number }) => {
         const scopedSignal = resolveInvocationRequestSignal();
         const signal = scopedSignal ? AbortSignal.any([extra.signal, scopedSignal]) : extra.signal;
         return runWithNativeTurnAuth(extra._meta, signal, async () => {
+          const admission = currentWatcherAdmission();
+          if (admission && admission.toolName !== tool.name)
+            throw new Error('Watcher tool admission identity mismatch');
+          const watcherCallId = admission?.callId ?? `${tool.name}:${String(extra.requestId ?? crypto.randomUUID())}`;
+          if (env.watcher && !admission) await admitWatcherTool(tool.name, watcherCallId);
           await authorizeInvocationTool(tool.name);
-          const result = await guardSecretToolCall(
-            tool.name,
-            args,
-            async (safeArgs) => {
-              await authorizeInvocationTool(tool.name);
-              signal.throwIfAborted();
-              return tool.implementation.runWithExtra
-                ? tool.implementation.runWithExtra(safeArgs as never, { signal })
-                : tool.handler(safeArgs as never);
-            },
-            extra.requestId === undefined ? undefined : String(extra.requestId),
-          );
+          const run = () =>
+            guardSecretToolCall(
+              tool.name,
+              args,
+              async (safeArgs) => {
+                await authorizeInvocationTool(tool.name);
+                signal.throwIfAborted();
+                return tool.implementation.runWithExtra
+                  ? tool.implementation.runWithExtra(safeArgs as never, { signal })
+                  : tool.handler(safeArgs as never);
+              },
+              extra.requestId === undefined ? undefined : String(extra.requestId),
+            );
+          const scopedRun = () => (env.watcher ? withWatcherToolCall(watcherCallId, run) : run());
+          // Find groups and read kinds share the bound runtime qualification (F332 read/find entries).
+          const result = await (tool.name === 'cat_cafe_read_memory' || tool.name === 'cat_cafe_search_evidence'
+            ? withMemoryReadPolicy(env, scopedRun)
+            : scopedRun());
           const typed = {
             ...(result as Record<string, unknown>),
           } as {
@@ -257,7 +304,11 @@ function registerTools(server: McpServer, tools: readonly ToolDef[], env: Toolse
             [key: string]: unknown;
           };
 
-          return protectToolResponse(tool.name, typed, annotations.readOnlyHint);
+          return env.watcher
+            ? admission
+              ? typed
+              : boundWatcherToolResponse(typed, watcherCallId)
+            : protectToolResponse(tool.name, typed, annotations.readOnlyHint);
         });
       },
     );
@@ -273,6 +324,39 @@ export function registerCollabToolset(server: McpServer, env?: ToolsetEnv): void
 export function registerMemoryToolset(server: McpServer, env?: ToolsetEnv): void {
   const e = env ?? parseToolsetEnv();
   registerTools(server, buildMemoryTools(e), e);
+}
+
+export type SessionToolFamily = 'collab' | 'memory' | 'signals' | 'limb' | 'audio';
+
+const SESSION_FAMILY_BUILDERS: Record<SessionToolFamily, (env?: ToolsetEnv) => readonly ToolDef[]> = {
+  collab: buildCollabTools,
+  memory: buildMemoryTools,
+  signals: buildSignalTools,
+  limb: buildLimbTools,
+  audio: buildAudioTools,
+};
+
+/**
+ * Register one already-authorized family set into a single MCP server.
+ *
+ * Emit filtered tools in the projection order to keep the tool prefix stable for prompt-cache reuse.
+ */
+export function registerSessionToolset(
+  server: McpServer,
+  families: readonly SessionToolFamily[],
+  env: ToolsetEnv = parseToolsetEnv(),
+): void {
+  const unique = [...new Set(families)];
+  const tools = unique.flatMap((family) => SESSION_FAMILY_BUILDERS[family](env));
+  if (!env.visibleToolNames) {
+    registerTools(server, tools, env);
+    return;
+  }
+  const rank = new Map(env.visibleToolNames.map((name, index) => [name, index]));
+  const ordered = tools
+    .filter((tool) => rank.has(tool.name))
+    .sort((left, right) => (rank.get(left.name) ?? 0) - (rank.get(right.name) ?? 0));
+  registerTools(server, ordered, env);
 }
 
 export function registerSignalToolset(server: McpServer, env?: ToolsetEnv): void {
@@ -312,11 +396,6 @@ export function registerAudioToolset(server: McpServer, env?: ToolsetEnv): void 
   registerTools(server, buildAudioTools(e), e);
 }
 
-export function registerFinanceToolset(server: McpServer, env?: ToolsetEnv): void {
-  const e = env ?? parseToolsetEnv();
-  registerTools(server, buildFinanceTools(e), e);
-}
-
 export function registerFullToolset(server: McpServer, env?: ToolsetEnv): void {
   // Parse the env ONCE and thread it explicitly so a single,
   // injectable ToolsetEnv governs every family. Under CAT_CAFE_READONLY=true
@@ -329,5 +408,4 @@ export function registerFullToolset(server: McpServer, env?: ToolsetEnv): void {
   registerSignalToolset(server, e);
   registerLimbToolset(server, e);
   registerAudioToolset(server, e);
-  registerFinanceToolset(server, e);
 }

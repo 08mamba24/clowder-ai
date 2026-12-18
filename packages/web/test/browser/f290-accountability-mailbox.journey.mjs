@@ -3,8 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { chromium } from 'playwright';
 import { CollectiveServiceStore, startCollectiveServer } from '../../../collective-service/dist/index.js';
-import { chromium } from '../../../ppt-forge/node_modules/playwright/index.mjs';
 import { defaultHumanAuthProvider, seedDefaultCollective } from './f290-default-client.fixture.mjs';
 import { reserveNativeOwnerPorts, startNativeOwner } from './f290-native-owner.harness.mjs';
 
@@ -44,7 +44,6 @@ export function registerAccountabilityMailboxJourney() {
           { origin: server.url, token: seeded.member.sessionToken },
         );
         await context.addInitScript(() => {
-          localStorage.setItem('cat-cafe:shell-presentation', 'v2');
           localStorage.setItem('cat-cafe:shell-language', 'zh');
         });
         nativeOwner = await startNativeOwner({
@@ -92,7 +91,7 @@ export function registerAccountabilityMailboxJourney() {
         const host = await context.newPage();
         const pageErrors = [];
         host.on('pageerror', (error) => pageErrors.push(error.message));
-        await host.goto(`${nativeOwner.hostUrl}/?shell=v2`, { waitUntil: 'domcontentloaded' });
+        await host.goto(`${nativeOwner.hostUrl}/`, { waitUntil: 'domcontentloaded' });
         const directRead = await host.evaluate(async (apiUrl) => {
           try {
             const response = await fetch(

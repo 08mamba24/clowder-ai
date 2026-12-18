@@ -5,24 +5,14 @@
  * 纯函数，无副作用。读取 catRegistry 生成身份上下文。
  */
 
-import type {
-  CatConfig,
-  CatId,
-  CompiledPackBlocks,
-  ConciergeConfig,
-  CrossThreadCoordination,
-  WorldContextEnvelope,
-} from '@cat-cafe/shared';
-import { catRegistry, collectRosterFamilyLabels, formatRosterLabel } from '@cat-cafe/shared';
-import {
-  getDossierL0Pronouns,
-  getDossierL0RoutingNote,
-  getDossierRosterSummary,
-  hasDossierEntry,
-} from '@cat-cafe/shared/dossier';
+import type { CatConfig, CatId, CrossThreadCoordination } from '@cat-cafe/shared';
+import { catRegistry, collectRosterFamilyLabels, formatRosterLabel, resolveMemberIdentity } from '@cat-cafe/shared';
+import { getDossierL0Pronouns, loadDossierProfiles } from '@cat-cafe/shared/dossier';
 import { isCatAvailable } from '../../../../config/cat-config-loader.js';
 import { getCatModel } from '../../../../config/cat-models.js';
 import { findMonorepoRoot } from '../../../../utils/monorepo-root.js';
+import { sliceUnicodeSafe } from '../../../../utils/unicode-safe-slice.js';
+import type { CompanionSettings } from '../../../concierge/companion-settings.js';
 // F167 Phase F P1 (cloud Codex): roster model cell must resolve via getCatModel
 // (env CAT_{CATID}_MODEL → registry → defaults), not from static config.defaultModel,
 // otherwise env overrides cause exactly the handle/model drift Phase F is killing.
@@ -34,7 +24,6 @@ import {
 import type {
   BootcampStateV1,
   ThreadMentionRoutingFeedback,
-  ThreadParticipantActivity,
   ThreadRoutingPolicyV1,
 } from '../stores/ports/ThreadStore.js';
 import { loadCompiledGovernanceL0, loadCompiledGovernanceL0Sync } from './governance-l0.js';
@@ -117,7 +106,6 @@ export interface InvocationContext {
   mentionRoutingFeedback?: ThreadMentionRoutingFeedback;
   /** F042 Wave 3: Thread-level participant activity for @ disambiguation.
    *  Sorted by lastMessageAt desc. Injected per-invocation to survive compression. */
-  activeParticipants?: readonly ThreadParticipantActivity[];
   /** F042: Thread-scoped routing policy summary (intent/scope). Injected per-invocation. */
   routingPolicy?: ThreadRoutingPolicyV1;
   /**
@@ -165,30 +153,20 @@ export interface InvocationContext {
    */
   bootcampMemberCount?: number;
   /**
-   * F129: Compiled pack blocks from active packs.
-   * Injected into static identity via buildStaticIdentity → packBlocks.
-   */
-  packBlocks?: CompiledPackBlocks | null;
-  /**
    * F163 AC-A3: Pre-fetched always_on + constitutional docs for physical injection.
    * Populated from SqliteEvidenceStore.queryAlwaysOn() at bootstrap time.
    */
   alwaysOnDocs?: readonly { anchor: string; title: string; summary: string }[];
-  /**
-   * F093: World context envelope for world-building mode.
-   * When present, injects world state (characters, scene, canon) into the prompt.
-   */
-  worldContext?: WorldContextEnvelope;
   /**
    * F229: Concierge thread marker.
    * When 'concierge', ConciergePromptSection is injected into the invocation context.
    */
   threadKind?: 'concierge';
   /**
-   * F229: Per-user concierge configuration.
+   * F229: 猫猫球's settings (official.companion plugin configuration).
    * Required when threadKind === 'concierge'. Provides displayName / personaTone / dutyCatProfileId.
    */
-  conciergeConfig?: ConciergeConfig;
+  conciergeConfig?: CompanionSettings;
   /** Server-owned admitted Live surface; never inferred from a concierge thread or message content. */
   liveCompanion?: { householdToolsEnabled: boolean; compositionInstructions?: string };
 }
@@ -301,7 +279,7 @@ function compactRosterModel(model: string): string {
 
 function compactRosterCell(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
-  return `${value.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+  return `${sliceUnicodeSafe(value, 0, Math.max(0, maxChars - 3)).trimEnd()}...`;
 }
 
 /** @internal F237 — exported for ContextAssembler bridge */
@@ -392,17 +370,24 @@ export function buildTeammateRoster(currentCatId: CatId, projectRoot = findMonor
     }
     resolvedModel = compactRosterModel(resolvedModel);
     const mentionCell = resolvedModel ? `${mention} · ${resolvedModel}` : mention;
+    const dossier = loadDossierProfiles(projectRoot).get(id);
+    if (dossier && !dossier.l0RosterSummary) {
+      console.warn(
+        `[F208 KD-9] cat "${id}" has dossier entry but missing l0RosterSummary — falling back to config.teamStrengths`,
+      );
+    }
+    const identity = resolveMemberIdentity(config, dossier);
     // F167 Phase E (KD-20): surface hard restrictions alongside caution — data-driven
     // replacement for the retired L3 role-gate. Sender sees e.g. "禁止写代码" so they
     // self-regulate which cat to @ for which task; no harness-side regex.
     const restrictionsNote =
       config.restrictions && config.restrictions.length > 0 ? `**硬限制**：${config.restrictions.join('、')}` : null;
     // Keep the always-on roster routing-focused and bounded as the catalog grows.
-    // This mirrors compile-system-prompt-l0: dossier route note first, then the
-    // catalog's caution. Capability prose stays out of the always-on surface.
-    const routingNote = getDossierL0RoutingNote(id, projectRoot) ?? config.caution;
+    // This mirrors compile-system-prompt-l0: the route note is the one identity source
+    // decision (dossier first, an authored caution wins), then the restrictions.
+    // Capability prose stays out of the always-on surface.
     const routingCell = compactRosterCell(
-      [routingNote ?? null, restrictionsNote].filter(Boolean).join('；') || '—',
+      [identity.routingNote ?? null, restrictionsNote].filter(Boolean).join('；') || '—',
       52,
     );
     rows.push(`|${rosterLabel}|${mentionCell}|${routingCell}|`);
@@ -428,12 +413,6 @@ export interface StaticIdentityOptions {
    */
   mcpAvailable?: boolean;
   /**
-   * F129: Compiled pack blocks to inject.
-   * Dual-track priority (ADR-021):
-   *   Identity (core) > Pack Masks > Governance L0 > Pack Guardrails > Pack Defaults > Workflows
-   */
-  packBlocks?: CompiledPackBlocks | null;
-  /**
    * F237: When true, insert `── [SN] Name ──` markers before each segment.
    * Used by compiled-preview to show which segment generated which content.
    */
@@ -450,35 +429,6 @@ export function buildStaticIdentity(catId: CatId, options?: StaticIdentityOption
   const config = getConfig(catId as string);
   if (!config) return '';
   return buildStaticIdentityViaHookPipeline(catId, options);
-}
-
-/**
- * F203 Phase C (Task 2): the pack-only slice of the static identity.
- *
- * After L0 (non-pack identity / A2A / roster / workflow triggers / operator ref /
- * governance digest / MCP) moves to the compression-immune native system role
- * (`--system-prompt-file` for Claude, `-c developer_instructions` for Codex —
- * Task 3/4), the user-message `systemPrompt` must carry ONLY the F129 pack
- * blocks: per-invocation dynamic + external-project-specific, so they must
- * never be baked into the cached native prompt nor duplicated there.
- *
- * Returns '' for an unknown cat or when there are no pack blocks — the route
- * layer's `...(x ? { systemPrompt: x } : {})` then omits the prepend entirely.
- *
- * Block order mirrors buildStaticIdentity's dual-track priority (ADR-021):
- * masks → workflows → guardrails → defaults → worldDriver. buildStaticIdentity
- * keeps its own interleaved push sites unchanged (guard tests must not
- * regress); both paths consume the same `CompiledPackBlocks` contract.
- */
-export function buildStaticIdentityPackOnly(catId: CatId, options?: StaticIdentityOptions): string {
-  const config = getConfig(catId as string);
-  if (!config) return '';
-  const pb = options?.packBlocks;
-  if (!pb) return '';
-  const blocks = [pb.masksBlock, pb.workflowsBlock, pb.guardrailBlock, pb.defaultsBlock, pb.worldDriverSummary].filter(
-    (b): b is string => typeof b === 'string' && b.trim().length > 0,
-  );
-  return blocks.join('\n\n');
 }
 
 /**
@@ -503,7 +453,6 @@ export function buildInvocationContext(context: InvocationContext): string {
 export function buildSystemPrompt(context: InvocationContext): string {
   const staticPart = buildStaticIdentity(context.catId, {
     mcpAvailable: context.mcpAvailable,
-    packBlocks: context.packBlocks,
   });
   if (!staticPart) return '';
 

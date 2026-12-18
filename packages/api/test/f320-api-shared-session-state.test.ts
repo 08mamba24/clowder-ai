@@ -1,0 +1,213 @@
+import './helpers/setup-cat-registry.js';
+import assert from 'node:assert/strict';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { type TestContext, test } from 'node:test';
+import { catRegistry, createCatId } from '@cat-cafe/shared';
+import { resolveByAccountRef } from '../src/config/account-resolver.js';
+import { writeCatalogAccount } from '../src/config/catalog-accounts.js';
+import { captureCodexCliAccount, finalizeCodexAccountEnvironment } from '../src/config/codex-account-environment.js';
+import {
+  CODEX_API_DEFAULT_BASE_URL,
+  resolveCodexAccountLaunch,
+  resolveCodexApiExecutionHome,
+} from '../src/config/codex-account-launch.js';
+import {
+  codexExecutionAccountSnapshot,
+  codexGatewayCredentialVersion,
+  codexGatewayLegacyProfile,
+  codexGatewayProfileIdentity,
+} from '../src/config/codex-execution-account.js';
+import {
+  CODEX_SHARED_DIRECTORIES,
+  prepareCodexApiSharedConversationState,
+} from '../src/config/codex-managed-layout.js';
+import { writeCredential } from '../src/config/credentials.js';
+import { resolveCodexV2Gateway } from '../src/config/native-accounts/codex-gateway-session.js';
+import type { AgentServiceOptions } from '../src/domains/cats/services/types.js';
+import {
+  createAgentLaunchHome,
+  openAgentNativeProfile,
+} from '../src/domains/plugin/declared/agent-adapter/launch/agent-launch-gatekeeper.js';
+import { projectNativeLaunch } from '../src/domains/plugin/declared/agent-adapter/launch/project-agent-native-launch.js';
+import { bindCodexAccountConfiguration, validateCodexAccountConfiguration } from './helpers/codex-control-account.js';
+import { declaredCodexExecFixture } from './helpers/declared-codex-exec.js';
+import { installAmbientCodexAccount } from './helpers/f320-auth-environment.js';
+
+async function fixture(t: TestContext) {
+  installAmbientCodexAccount(t);
+  const dataRoot = await createAgentLaunchHome();
+  process.env.CAT_CAFE_DATA_DIR = dataRoot;
+  t.after(() => rm(dataRoot, { recursive: true, force: true, maxRetries: 3 }));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'f320-api-shared-')));
+  const cwd = join(root, 'work');
+  const stateRoot = join(root, 'oauth-home');
+  const ownerHome = join(root, 'owner-descriptor');
+  for (const dir of [cwd, stateRoot, ownerHome]) await mkdir(dir);
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const previous = process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT;
+  const savedRoles = catRegistry.getAllConfigs();
+  process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT;
+    else process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT = previous;
+    catRegistry.reset();
+    for (const [id, config] of Object.entries(savedRoles)) catRegistry.register(id, config);
+  });
+  return { root, cwd, stateRoot, ownerHome };
+}
+
+const model = 'gpt-5.3-codex';
+const apiKey = 'selected-platform-key';
+
+test('F320 shared-layout primitive isolates API credentials from OAuth history and config', async (t) => {
+  const { cwd, stateRoot, ownerHome } = await fixture(t);
+  const selected = { id: 'platform-key', authType: 'api_key' as const, apiKey };
+  const launch = resolveCodexAccountLaunch(selected, { cwd, env: { CODEX_HOME: ownerHome } });
+  const executionHome = resolveCodexApiExecutionHome(launch, CODEX_API_DEFAULT_BASE_URL, cwd, {});
+  assert.notEqual(executionHome, stateRoot);
+  await writeFile(join(stateRoot, 'auth.json'), '{"sentinel":"oauth-only"}');
+  await writeFile(join(stateRoot, 'config.toml'), '# OAuth-only config');
+  prepareCodexApiSharedConversationState(executionHome, stateRoot);
+  const env = finalizeCodexAccountEnvironment(launch, {
+    cwd,
+    executionHome,
+    sharedConversationRoots: { stateRoot, sqliteHome: stateRoot },
+    selectedApiEnv: { OPENAI_API_KEY: apiKey },
+    env: { OPENAI_API_KEY: 'ambient-key', CODEX_API_KEY: 'ambient-codex-key' },
+    args: [],
+  });
+  assert.equal(env.CODEX_HOME, executionHome);
+  assert.equal(env.CODEX_SQLITE_HOME, stateRoot);
+  assert.equal(env.CODEX_API_KEY, apiKey);
+  assert.equal(env.OPENAI_API_KEY, apiKey);
+  for (const name of CODEX_SHARED_DIRECTORIES) {
+    const link = join(executionHome, name);
+    assert.ok(lstatSync(link).isSymbolicLink(), name);
+    assert.equal(realpathSync(link), realpathSync(join(stateRoot, name)));
+  }
+  for (const name of ['auth.json', 'config.toml', 'AGENTS.md', 'hooks.json']) {
+    assert.equal(existsSync(join(executionHome, name)), false, name);
+  }
+});
+
+for (const baseUrl of [CODEX_API_DEFAULT_BASE_URL, 'http://127.0.0.1:1/v1']) {
+  const platform = baseUrl === CODEX_API_DEFAULT_BASE_URL;
+  test(`registered Codex admission: ${platform ? 'official API state sharing is currently unadmitted' : 'custom gateway keeps a private state root'}`, async (t) => {
+    const { root, cwd, stateRoot } = await fixture(t);
+    const accountRef = 'selected-gateway';
+    const catId = createCatId('f320-app-server-fixture');
+    writeCatalogAccount(root, accountRef, { clientId: 'openai', authType: 'api_key', baseUrl });
+    writeCredential(accountRef, { apiKey }, root);
+    catRegistry.register(catId, {
+      id: catId,
+      name: 'fixture',
+      displayName: 'Fixture Codex',
+      mentionPatterns: [],
+      color: { primary: '#123456', secondary: '#ffffff' },
+      avatar: '/fixture.svg',
+      mcpSupport: false,
+      provider: 'openai',
+      clientId: 'openai',
+      defaultModel: model,
+      carrier: 'app_server',
+      configurationSource: 'managed_account',
+      accountBindingMode: 'override',
+      accountRef,
+      agentProvider: 'plugin:official.agent-codex/codex-app-server',
+    });
+    const profile = resolveByAccountRef(root, accountRef);
+    assert.ok(profile);
+    const descriptor = resolveCodexAccountLaunch(profile, { cwd });
+    const executionAccount = codexExecutionAccountSnapshot(profile, descriptor);
+    const credentialVersion = codexGatewayCredentialVersion(baseUrl, apiKey);
+    const savedOptions = {
+      executionAccountProjectRoot: root,
+      hostSessionId: 'fixture-durable-session',
+      workingDirectory: cwd,
+      codexAccountLaunch: descriptor,
+      codexGatewayCredentialVersion: credentialVersion,
+    } satisfies AgentServiceOptions;
+    const context = {
+      action: 'openSession',
+      cwd,
+      executionAccount,
+      nativeLaunch: projectNativeLaunch(catId, savedOptions),
+    } as const;
+    const exec = await declaredCodexExecFixture(t);
+    const session = { sessionId: 'fixture-cli-session' };
+    const nativeAccountHome = captureCodexCliAccount({
+      descriptor,
+      account: profile,
+      cwd,
+      projectRoot: root,
+      model,
+      accountEnv: { OPENAI_API_KEY: apiKey },
+    });
+    assert.ok(nativeAccountHome);
+    const openCli = () =>
+      exec.open(session, {
+        cwd,
+        roleId: catId,
+        instructions: 'Fixture role',
+        nativeAccountHome,
+        profileProjectRoot: root,
+        executionAccount,
+      });
+    if (platform) {
+      await assert.rejects(openCli, /gateway account is unavailable/);
+      assert.throws(() => resolveCodexV2Gateway(context, model), /custom gateway binding changed or is unsupported/);
+      return;
+    }
+    const cliHome = resolveCodexApiExecutionHome(descriptor, baseUrl, cwd, {});
+    assert.equal((await openCli()).profileHome, cliHome);
+    assert.ok(existsSync(cliHome));
+    const gateway = resolveCodexV2Gateway(context, model);
+    const untrustedConfig = ['-c', 'model_provider="openai"'];
+    assert.throws(
+      () =>
+        resolveCodexV2Gateway(
+          { ...context, nativeLaunch: projectNativeLaunch(catId, { ...savedOptions, cliConfigArgs: untrustedConfig }) },
+          model,
+        ),
+      /role or frozen execution coordinates unavailable/,
+    );
+    assert.equal(gateway.apiKey, apiKey);
+    const appHome = await openAgentNativeProfile(codexGatewayProfileIdentity(cwd, gateway), codexGatewayLegacyProfile);
+    assert.notEqual(appHome, cliHome);
+    for (const home of [cliHome, appHome]) {
+      assert.notEqual(home, stateRoot);
+      assert.equal(existsSync(join(home, 'auth.json')), false);
+    }
+    writeCredential(accountRef, { apiKey: 'rotated-key' }, root);
+    await assert.rejects(openCli, /execution account changed/);
+    assert.throws(() => resolveCodexV2Gateway(context, model), /custom gateway binding changed/);
+  });
+}
+
+test('app-server logs the selected key in memory before any business RPC and refuses another principal', async () => {
+  const env = {
+    CODEX_AUTH_MODE: 'api_key',
+    CODEX_API_KEY: 'selected-platform-key',
+    CODEX_SQLITE_HOME: '/fixture/shared',
+  };
+  for (const observed of [{ type: 'apiKey' }, { type: 'chatgpt', email: 'other@example.com' }, null]) {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const wire = bindCodexAccountConfiguration({}, { env, cwd: '/fixture/work' } as never);
+    const validation = validateCodexAccountConfiguration(wire, async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'config/read') return { config: {} };
+      if (method === 'configRequirements/read') return { requirements: null };
+      if (method === 'account/login/start') return { type: 'apiKey' };
+      return { account: observed };
+    });
+    if (observed?.type === 'apiKey') await validation;
+    else await assert.rejects(validation, /codex_native_account_configuration_conflict:auth_mode/);
+    const login = calls.findIndex((call) => call.method === 'account/login/start');
+    assert.ok(login >= 0, 'the API key is supplied through the native login, not a file');
+    assert.deepEqual(calls[login].params, { type: 'apiKey', apiKey: 'selected-platform-key' });
+    assert.ok(login < calls.findIndex((call) => call.method === 'account/read'));
+  }
+});

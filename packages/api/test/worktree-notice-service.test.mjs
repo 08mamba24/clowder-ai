@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { removeFinishedWorktree } from '../../../scripts/lib/worktree-direct-release.mjs';
@@ -12,18 +12,112 @@ import { InMemoryQueueLedgerStore } from '../src/domains/cats/services/agents/in
 import { MessageStore } from '../src/domains/cats/services/stores/ports/MessageStore.ts';
 import { createDeliverFn } from '../src/infrastructure/scheduler/delivery.ts';
 import { WorktreeNoticeService } from '../src/infrastructure/worktrees/WorktreeNoticeService.ts';
+import { WorktreeNoticeStartGuard } from '../src/infrastructure/worktrees/WorktreeNoticeStartGuard.ts';
+import { createPersistedQueueFixture } from './helpers/persisted-queue-fixture.ts';
+import { worktreeNoticeQueryEnv as queryEnv } from './helpers/worktree-notice-cli-fixture.mjs';
 
-function queryEnv(f, head = null) {
-  const bin = join(f.root, 'bin');
-  mkdirSync(bin);
-  const executable = join(bin, 'gh');
-  writeFileSync(
-    executable,
-    `#!/usr/bin/env node\nconst args=process.argv.slice(2);\nconst h=${JSON.stringify(head)};\nif(args[0]==='repo')console.log('fixture/repo');else if(args.some(x=>x.endsWith('/pulls')))console.log('[]');else if(args.includes('--paginate'))console.log(h);else console.log(JSON.stringify({base:{repo:{full_name:'fixture/repo'}},state:'closed',merged:true,head:{sha:h},merge_commit_sha:h,commits:1,html_url:'https://github.com/fixture/repo/pull/42'}));`,
-  );
-  chmodSync(executable, 0o700);
-  return { PATH: `${bin}:${process.env.PATH}`, CAT_CAFE_DATA_DIR: join(f.root, 'data') };
-}
+test('queued retention uses fresh Git truth; renewal cancels old work and a later expiry still dispatches', async () => {
+  const f = fixture();
+  let runtime;
+  try {
+    const p = expired(f);
+    const priorRetention = JSON.parse(git(p, 'config', '--worktree', '--get', 'catcafe.lifecycle.retention'));
+    priorRetention.until = new Date(Date.now() + 86400000).toISOString();
+    priorRetention.recordedAt = new Date(Date.now() - 60000).toISOString();
+    git(p, 'config', '--worktree', 'catcafe.lifecycle.retention', JSON.stringify(priorRetention));
+    git(p, 'commit', '--allow-empty', '-qm', 'work advanced after the retained revision');
+    runtime = createPersistedQueueFixture(undefined, {
+      autoDrain: false,
+      worktreeNoticeStartGuard: { check: (...args) => guard.check(...args) },
+    });
+    const messages = runtime.messages;
+    const getThread = async () => ({ createdBy: 'owner-user' });
+    const guard = new WorktreeNoticeStartGuard({
+      repoRoot: f.repo,
+      scriptRoot: resolve('../..'),
+      messageStore: messages,
+      getThread,
+    });
+    const queue = runtime.queue;
+    const send = createDeliverFn({
+      messageStore: messages,
+      persistedQueueDelivery: new PersistedQueueDelivery({
+        messages,
+        queue,
+        progress: async () => 'owned_deferred_busy',
+      }),
+      socketManager: { broadcastToRoom() {}, emitToUser() {} },
+    });
+    const envelopes = [];
+    const deliver = async (input) => {
+      envelopes.push(input);
+      return send(input);
+    };
+    const service = new WorktreeNoticeService({
+      repoRoot: f.repo,
+      scriptRoot: resolve('../..'),
+      queryEnv: queryEnv(f),
+      getThread,
+      isOwnerAvailable: () => true,
+      deliver,
+      warn() {},
+    });
+    await service.sweep();
+    const old = queue.list('thread_original', 'owner-user')[0];
+    assert.equal(
+      messages.getByThread('thread_original', 100, 'owner-user')[0].source.meta.worktreeNotice.kind,
+      'retention-head-changed',
+    );
+    assert.deepEqual(await guard.check(old, 'codex61-sol'), { ok: true });
+    const retention = JSON.parse(git(p, 'config', '--worktree', '--get', 'catcafe.lifecycle.retention'));
+    retention.head = git(p, 'rev-parse', 'HEAD').trim();
+    retention.until = new Date(Date.now() + 86400000).toISOString();
+    retention.recordedAt = new Date().toISOString();
+    git(p, 'config', '--worktree', 'catcafe.lifecycle.retention', JSON.stringify(retention));
+    assert.deepEqual(await guard.check(old, 'codex61-sol'), { ok: false, reason: 'notice_stale' });
+    await service.sweep();
+    assert.equal(queue.list('thread_original', 'owner-user').length, 1, 'valid renewal does not create more work');
+    await runtime.processor.processNext('thread_original', 'owner-user');
+    const retiredDeadline = Date.now() + 3000;
+    while (queue.getEntrySnapshot('thread_original', 'owner-user', old.id) && Date.now() < retiredDeadline)
+      await new Promise((r) => setTimeout(r, 5));
+    assert.equal(runtime.starts.length, 0, 'real Queue must not launch an owner for already-renewed retention');
+    assert.equal(await queue.getDurableEntry('thread_original', old.id), null);
+    assert.equal(
+      messages.getByThread('thread_original', 100, 'owner-user').length,
+      1,
+      'no fake completion or response',
+    );
+    assert.equal(existsSync(p), true, 'freshness does not remove the checkout');
+    await send(envelopes[0]);
+    assert.equal(
+      queue.list('thread_original', 'owner-user').length,
+      0,
+      'replay cannot recreate a retired private input',
+    );
+    retention.until = '2026-01-02T00:00:00Z';
+    retention.recordedAt = '2026-01-01T00:00:00Z';
+    git(p, 'config', '--worktree', 'catcafe.lifecycle.retention', JSON.stringify(retention));
+    await service.sweep();
+    const current = queue.list('thread_original', 'owner-user').find((row) => row.id !== old.id);
+    assert.ok(current, 'expiry of a different retained intent remains its own actionable event');
+    assert.deepEqual(await guard.check(current, 'codex61-sol'), { ok: true });
+    assert.deepEqual(await guard.check(old, 'codex61-sol'), { ok: false, reason: 'notice_stale' });
+    await runtime.processor.processNext('thread_original', 'owner-user');
+    const deadline = Date.now() + 3000;
+    while (!runtime.starts.length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(runtime.starts.length, 1, 'a later real expiry still starts original-owner work');
+    assert.equal(runtime.starts[0].threadId, 'thread_original');
+    assert.equal(runtime.starts[0].userId, 'owner-user');
+    const wrongUser = { ...current, owner: { kind: 'user', userId: 'foreign-user' } };
+    assert.deepEqual(await guard.check(wrongUser, 'codex61-sol'), { ok: false, reason: 'evidence_unavailable' });
+    assert.deepEqual(await guard.check(current, 'opus'), { ok: false, reason: 'evidence_unavailable' });
+  } finally {
+    await runtime?.close();
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 function expired(f) {
   const p = f.make('expired');
   const head = git(p, 'rev-parse', 'HEAD').trim();
@@ -222,16 +316,14 @@ test('failed atomic Queue admission cannot publish a claim that owner work was q
   }
 });
 
-test('periodic service retires a merged checkout, preserves private originals and keeps its branch', async () => {
+test('periodic service keeps an unverified checkout intact and never queues an owner to remove it', async () => {
   const f = fixture();
   try {
-    const p = f.make('review');
-    const head = git(p, 'rev-parse', 'HEAD').trim();
-    writeFileSync(join(p, '.env.local'), 'PRIVATE_FIXTURE_VALUE=local-only\n');
-    mkdirSync(join(p, 'node_modules'));
-    writeFileSync(join(p, 'node_modules', 'regenerable'), 'dependency');
+    const path = f.make('review');
+    const head = git(path, 'rev-parse', 'HEAD').trim();
+    writeFileSync(join(path, '.env.local'), 'PRIVATE_FIXTURE_VALUE=local-only\n');
     git(
-      p,
+      path,
       'config',
       '--worktree',
       'catcafe.lifecycle.origin',
@@ -242,56 +334,72 @@ test('periodic service retires a merged checkout, preserves private originals an
         role: 'review',
       }),
     );
-    const messages = new MessageStore();
-    const deliverToHistory = createDeliverFn({
-      messageStore: messages,
-      socketManager: { broadcastToRoom() {}, emitToUser() {} },
-    });
-    let failDelivery = true;
-    const deliver = async (opts) => {
-      if (failDelivery) {
-        failDelivery = false;
-        throw new Error('transient History interruption');
-      }
-      return deliverToHistory(opts);
-    };
-    const warnings = [];
+    const delivered = [];
     const service = new WorktreeNoticeService({
       repoRoot: f.repo,
       scriptRoot: resolve('../..'),
       queryEnv: queryEnv(f, head),
+      ownerUserId: 'owner-user',
+      quarantineUserId: 'owner-user',
       isOwnerAvailable: () => true,
       getThread: async () => ({ createdBy: 'owner-user' }),
-      deliver,
-      warn: (m) => warnings.push(m),
+      deliver: async (message) => {
+        delivered.push(message);
+        return 'msg';
+      },
+      warn() {},
     });
     await service.sweep();
-    assert.equal(existsSync(p), false, 'merged idle checkout must actually be removed');
+    assert.equal(existsSync(path), true);
     assert.equal(git(f.repo, 'rev-parse', 'test/review').trim(), head);
-    const lines = readFileSync(join(f.root, '.reaper-quarantine', 'ledger.jsonl'), 'utf8')
-      .trim()
-      .split('\n')
-      .map(JSON.parse);
-    const done = lines.find((row) => row.state === 'done' && row.from === p);
-    assert.equal(done.performedBy, 'worktree-lifecycle');
-    assert.equal(
-      readFileSync(join(done.archivePath, 'files', '.env.local'), 'utf8'),
-      'PRIVATE_FIXTURE_VALUE=local-only\n',
+    assert.equal(readFileSync(join(path, '.env.local'), 'utf8'), 'PRIVATE_FIXTURE_VALUE=local-only\n');
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].source.meta.worktreeNotice.kind, 'merged-unfinished');
+    assert.equal(delivered[0].source.meta.worktreeNotice.reason, 'merge-unverified');
+    assert.equal(delivered[0].targetCatId, undefined);
+    assert.equal(delivered[0].privateContent, undefined);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('an explicitly disabled isolation policy preserves the checkout and its ordinary owner notice', async () => {
+  const f = fixture();
+  try {
+    const path = f.make('notice-only');
+    const head = git(path, 'rev-parse', 'HEAD').trim();
+    git(
+      path,
+      'config',
+      '--worktree',
+      'catcafe.lifecycle.origin',
+      JSON.stringify({
+        threadId: 'thread_original',
+        userId: 'owner-user',
+        sourceRef: 'pr:fixture/repo#42',
+        role: 'review',
+      }),
     );
-    assert.equal(existsSync(join(done.archivePath, 'files', 'node_modules')), false);
-    assert.equal(
-      messages.getByThread('thread_original', 100, 'owner-user').length,
-      0,
-      'first delivery failed after actual removal',
-    );
-    await service.sweep();
-    assert.equal(
-      messages.getByThread('thread_original', 100, 'owner-user')[0].source.meta.worktreeNotice.kind,
-      'merged-removed',
-    );
-    await service.sweep();
-    assert.equal(messages.getByThread('thread_original', 100, 'owner-user').length, 1);
-    assert.equal(warnings.length, 1);
+    const delivered = [];
+    const service = new WorktreeNoticeService({
+      repoRoot: f.repo,
+      scriptRoot: resolve('../..'),
+      queryEnv: queryEnv(f, head),
+      ownerUserId: 'owner-user',
+      quarantineUserId: 'owner-user',
+      isOwnerAvailable: () => true,
+      isolationPolicy: async () => ({ retain: 15, automatic: false, revision: 1 }),
+      getThread: async () => ({ createdBy: 'owner-user' }),
+      deliver: async (message) => {
+        delivered.push(message);
+        return 'msg';
+      },
+      warn() {},
+    });
+    assert.equal(await service.sweep(), 1);
+    assert.equal(existsSync(path), true);
+    assert.equal(delivered[0].source.meta.worktreeNotice.kind, 'merged-unfinished');
+    assert.equal(delivered[0].targetCatId, undefined);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }

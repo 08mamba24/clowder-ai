@@ -196,7 +196,6 @@ describe('F286 MCP governance contract', () => {
           signals: [],
           limb: [],
           audio: [],
-          finance: [],
         }),
       /write operation in readonly/i,
     );

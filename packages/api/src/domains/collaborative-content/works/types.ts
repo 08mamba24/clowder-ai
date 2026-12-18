@@ -1,6 +1,6 @@
 import type { WorkReference, WorkVersionRecord } from '@cat-cafe/shared';
-import type { ProjectContentOwnerService } from '../../video-studio/content-owner/service.js';
-import type { ContentActorV1, WorkPublicationScopeV1 } from '../../video-studio/content-owner/types.js';
+import type { ProjectContentOwnerService } from '../../content-owner/service.js';
+import type { ContentActorV1, WorkPublicationScopeV1 } from '../../content-owner/types.js';
 
 /** Minted by direct-owner or verified callback routes; public DTOs never supply actor authority. */
 export interface WorkPrincipal {
@@ -15,6 +15,8 @@ export interface WorkAuthorizationInput {
   readonly principal: WorkPrincipal;
   readonly permission: 'read' | 'write';
   readonly scope?: WorkPublicationScopeV1;
+  /** Internal parsed operation: create retains independent production authority even with Task context. */
+  readonly operation?: 'create' | 'submit';
 }
 
 export interface WorkReadResult {

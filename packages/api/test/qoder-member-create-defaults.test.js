@@ -57,6 +57,13 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
   await app.register(catsRoutes);
   try {
     const headers = { 'x-cat-cafe-user': 'owner-a' };
+    // A current API client reads the member before every mutation and echoes its
+    // configuration revision; a save without one is refused (428).
+    const readRevision = async (id) => {
+      const read = await app.inject({ method: 'GET', url: '/api/cats', headers });
+      assert.equal(read.statusCode, 200, read.body);
+      return read.json().cats.find((item) => item.id === id)?.configurationRevision;
+    };
     const omitted = await app.inject({
       method: 'POST',
       url: '/api/cats',
@@ -95,7 +102,7 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
       method: 'PATCH',
       url: '/api/cats/qoder-default-probe',
       headers,
-      payload: { mcpSupport: false },
+      payload: { expectedRevision: await readRevision('qoder-default-probe'), mcpSupport: false },
     });
     assert.equal(patched.statusCode, 200, patched.body);
     const afterPatch = toAllCatConfigs(readRuntimeCatCatalog(root))['qoder-default-probe'];
@@ -112,6 +119,7 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
         url: `/api/cats/${id}`,
         headers,
         payload: {
+          expectedRevision: await readRevision(id),
           clientId: 'acp',
           carrier: 'acp',
           configurationSource: 'native_tool',
@@ -154,7 +162,7 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
         method: 'PATCH',
         url: `/api/cats/${id}`,
         headers,
-        payload: { acp: { ...acp, pool: { maxLiveProcesses: 2 } } },
+        payload: { expectedRevision: await readRevision(id), acp: { ...acp, pool: { maxLiveProcesses: 2 } } },
       });
       assert.equal(edited.statusCode, 200, edited.body);
       const after = await getMember(id);
@@ -178,7 +186,12 @@ test('POST /api/cats defaults Qoder family MCP to enabled and keeps an explicit 
       [{ mcpSupport: true, mcpSupportExplicit: false }, true, undefined],
       [{ mcpSupport: true }, true, true],
     ]) {
-      const edited = await app.inject({ method: 'PATCH', url: '/api/cats/acp-default', headers, payload });
+      const edited = await app.inject({
+        method: 'PATCH',
+        url: '/api/cats/acp-default',
+        headers,
+        payload: { ...payload, expectedRevision: await readRevision('acp-default') },
+      });
       assert.equal(edited.statusCode, 200, edited.body);
       const after = await getMember('acp-default');
       assert.equal(after.mcpSupport, value);

@@ -1,6 +1,25 @@
-import { readCodexAccountIdentity, sameCodexIdentity } from './codex-account-identity.js';
-import type { CodexAccountLaunchDescriptor } from './codex-account-launch.js';
-import { codexCanonicalPath } from './codex-account-launch.js';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import {
+  readAgentServedModelObservation,
+  retainAgentDiagnosticLine,
+} from '../domains/plugin/declared/agent-adapter/agent-served-model-observation.js';
+import { codexAccountProxyEnvironment, sameCodexAccountProxyEnvironment } from '../utils/codex-network-environment.js';
+import {
+  type RuntimeProviderProfile,
+  resolveByAccountRef,
+  validateRuntimeProviderBinding,
+} from './account-resolver.js';
+import { inspectCodexLogin, readCodexAccountIdentity, sameCodexIdentity } from './codex-account-identity.js';
+import type { CodexAccountAuthMode, CodexAccountLaunchDescriptor } from './codex-account-launch.js';
+import {
+  CODEX_API_DEFAULT_BASE_URL,
+  codexApiSharesConversationState,
+  codexCanonicalPath,
+  resolveCodexAccountLaunch,
+  resolveCodexApiExecutionHome,
+} from './codex-account-launch.js';
+import type { CodexLaunchPolicy } from './codex-cli.js';
 import { withoutUnreviewedCodexEnvironment } from './codex-env-namespace.js';
 import {
   codexCliConfig,
@@ -9,7 +28,7 @@ import {
   readCodexLaunchProjection,
 } from './codex-launch-config.js';
 import { validateCodexManagedLayout } from './codex-managed-layout.js';
-import { assertCodexSharedStateRoots } from './codex-shared-state.js';
+import { assertCodexSharedStateRoots, codexUsesSharedState } from './codex-shared-state.js';
 
 // These native inputs select another principal or its authentication transport, even with an isolated home.
 const ALTERNATIVE_CREDENTIAL_ENV = [
@@ -77,12 +96,15 @@ function assertApiOverrideKey(key: string): void {
     ].includes(root)
   )
     throw new Error(`codex_api_account_configuration_conflict:${root}`);
-  if (key === 'model_providers' || key === 'model_providers.custom')
-    throw new Error('codex_api_account_configuration_conflict:model_providers');
-  if (key.startsWith('model_providers.custom.')) {
-    const field = key.slice('model_providers.custom.'.length).split('.')[0];
-    if (API_OWNED_PROVIDER_FIELDS.has(field))
-      throw new Error(`codex_api_account_configuration_conflict:model_providers.custom.${field}`);
+  // F320 KD-3: an official key may run on the owned openai_https provider; it is account-owned like custom.
+  for (const provider of ['custom', 'openai_https']) {
+    if (key === 'model_providers' || key === `model_providers.${provider}`)
+      throw new Error('codex_api_account_configuration_conflict:model_providers');
+    if (key.startsWith(`model_providers.${provider}.`)) {
+      const field = key.slice(`model_providers.${provider}.`.length).split('.')[0];
+      if (API_OWNED_PROVIDER_FIELDS.has(field))
+        throw new Error(`codex_api_account_configuration_conflict:model_providers.${provider}.${field}`);
+    }
   }
 }
 /** Account routing is not a member preference. Ordinary model/tool/retry settings remain configurable. */
@@ -181,10 +203,13 @@ export function finalizeCodexAccountEnvironment(
     cwd: string;
     executionHome?: string;
     rpcConfig?: Record<string, unknown>;
+    /** F320 KD-3: an official API key keeps its private execution home but shares these conversation roots. */
+    sharedConversationRoots?: { readonly stateRoot: string; readonly sqliteHome: string };
   },
 ): CodexAccountEnvironment {
-  if (descriptor.managed || (descriptor.accountRef === 'codex' && descriptor.authMode === 'oauth'))
-    assertCodexSharedStateRoots(descriptor.accountOwnerRoot, { launch: descriptor });
+  const apiShared = input.sharedConversationRoots;
+  const sharedState = codexUsesSharedState(descriptor);
+  if (sharedState) assertCodexSharedStateRoots(descriptor.accountOwnerRoot, { launch: descriptor });
   if (descriptor.managed) {
     validateCodexManagedLayout({
       kind: 'managed',
@@ -198,7 +223,7 @@ export function finalizeCodexAccountEnvironment(
     if (!sameCodexIdentity(descriptor.identity, currentIdentity)) throw new Error('codex_account_identity_unavailable');
   }
   const home = codexCanonicalPath(input.executionHome ?? descriptor.credentialHome, input.cwd);
-  const sqliteHome = input.executionHome ? home : descriptor.sqliteHome;
+  const sqliteHome = apiShared ? apiShared.sqliteHome : input.executionHome ? home : descriptor.sqliteHome;
   const env: CodexAccountEnvironment = {
     ...input.env,
     CODEX_HOME: home,
@@ -207,22 +232,10 @@ export function finalizeCodexAccountEnvironment(
     CODEX_CAT_EXPECTED_USER_ID: descriptor.identity?.userId ?? null,
     CODEX_CAT_EXPECTED_WORKSPACE_ID: descriptor.identity?.workspaceId ?? null,
     CODEX_CAT_EXPECTED_CREDENTIAL_HOME: descriptor.identity ? home : null,
-    CODEX_CAT_ACCOUNT_REF:
-      descriptor.managed || (descriptor.accountRef === 'codex' && descriptor.authMode === 'oauth')
-        ? descriptor.accountRef
-        : null,
-    CODEX_CAT_STATE_ROOT:
-      descriptor.managed || (descriptor.accountRef === 'codex' && descriptor.authMode === 'oauth')
-        ? descriptor.stateRoot
-        : null,
-    CODEX_CAT_SHARED_SQLITE_HOME:
-      descriptor.managed || (descriptor.accountRef === 'codex' && descriptor.authMode === 'oauth')
-        ? descriptor.sqliteHome
-        : null,
-    CODEX_CAT_ACCOUNT_OWNER_ROOT:
-      descriptor.managed || (descriptor.accountRef === 'codex' && descriptor.authMode === 'oauth')
-        ? descriptor.accountOwnerRoot
-        : null,
+    CODEX_CAT_ACCOUNT_REF: sharedState ? descriptor.accountRef : null,
+    CODEX_CAT_STATE_ROOT: sharedState ? descriptor.stateRoot : null,
+    CODEX_CAT_SHARED_SQLITE_HOME: sharedState ? descriptor.sqliteHome : null,
+    CODEX_CAT_ACCOUNT_OWNER_ROOT: sharedState ? descriptor.accountOwnerRoot : null,
   };
   if (descriptor.authMode === 'auto') return env;
   if (descriptor.managed && descriptor.authMode === 'oauth') Object.assign(env, withoutUnreviewedCodexEnvironment(env));
@@ -232,6 +245,8 @@ export function finalizeCodexAccountEnvironment(
     env[key] = descriptor.authMode === 'api_key' ? (input.selectedApiEnv?.[key] ?? null) : null;
   if (descriptor.authMode === 'api_key') {
     validateCodexApiAccountOverrides(input.memberConfigArgs ?? [], input.rpcConfig);
+    // The builtin provider ranks this ahead of any stored login; app-server logs it in memory instead.
+    if (apiShared) env.CODEX_API_KEY = input.selectedApiEnv?.OPENAI_API_KEY ?? null;
     return env;
   }
   if (input.args.some((arg) => arg === '--oss' || arg === '--local-provider' || arg.startsWith('--local-provider=')))
@@ -258,4 +273,175 @@ export function finalizeCodexAccountEnvironment(
   )
     conflict('sqlite_home');
   return env;
+}
+
+/** Reuse the selected native login while removing credentials outside its restricted OAuth recipe. */
+export function captureRestrictedCodexAccountEnvironment(
+  cwd: string,
+  inherited: NodeJS.ProcessEnv,
+  settings: Record<string, unknown>,
+) {
+  const args = ['app-server', '--stdio'];
+  const account = resolveCodexAccountLaunch(
+    { id: 'codex-native-tool', authType: 'oauth', syntheticNative: true },
+    { cwd, env: inherited, authMode: 'oauth' },
+  );
+  const env = finalizeCodexAccountEnvironment(account, {
+    cwd,
+    args,
+    rpcConfig: settings,
+    env: Object.fromEntries(
+      [
+        'SystemRoot',
+        'WINDIR',
+        'ComSpec',
+        'PATHEXT',
+        'PATH',
+        'ProgramData',
+        'HOME',
+        'USERPROFILE',
+        'APPDATA',
+        'LOCALAPPDATA',
+        'TEMP',
+        'TMP',
+        'TMPDIR',
+        'HTTP_PROXY',
+        'HTTPS_PROXY',
+        'ALL_PROXY',
+        'NO_PROXY',
+        'http_proxy',
+        'https_proxy',
+        'all_proxy',
+        'no_proxy',
+      ].flatMap((name) => {
+        const value = inherited[name];
+        return value ? [[name, value]] : [];
+      }),
+    ),
+  });
+  return { args, env };
+}
+
+/** Preserve the physical profile and selected account when the signed CLI helper launches a turn. */
+export function captureCodexCliAccount({
+  descriptor,
+  account,
+  accountEnv,
+  cwd,
+  projectRoot,
+  model,
+  isolatedProfile = false,
+  servedModelObservation,
+}: {
+  descriptor?: CodexAccountLaunchDescriptor;
+  account: RuntimeProviderProfile | null;
+  accountEnv?: Readonly<Record<string, string>>;
+  cwd: string;
+  projectRoot: string;
+  model?: string;
+  isolatedProfile?: boolean;
+  servedModelObservation?: CodexLaunchPolicy['servedModelObservation'];
+}) {
+  const api = descriptor?.authMode === 'api_key';
+  const baseUrl = account?.baseUrl || (isolatedProfile ? CODEX_API_DEFAULT_BASE_URL : undefined);
+  const endpoint = api && baseUrl && URL.canParse(baseUrl) ? new URL(baseUrl) : undefined;
+  if (api && !baseUrl) return;
+  const path =
+    api && baseUrl && !isolatedProfile
+      ? resolveCodexApiExecutionHome(descriptor, baseUrl, cwd, {})
+      : (descriptor?.credentialHome ?? codexCanonicalPath(process.env.CODEX_HOME || join(homedir(), '.codex'), cwd));
+  const proxy = api ? codexAccountProxyEnvironment(account?.envVars, endpoint?.protocol === 'http:') : undefined;
+  return {
+    path,
+    ...(api && { create: true as const }),
+    assertCurrent() {
+      if (!descriptor || !account || account.syntheticNative) return;
+      const current = resolveByAccountRef(projectRoot, account.id);
+      if (
+        current?.client !== 'openai' ||
+        current.authType !== account.authType ||
+        validateRuntimeProviderBinding('openai', current, model)
+      )
+        throw new Error('Codex execution account is unavailable');
+      const launch = resolveCodexAccountLaunch(current, { cwd });
+      if (
+        launch.accountRevision !== descriptor.accountRevision ||
+        launch.accountOwnerRoot !== descriptor.accountOwnerRoot ||
+        current.apiKey !== account.apiKey ||
+        current.baseUrl !== account.baseUrl
+      )
+        throw new Error('Codex execution account changed');
+      if (
+        api &&
+        !sameCodexAccountProxyEnvironment(
+          proxy,
+          codexAccountProxyEnvironment(current.envVars, endpoint?.protocol === 'http:'),
+        )
+      )
+        throw new Error('Codex selected account proxy configuration changed');
+      if (launch.authMode === 'oauth') {
+        if (current.apiKey || current.baseUrl || inspectCodexLogin(launch.credentialHome, cwd).status !== 'ready')
+          throw new Error('Codex OAuth login is unavailable');
+      } else if (api) {
+        if (
+          !current.apiKey ||
+          !endpoint ||
+          (endpoint.protocol !== 'https:' &&
+            !(endpoint.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname))) ||
+          endpoint.username ||
+          endpoint.password ||
+          endpoint.search ||
+          endpoint.hash ||
+          (!isolatedProfile && codexApiSharesConversationState(launch.authMode, current.baseUrl))
+        )
+          throw new Error('Codex gateway account is unavailable');
+      }
+    },
+    prepareEnvironment(profileHome?: string) {
+      if (!descriptor) return { env: {} };
+      const env = finalizeCodexAccountEnvironment(descriptor, {
+        env: { HOME: homedir(), ...accountEnv, ...proxy },
+        selectedApiEnv: api && isolatedProfile ? { ...accountEnv, OPENAI_BASE_URL: baseUrl ?? null } : accountEnv,
+        args: descriptor.authMode === 'oauth' ? ['--config', 'model_provider="openai"'] : [],
+        cwd,
+        ...(api && { executionHome: profileHome ?? path }),
+      });
+      return { env, databasePath: env.CODEX_SQLITE_HOME };
+    },
+    ...(servedModelObservation && {
+      observeDiagnostics(workspace: string, readOnly: boolean) {
+        if (api || servedModelObservation === 'off') return;
+        const args = [
+          ...(readOnly ? ['--ignore-user-config'] : []),
+          ...(descriptor?.authMode === 'oauth' ? ['--config', 'model_provider="openai"'] : []),
+        ];
+        try {
+          const { config } = readCodexLaunchProjection(path, workspace, args);
+          if (
+            (config.model_provider !== undefined && config.model_provider !== 'openai') ||
+            config.openai_base_url !== undefined ||
+            config.chatgpt_base_url !== undefined
+          )
+            return;
+        } catch {
+          return;
+        }
+        let latest: ReturnType<typeof readAgentServedModelObservation>;
+        return {
+          env: { CLOWDER_AGENT_OBSERVE_SERVED_MODEL: '1' },
+          onLine(line: string) {
+            latest = readAgentServedModelObservation(line) ?? latest;
+          },
+          retainLine: retainAgentDiagnosticLine,
+          result(nativeSessionId: string) {
+            if (
+              latest?.facts.carrier === 'exec' &&
+              (!latest.nativeSessionId || latest.nativeSessionId === nativeSessionId)
+            )
+              return latest.facts;
+          },
+        };
+      },
+    }),
+  };
 }

@@ -1,5 +1,6 @@
 import type { PluginManifest } from '@clowder-ai/plugin-contract';
 import type { DesktopWindowFailureReason } from '../desktop-window-runtime/failure-reason.js';
+import type { PluginAgentClientMetadata } from './agent-client-metadata.js';
 import type { StoredPluginManifest } from './stored-manifest.js';
 
 export const PLUGIN_INVENTORY_SCHEMA_VERSION = 1 as const;
@@ -15,6 +16,8 @@ export type PluginPackageProvenance =
       readonly kind: 'catalog';
       readonly catalogId: string;
       readonly packageName: string;
+      /** Host-admitted bundled archives may carry an integrity-covered dependency tree. */
+      readonly dependencyClosure?: PluginDependencyClosure;
       /** Optional admission-time hint; older installations do not acquire an origin from current discovery. */
       readonly ownerAuthRequired?: boolean;
     }
@@ -61,7 +64,9 @@ export interface PluginPackageRecord {
   readonly incompatibleManifest?: StoredPluginManifest;
   /** Package-local schemas resolved from the exact admitted archive. */
   readonly signalSchemas: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
-  /** Admission origin is immutable package metadata, not an inference from current catalog reachability. */
+  /** Optional display source captured from this admitted digest; absent on legacy inventory. */
+  readonly agentClientMetadata?: PluginAgentClientMetadata;
+  /** Admission origin is bound to verified package evidence, independent of current catalog reachability. */
   readonly provenance?: PluginPackageProvenance;
   readonly packageState: PackageState;
   readonly verifiedAt: number;
@@ -71,6 +76,8 @@ export interface PluginPackageRecord {
 export type ExecutablePluginPackageRecord = PluginPackageRecord & { readonly manifest: PluginManifest };
 
 export interface PluginInstanceRecord {
+  /** Host-owned presentation, independent of package configuration and activation. */
+  readonly address?: { readonly alias: string; readonly revision: number; readonly icon?: string };
   readonly pluginInstanceId: string;
   readonly pluginId: string;
   readonly packageDigest: string;
@@ -101,6 +108,7 @@ export interface PackageAdmissionCandidate {
   readonly expectedPackageDigest: string;
   readonly packagePluginId: string;
   readonly signalSchemas?: PluginPackageRecord['signalSchemas'];
+  readonly agentClientMetadata?: PluginAgentClientMetadata;
   readonly provenance?: PluginPackageProvenance;
 }
 

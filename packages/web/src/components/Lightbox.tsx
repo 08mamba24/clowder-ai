@@ -1,6 +1,6 @@
 'use client';
 
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArtworkChromeProvider } from './content-review/ArtworkChrome';
 import { ArtworkFloatingHeader } from './content-review/ArtworkFloatingHeader';
@@ -10,9 +10,9 @@ import type { ArtworkGallery } from './content-review/artwork-gallery';
 import artworkStyles from './content-review/artwork-lightbox.module.css';
 import { ContentMediaElement } from './content-review/ContentMediaElement';
 import { FileActions } from './content-review/FileActions';
+import { useLightboxFocus } from './content-review/useLightboxFocus';
 import { lightboxCopy } from './lightbox.shell-copy';
 import { useShellCopy } from './shell/shell-copy';
-import { useShellPresentation } from './shell/shell-presentation';
 
 /** Legacy placement only; copy/feedback and source handling belong to FileActions. */
 export function CopyButton({ url, placement = 'overlay' }: { url: string; placement?: 'overlay' | 'below' }) {
@@ -50,45 +50,14 @@ export function Lightbox({
   gallery?: ArtworkGallery;
   onClose: () => void;
 }) {
-  const isV2 = useShellPresentation() === 'v2';
   const t = useShellCopy(lightboxCopy);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
   const closeButton = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const classicMedia = useRef<HTMLDivElement>(null);
   useArtworkGalleryNavigation(gallery, dialog);
+  useLightboxFocus(dialog, closeButton, onClose);
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
-  useEffect(() => {
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeButton.current?.focus({ preventScroll: true });
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || document.fullscreenElement) return;
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        closeRef.current();
-      }
-      if (e.key === 'Tab') {
-        const available = [
-          ...(dialog.current?.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), a[href], input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex="0"]',
-          ) ?? []),
-        ].filter((node) => node.getClientRects().length && !node.closest('[hidden], [inert]'));
-        const first = available[0],
-          last = available.at(-1);
-        if (first && last && (e.shiftKey ? document.activeElement === first : document.activeElement === last)) {
-          e.preventDefault();
-          (e.shiftKey ? last : first).focus({ preventScroll: true });
-        }
-      }
-    };
-    document.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('keydown', handleKey);
-      if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
-    };
-  }, []);
 
   if (typeof document === 'undefined') {
     return null;
@@ -101,7 +70,7 @@ export function Lightbox({
         role="dialog"
         ref={dialog}
         aria-modal="true"
-        aria-label={alt || (isV2 ? (mediaType === 'image' ? t.imagePreview : t.videoPreview) : 'Image preview')}
+        aria-label={alt || (mediaType === 'image' ? t.imagePreview : t.videoPreview)}
         className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--console-overlay-heavy)] backdrop-blur-sm"
         style={composerSlot ? { background: 'rgba(0,0,0,0.90)' } : undefined}
         onClick={onClose}
@@ -135,7 +104,7 @@ export function Lightbox({
                 type="button"
                 onClick={onClose}
                 className="absolute -top-3 -right-3 bg-[var(--console-overlay-heavy)] hover:bg-[var(--console-overlay-heavy-hover)] text-[var(--overlay-fg)] rounded-full w-8 h-8 flex items-center justify-center text-lg z-10"
-                title={isV2 ? t.close : 'Close'}
+                title={t.close}
               >
                 &times;
               </button>

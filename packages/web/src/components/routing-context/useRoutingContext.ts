@@ -16,7 +16,7 @@ export interface RoutingContextQueryState {
   refresh: () => Promise<boolean>;
 }
 
-export function useRoutingContext(): RoutingContextQueryState {
+export function useRoutingContext(needed: boolean | number = true): RoutingContextQueryState {
   const [data, setData] = useState<RoutingContextReadModelV1 | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -37,7 +37,7 @@ export function useRoutingContext(): RoutingContextQueryState {
     };
     const schedule = () => {
       clearTimer();
-      if (mounted && visible()) timer = setTimeout(() => void read(false), 60_000);
+      if (mounted && visible() && needed) timer = setTimeout(() => void read(false), 60_000);
     };
     const read = (afterCurrentGet: boolean): Promise<boolean> => {
       if (!mounted) return Promise.resolve(false);
@@ -75,6 +75,7 @@ export function useRoutingContext(): RoutingContextQueryState {
     };
     reader.current = () => read(true);
     const onActivation = () => {
+      if (!needed) return;
       if (!visible()) {
         clearTimer();
         lastActivation = -Infinity;
@@ -88,7 +89,7 @@ export function useRoutingContext(): RoutingContextQueryState {
     };
     document.addEventListener('visibilitychange', onActivation);
     window.addEventListener('focus', onActivation);
-    if (visible()) void read(false);
+    if (needed && visible()) void read(false);
     return () => {
       mounted = false;
       clearTimer();
@@ -97,7 +98,7 @@ export function useRoutingContext(): RoutingContextQueryState {
       for (const controller of controllers) controller.abort();
       reader.current = () => Promise.resolve(false);
     };
-  }, []);
+  }, [needed]);
 
   return { data, loading, error, refresh };
 }

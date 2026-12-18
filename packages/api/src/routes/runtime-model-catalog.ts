@@ -1,3 +1,8 @@
+import {
+  replayableSessionPreferences,
+  reportedSessionModel,
+} from '../domains/cats/services/agents/providers/acp/session-configuration.js';
+
 /** Only advertised capabilities are selectable; configured values are a separate fallback. */
 export interface CatalogOption {
   value: string;
@@ -6,15 +11,26 @@ export interface CatalogOption {
   group?: string;
 }
 export interface CatalogModel extends CatalogOption {
+  resolvedModel?: string;
   efforts?: CatalogOption[];
+  defaultEffort?: string;
 }
+export type CatalogSource = 'tool_config' | 'client_report' | 'account_config';
 export interface RuntimeModelCatalog {
+  thinkingEnabled?: boolean;
   status: 'live' | 'configured' | 'unavailable';
   models: CatalogModel[];
   defaultModel?: string;
   defaultModelLabel?: string;
+  defaultModelStatus?: 'reported' | 'unreported' | 'unavailable';
   defaultEffort?: string;
+  defaultEffortLabel?: string;
+  defaultModelSource?: CatalogSource;
+  defaultEffortSource?: CatalogSource;
   selectedModel?: string;
+  selectedEffort?: string;
+  selectedEffortLabel?: string;
+  selectedEffortSource?: CatalogSource;
   effortOptions?: CatalogOption[];
   message?: string;
 }
@@ -41,28 +57,40 @@ export function acpOption(session: unknown, category: string) {
     (item) => item.category === category || item.id === (category === 'thought_level' ? 'reasoning_effort' : category),
   );
 }
-export function parseAcpCatalog(session: unknown, defaults: unknown, requested?: string): RuntimeModelCatalog {
+export function parseAcpCatalog(session: unknown, defaults: unknown, _requested?: string): RuntimeModelCatalog {
   const model = acpOption(session, 'model');
   const effort = acpOption(session, 'thought_level');
-  const legacy = record(record(session).models);
-  const defaultModel =
-    text(acpOption(defaults, 'model')?.currentValue) ?? text(record(record(defaults).models).currentModelId);
-  const defaultModelLabel = acpChoices(acpOption(defaults, 'model')?.options).find(
-    (item) => item.value === defaultModel,
-  )?.label;
-  const models = model
-    ? acpChoices(model.options)
-    : rows(legacy.availableModels).flatMap((item) =>
-        typeof item.id === 'string' ? [{ value: item.id, label: text(item.name) ?? item.id }] : [],
-      );
+  const nativeEffort = acpOption(defaults, 'thought_level');
+  const nativePreferences = replayableSessionPreferences(record(defaults));
+  const selectedPreferences = replayableSessionPreferences(record(session));
+  const defaultEffort = nativePreferences.effort;
+  const selectedEffort = selectedPreferences.effort;
+  const nativeModel = acpOption(defaults, 'model');
+  const nativeModels = acpChoices(nativeModel?.options);
+  const reportedDefault = nativeModel ? reportedSessionModel({ configOptions: [nativeModel] }) : undefined;
+  const defaultModel = nativePreferences.model;
+  const defaultModelStatus =
+    defaultModel !== undefined ? 'reported' : reportedDefault !== undefined ? 'unavailable' : 'unreported';
+  const defaultChoice = nativeModels.find((item) => item.value === defaultModel);
+  const defaultModelLabel = defaultChoice
+    ? [defaultChoice.group, defaultChoice.label].filter(Boolean).join(' / ')
+    : undefined;
+  const models = acpChoices(model?.options);
   return {
     status: models.length ? 'live' : 'unavailable',
     models,
     defaultModel,
+    defaultModelStatus,
     defaultModelLabel,
-    defaultEffort: text(acpOption(defaults, 'thought_level')?.currentValue),
-    selectedModel: requested || text(model?.currentValue) || text(legacy.currentModelId),
-    ...(model ? { effortOptions: effort ? acpChoices(effort.options) : [] } : {}),
+    defaultEffort,
+    defaultEffortLabel: acpChoices(nativeEffort?.options).find((item) => item.value === defaultEffort)?.label,
+    defaultModelSource: defaultModel !== undefined ? 'client_report' : undefined,
+    defaultEffortSource: defaultEffort !== undefined ? 'client_report' : undefined,
+    selectedModel: selectedPreferences.model,
+    selectedEffort,
+    selectedEffortLabel: acpChoices(effort?.options).find((item) => item.value === selectedEffort)?.label,
+    selectedEffortSource: selectedEffort !== undefined ? 'client_report' : undefined,
+    ...(effort ? { effortOptions: acpChoices(effort.options) } : {}),
   };
 }
 export function parseCodexModels(value: unknown): CatalogModel[] {
@@ -96,6 +124,7 @@ export function parseClaudeModels(value: unknown): CatalogModel[] {
       ? [
           {
             value: item.value,
+            resolvedModel: text(item.resolvedModel),
             label: text(item.displayName) ?? item.value,
             description: text(item.description),
             ...(item.supportsEffort === false

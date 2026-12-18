@@ -43,8 +43,8 @@ def checked(result):
 
 
 def metadata(path):
-    # os.lstat == Path.stat(follow_symlinks=False) and works on Python 3.9
-    # hosts where Path.stat has no follow_symlinks parameter yet.
+    # os.lstat == Path.lstat() and works on Python 3.9 hosts where
+    # Path.stat has no follow_symlinks parameter and Path.lstat does not exist.
     st = os.lstat(path)
     encoded = os.fsencode(path)
     size = checked(LIBC.listxattr(encoded, None, 0, 0))

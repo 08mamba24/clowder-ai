@@ -1,10 +1,32 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
-import { scanAndPublishCodexImages } from '../src/domains/cats/services/agents/providers/codex-image-scanner.js';
-import { codexImageOriginEnvelope } from '../src/domains/cats/services/agents/providers/codex-native-image-origin.js';
+import type { RichMediaGalleryBlock } from '@cat-cafe/shared';
+import type { AgentAdapterLaunchPlan } from '@clowder-ai/agent-contract';
+import sharp from 'sharp';
+import { publishGeneratedImage } from '../src/domains/cats/services/agents/providers/generated-image-publication.js';
+import {
+  codexImageOriginEnvelope,
+  codexNativeImageOutputs,
+} from '../src/domains/collaborative-content/modification/media-publication/codex-native-image-origin.js';
+import { createAgentGeneratedImagePort } from '../src/domains/plugin/declared/agent-adapter/agent-generated-image-port.js';
+
+const plan = {
+  id: 'image-output',
+  action: 'openSession',
+  args: [],
+  cwd: 'workspace',
+  transport: 'stdio',
+  executable: {
+    source: 'packageNode',
+    command: 'fixture.mjs',
+    nativeInput: {
+      generatedImages: { directory: 'generated_images', provider: 'codex', tool: 'image_gen' },
+    },
+  },
+} satisfies AgentAdapterLaunchPlan;
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -12,13 +34,15 @@ afterEach(async () => {
 });
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), 'f309-native-image-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'f309-native-image-')));
   directories.push(root);
   const sessionId = 'native-session';
   const codexHome = join(root, 'codex');
   const session = join(codexHome, 'generated_images', sessionId);
   await mkdir(session, { recursive: true });
-  const generated = Buffer.from('native image output');
+  const generated = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#48705b' } })
+    .png()
+    .toBuffer();
   const sourcePath = join(session, 'exec-generated.png');
   await writeFile(sourcePath, generated);
   await writeFile(join(session, 'old-unpublished.png'), 'old native turn');
@@ -53,40 +77,73 @@ async function fixture() {
       nativeSource: origin,
     },
   );
-  return { options, origin, sourcePath };
+  return { options, origin, sourcePath, root };
 }
 
 test('the accepted native image output binds its producing child and excludes old session files', async () => {
   const f = await fixture();
-  const images = await scanAndPublishCodexImages({
-    ...f.options,
-    nativeSource: {
-      ...f.origin,
-      envelopes: f.origin.envelopes
-        .map((entry) => codexImageOriginEnvelope(entry.direction, entry.envelope))
-        .filter(Boolean),
-    },
-  });
+  const projected = {
+    ...f.origin,
+    envelopes: f.origin.envelopes
+      .map((entry) => codexImageOriginEnvelope(entry.direction, entry.envelope))
+      .filter(Boolean),
+  };
+  const images = codexNativeImageOutputs(projected, f.options.codexSessionId);
   assert.equal(images.length, 1, 'session discovery cannot attribute an old image to this child');
-  assert.deepEqual(Object.getOwnPropertyDescriptor(images[0]?.provenance, 'nativeOrigin')?.value, {
+  assert.deepEqual(images[0]?.origin, {
     provider: 'codex',
     invocationId: 'producing-child',
     sessionId: 'native-session',
     turnId: 'native-turn',
     itemId: 'exec-generated',
-    blobDigest: `sha256:${(await import('node:crypto')).createHash('sha256').update('native image output').digest('hex')}`,
+    blobDigest: `sha256:${(await import('node:crypto'))
+      .createHash('sha256')
+      .update(await readFile(f.sourcePath))
+      .digest('hex')}`,
   });
 });
 
-test('copied upload without a persisted message replays the same proven publication', async () => {
+test('signed publication verifies a managed artifact alias and replays the same proven upload', async () => {
   const f = await fixture();
-  const first = await scanAndPublishCodexImages(f.options);
-  const recovered = await scanAndPublishCodexImages(f.options);
-  assert.equal(first.length, 1);
-  assert.equal(recovered.length, 1, 'file existence is not a message publication receipt');
-  assert.equal(recovered[0]?.isNew, false);
-  assert.equal(recovered[0]?.publicationKey, first[0]?.publicationKey);
-  assert.deepEqual(recovered[0]?.richBlock, first[0]?.richBlock);
+  const root = join(f.root, 'managed');
+  await mkdir(root);
+  const alias = join(root, 'generated_images');
+  await symlink(
+    join(f.options.codexHome, 'generated_images'),
+    alias,
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  const [image] = codexNativeImageOutputs(f.origin, f.options.codexSessionId);
+  assert.ok(image);
+  const blocks: RichMediaGalleryBlock[] = [];
+  const publish = (sharedStateRoot?: string) =>
+    createAgentGeneratedImagePort(
+      { root, sharedStateRoot, plan },
+      image.origin.sessionId,
+      {
+        invocationId: image.origin.invocationId,
+        generatedImageUploadDir: f.options.uploadDir,
+        recordNativeGeneratedImage: (block) => blocks.push(block),
+      },
+      () => {},
+    )!;
+  const proof = {
+    path: join(alias, image.origin.sessionId, 'exec-generated.png'),
+    nativeSessionId: image.origin.sessionId,
+    turnId: image.origin.turnId,
+    itemId: image.origin.itemId,
+    digest: image.origin.blobDigest,
+  };
+  const signal = new AbortController().signal;
+  await assert.rejects(publish()(proof, signal));
+  await publish(f.root)(proof, signal);
+  assert.deepEqual(blocks, []);
+  await publish(f.options.codexHome)(proof, signal);
+  await publish(f.options.codexHome)(proof, signal);
+  assert.equal(blocks.length, 2);
+  assert.deepEqual(blocks[0], blocks[1]);
+  await writeFile(f.sourcePath, 'different image');
+  await assert.rejects(publish(f.options.codexHome)(proof, signal), /do not match their native generation/);
 });
 
 for (const variant of [
@@ -105,14 +162,32 @@ for (const variant of [
     if (variant === 'other-session') completion.envelope.params.threadId = 'other-session';
     if (variant === 'outbound-result') completion.direction = 'outbound';
     if (variant === 'failed-output') completion.envelope.params.item.status = 'failed';
-    assert.deepEqual(await scanAndPublishCodexImages(f.options), []);
+    assert.deepEqual(codexNativeImageOutputs(f.origin, f.options.codexSessionId), []);
   });
 }
 
-test('native output identity cannot authorize changed file bytes', async () => {
+test('a changed source between native verification and publication leaves no unproven upload', async () => {
   const f = await fixture();
-  await writeFile(f.sourcePath, 'different image');
-  assert.deepEqual(await scanAndPublishCodexImages(f.options), []);
+  const [output] = codexNativeImageOutputs(f.origin, 'native-session');
+  assert.ok(output);
+  const changed = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#be6d47' } })
+    .png()
+    .toBuffer();
+  await writeFile(f.sourcePath, changed);
+  await mkdir(f.options.uploadDir);
+  await assert.rejects(
+    publishGeneratedImage({
+      sourcePath: f.sourcePath,
+      mimeType: 'image/png',
+      publicationKey: 'native-verified-before-source-change',
+      provider: 'codex',
+      toolName: 'image_gen',
+      uploadDir: f.options.uploadDir,
+      nativeOrigin: output.origin,
+    }),
+    /do not match their native generation/,
+  );
+  assert.deepEqual(await readdir(f.options.uploadDir), []);
 });
 
 test('duplicate native completion is one publication, while conflicting path and digest cannot publish', async () => {
@@ -120,7 +195,7 @@ test('duplicate native completion is one publication, while conflicting path and
   const completion = f.origin.envelopes[2];
   assert.ok(completion);
   f.origin.envelopes.push(structuredClone(completion));
-  assert.equal((await scanAndPublishCodexImages(f.options)).length, 1);
+  assert.equal(codexNativeImageOutputs(f.origin, f.options.codexSessionId).length, 1);
   const conflict = structuredClone(completion);
   assert.ok(conflict.envelope.params?.item);
   conflict.envelope.params.item.savedPath = join(
@@ -129,7 +204,7 @@ test('duplicate native completion is one publication, while conflicting path and
   );
   f.origin.envelopes.push(conflict);
   assert.deepEqual(
-    await scanAndPublishCodexImages(f.options),
+    codexNativeImageOutputs(f.origin, f.options.codexSessionId),
     [],
     'conflicting native identity cannot silently pick a file',
   );

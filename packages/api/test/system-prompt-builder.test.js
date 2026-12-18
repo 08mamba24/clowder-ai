@@ -15,10 +15,12 @@ import { catRegistry } from '@cat-cafe/shared';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const REPO_ROOT_TEMPLATE = resolve(REPO_ROOT, 'cat-template.json');
 const CAT_TEMPLATE_PATH = REPO_ROOT_TEMPLATE;
-// Upstream #1754 adds 135 chars to the compiled Meta Method (2367 → 2502).
-// Carry that reviewed content delta into the fixed budget without adding headroom:
-// the full SOP fixture grows from 7249 to 7384 chars; the voice fixture from 7246 to 7381.
-const FULL_RUNTIME_PROMPT_CHAR_BUDGET = 7435;
+// 6500→6700→7050: gemini35 + gpt-pro roster growth.
+// →7450 (2026-11-03): main had already grown to 7134 after the roster-description intake (#6487),
+// plus ~265 for the L0 meta-method words altitude/range/depth/self-efficacy (#6529).
+// The fork's upstream #1754 meta-method delta (2367 → 2502) is inside this budget too:
+// the full SOP fixture reaches 7384 chars, the voice fixture 7381.
+const FULL_RUNTIME_PROMPT_CHAR_BUDGET = 7450;
 
 function assertWithinFullRuntimePromptBudget(prompt) {
   assert.ok(
@@ -35,11 +37,11 @@ describe('SystemPromptBuilder', () => {
   }
 
   async function withFreshRuntimeRegistry(run) {
-    const { loadCatConfig, toAllCatConfigs } = await import('../dist/config/cat-config-loader.js');
+    const { loadResolvedCatConfig, toAllCatConfigs } = await import('../dist/config/cat-config-loader.js');
     const originalConfigs = catRegistry.getAllConfigs();
     catRegistry.reset();
     try {
-      const runtimeConfigs = toAllCatConfigs(loadCatConfig(CAT_TEMPLATE_PATH));
+      const runtimeConfigs = toAllCatConfigs(loadResolvedCatConfig(process.env.CAT_TEMPLATE_PATH));
       for (const [id, config] of Object.entries(runtimeConfigs)) {
         catRegistry.register(id, config);
       }
@@ -519,103 +521,13 @@ describe('SystemPromptBuilder', () => {
     assert.ok(opencodeId.includes('出口一问'), 'OpenCode workflow should include exit check (出口一问)');
     assert.ok(opencodeId.includes('OMOC Sisyphus'), 'OpenCode workflow should keep golden-chinchilla governance');
     for (const prompt of [opusId, codexId, opencodeId, buildStaticIdentity('gemini25')]) {
-      assert.match(prompt, /常规 reviewer（缅因猫、Sonnet、kimi 或 gemini-argon；Argon 只审不写）/);
+      assert.match(prompt, /常规 reviewer（缅因猫、Sonnet、kimi、gemini-argon 或 gemini-carbon；Argon 只审不写）/);
     }
   });
 
   test('buildStaticIdentity is deterministic', async () => {
     const { buildStaticIdentity } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
     assert.equal(buildStaticIdentity('opus'), buildStaticIdentity('opus'));
-  });
-
-  // --- F203 Phase C Task 2: buildStaticIdentityPackOnly ---
-  // After L0 moves to native system role (--system-prompt-file / -c), the
-  // user-message systemPrompt must carry ONLY F129 pack blocks (per-invocation
-  // dynamic, external-project-specific) — never the non-pack identity/家规
-  // (now compression-immune in the native system prompt). This is the precise
-  // de-dup the operator asked for ("接通之后再删重复").
-
-  const PACK_FIXTURE = {
-    packName: 'test-pack',
-    masksBlock: 'PACK_MASKS_MARKER_§',
-    workflowsBlock: 'PACK_WORKFLOWS_MARKER_§',
-    guardrailBlock: 'PACK_GUARDRAIL_MARKER_§',
-    defaultsBlock: 'PACK_DEFAULTS_MARKER_§',
-    worldDriverSummary: 'PACK_WORLD_MARKER_§',
-    warnings: [],
-  };
-
-  test('buildStaticIdentityPackOnly returns empty for unknown cat', async () => {
-    const { buildStaticIdentityPackOnly } = await import(
-      '../dist/domains/cats/services/context/SystemPromptBuilder.js'
-    );
-    assert.equal(buildStaticIdentityPackOnly('unknown-cat', { packBlocks: PACK_FIXTURE }), '');
-  });
-
-  test('buildStaticIdentityPackOnly returns empty when no pack blocks', async () => {
-    const { buildStaticIdentityPackOnly } = await import(
-      '../dist/domains/cats/services/context/SystemPromptBuilder.js'
-    );
-    assert.equal(buildStaticIdentityPackOnly('opus'), '');
-    assert.equal(buildStaticIdentityPackOnly('opus', { packBlocks: null }), '');
-  });
-
-  test('buildStaticIdentityPackOnly contains all pack blocks, NO non-pack content', async () => {
-    const { buildStaticIdentity, buildStaticIdentityPackOnly } = await import(
-      '../dist/domains/cats/services/context/SystemPromptBuilder.js'
-    );
-    const full = buildStaticIdentity('opus', { packBlocks: PACK_FIXTURE, mcpAvailable: true });
-    const packOnly = buildStaticIdentityPackOnly('opus', { packBlocks: PACK_FIXTURE, mcpAvailable: true });
-
-    // sanity: the full identity DOES carry non-pack + pack
-    assert.ok(full.includes('布偶猫') && full.includes('## 协作') && full.includes('PACK_MASKS_MARKER_§'));
-
-    // pack-only: all 5 pack blocks present
-    for (const b of [
-      'PACK_MASKS_MARKER_§',
-      'PACK_WORKFLOWS_MARKER_§',
-      'PACK_GUARDRAIL_MARKER_§',
-      'PACK_DEFAULTS_MARKER_§',
-      'PACK_WORLD_MARKER_§',
-    ]) {
-      assert.ok(packOnly.includes(b), `pack-only must include ${b}`);
-    }
-    // pack-only: ZERO non-pack anchors (identity / A2A / roster / governance / MCP)
-    assert.ok(!packOnly.includes('布偶猫'), 'pack-only must NOT include identity display name');
-    assert.ok(!packOnly.includes('## 协作'), 'pack-only must NOT include A2A collaboration section');
-    assert.ok(!packOnly.includes('用自己的身份签名'), 'pack-only must NOT include governance digest');
-    assert.ok(!packOnly.includes('cat_cafe_search_evidence'), 'pack-only must NOT include MCP section');
-    assert.ok(!packOnly.includes('缅因猫'), 'pack-only must NOT include teammate roster');
-  });
-
-  test('buildStaticIdentityPackOnly orders blocks masks→workflows→guardrail→defaults→world', async () => {
-    const { buildStaticIdentityPackOnly } = await import(
-      '../dist/domains/cats/services/context/SystemPromptBuilder.js'
-    );
-    const p = buildStaticIdentityPackOnly('opus', { packBlocks: PACK_FIXTURE });
-    const order = [
-      'PACK_MASKS_MARKER_§',
-      'PACK_WORKFLOWS_MARKER_§',
-      'PACK_GUARDRAIL_MARKER_§',
-      'PACK_DEFAULTS_MARKER_§',
-      'PACK_WORLD_MARKER_§',
-    ].map((m) => p.indexOf(m));
-    assert.deepEqual(
-      order,
-      [...order].sort((a, b) => a - b),
-      'pack blocks must appear in fixed order',
-    );
-  });
-
-  test('buildStaticIdentityPackOnly skips null blocks (partial pack)', async () => {
-    const { buildStaticIdentityPackOnly } = await import(
-      '../dist/domains/cats/services/context/SystemPromptBuilder.js'
-    );
-    const partial = { ...PACK_FIXTURE, masksBlock: null, defaultsBlock: null, worldDriverSummary: null };
-    const p = buildStaticIdentityPackOnly('opus', { packBlocks: partial });
-    assert.ok(p.includes('PACK_WORKFLOWS_MARKER_§') && p.includes('PACK_GUARDRAIL_MARKER_§'));
-    assert.ok(!p.includes('PACK_MASKS_MARKER_§') && !p.includes('PACK_WORLD_MARKER_§'));
-    assert.ok(!p.includes('布偶猫'), 'still no non-pack');
   });
 
   test('buildStaticIdentity disambiguates duplicate display names in runtime multi-variant config', async () => {
@@ -765,7 +677,7 @@ describe('SystemPromptBuilder', () => {
     });
   });
 
-  test('buildStaticIdentity roster hydrates Fable from the dossier or uses the public fallback', async () => {
+  test('buildStaticIdentity roster hydrates Fable from the dossier or falls back to the template caution', async () => {
     await withFreshRuntimeRegistry(async () => {
       const { buildStaticIdentity } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
       const identity = buildStaticIdentity('codex');
@@ -780,7 +692,9 @@ describe('SystemPromptBuilder', () => {
       if (fablePronouns) {
         assert.ok(fableRow.includes(`宪宪（${fablePronouns}）`), 'roster must hydrate opted-in Fable pronouns');
       } else {
-        assert.match(fableRow, /新猫.*待校准/, 'public roster must keep the generic config fallback without a dossier');
+        // upstream retired the "new cat" placeholder from the public template (fable-5 caution is
+        // empty), so a dossier-less roster row must use the compact empty routing marker.
+        assert.ok(fableRow.endsWith('|—|'), 'public roster without a dossier uses the compact empty marker');
       }
     });
   });
@@ -832,9 +746,8 @@ describe('SystemPromptBuilder', () => {
       // Find the Sonnet row
       const sonnetRow = rosterSection.split('\n').find((line) => line.includes('Sonnet'));
       assert.ok(sonnetRow, 'Should have a Sonnet row');
-      // Sonnet has caution: null in config → should show "—", NOT "额度消耗大"
+      // null still masks the breed caution; Sonnet's own dossier may supply its routing note.
       assert.ok(!sonnetRow.includes('额度消耗大'), 'Sonnet should not inherit Opus cost caution');
-      assert.ok(sonnetRow.includes('—'), 'Sonnet caution should be "—"');
     } finally {
       catRegistry.reset();
       for (const [id, config] of Object.entries(originalConfigs)) {
@@ -1357,6 +1270,23 @@ describe('SystemPromptBuilder', () => {
     assert.doesNotMatch(ctx, /请.*hold_ball/);
   });
 
+  test('an owner ask without a mention is reported as mailbox delivery plus the decision funnel', async () => {
+    const { buildInvocationContext } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
+    const ctx = buildInvocationContext({
+      catId: 'codex',
+      mode: 'independent',
+      teammates: ['opus'],
+      mcpAvailable: true,
+      mentionRoutingFeedback: {
+        sourceTimestamp: Date.now(),
+        items: [{ targetCatId: 'codex', reason: 'owner_ask_unaddressed' }],
+      },
+    });
+    assert.match(ctx, /小信箱/);
+    assert.match(ctx, /决策漏斗/);
+    assert.doesNotMatch(ctx, /上次你提到了.*@codex/);
+  });
+
   test('buildInvocationContext does not contain static identity or MCP tools', async () => {
     const { buildInvocationContext } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
     const ctx = buildInvocationContext({
@@ -1430,73 +1360,22 @@ describe('SystemPromptBuilder', () => {
     assert.ok(!prompt.includes('## 你当前的 Reviewers'), 'Reviewer choice belongs to risk routing and dossier');
   });
 
-  // --- F042 Wave 3: Active participant hint tests ---
-
-  test('buildInvocationContext injects most-recently-active participant', async () => {
+  test('invocation builder never describes historical participant activity as recent speech', async () => {
     const { buildInvocationContext } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
     const ctx = buildInvocationContext({
       catId: 'codex',
       mode: 'serial',
-      chainIndex: 2,
+      chainIndex: 1,
       chainTotal: 2,
       teammates: ['opus'],
       mcpAvailable: false,
-      activeParticipants: [
-        { catId: 'opus', lastMessageAt: 2000, messageCount: 5 },
-        { catId: 'codex', lastMessageAt: 1000, messageCount: 3 },
-      ],
+      // Legacy callers may still carry this obsolete field; it has no prompt consumer.
+      activeParticipants: [{ catId: 'opus', lastMessageAt: Date.now() - 3 * 86400000, messageCount: 1 }],
     });
-    assert.match(ctx, /最近发言：布偶猫\(opus\)\n|最近发言：布偶猫\(opus\)$/, 'Should inject displayName(id) format');
-    assert.ok(!ctx.includes('最近发言：缅因猫(codex)'), 'Self (codex) should not appear as most recent speaker');
+    assert.doesNotMatch(ctx, /最近发言/);
   });
 
-  test('buildInvocationContext skips self in activity list', async () => {
-    const { buildInvocationContext } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const ctx = buildInvocationContext({
-      catId: 'opus',
-      mode: 'serial',
-      chainIndex: 1,
-      chainTotal: 2,
-      teammates: ['codex'],
-      mcpAvailable: false,
-      activeParticipants: [
-        { catId: 'opus', lastMessageAt: 3000, messageCount: 8 },
-        { catId: 'codex', lastMessageAt: 2000, messageCount: 4 },
-      ],
-    });
-    // opus is self and most-recent, should be skipped; codex is next
-    assert.match(ctx, /最近发言：缅因猫\(codex\)\n|最近发言：缅因猫\(codex\)$/, 'Should inject displayName(id) format');
-  });
-
-  test('buildInvocationContext omits hint when activeParticipants absent', async () => {
-    const { buildInvocationContext } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const ctx = buildInvocationContext({
-      catId: 'opus',
-      mode: 'independent',
-      teammates: [],
-      mcpAvailable: false,
-    });
-    assert.ok(!ctx.includes('最近发言'), 'Should not inject when no activeParticipants');
-  });
-
-  test('buildInvocationContext omits hint when only self has activity', async () => {
-    const { buildInvocationContext } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const ctx = buildInvocationContext({
-      catId: 'opus',
-      mode: 'serial',
-      chainIndex: 1,
-      chainTotal: 2,
-      teammates: ['codex'],
-      mcpAvailable: false,
-      activeParticipants: [
-        { catId: 'opus', lastMessageAt: 1000, messageCount: 1 },
-        { catId: 'codex', lastMessageAt: 0, messageCount: 0 },
-      ],
-    });
-    assert.ok(!ctx.includes('最近发言'), 'Should not inject when no non-self participant has activity');
-  });
-
-  test('buildSystemPrompt size with activeParticipants stays under full runtime prompt budget after Magic Words + runtime prompt growth', async () => {
+  test('buildSystemPrompt size with all runtime identity sections stays under full runtime prompt budget after Magic Words + runtime prompt growth', async () => {
     await withFreshRuntimeRegistry(async () => {
       const build = await getBuilder();
       const prompt = build({
@@ -1912,7 +1791,7 @@ describe('SystemPromptBuilder', () => {
     assert.ok(ctx.includes('F080'), 'Should contain feature ID');
   });
 
-  test('buildSystemPrompt with SOP hint stays within the full runtime prompt budget', async () => {
+  test('buildSystemPrompt size stays under full runtime prompt budget with SOP hint', async () => {
     const build = await getBuilder();
     const prompt = build({
       catId: 'opus',
@@ -1958,7 +1837,7 @@ describe('SystemPromptBuilder', () => {
     assert.ok(!ctx.includes('Voice Mode ON'), 'Should not include voice mode header');
   });
 
-  test('buildSystemPrompt with voice mode and SOP hint stays within the full runtime prompt budget', async () => {
+  test('buildSystemPrompt size stays under full runtime prompt budget with voice mode + SOP hint', async () => {
     const build = await getBuilder();
     const prompt = build({
       catId: 'opus',
@@ -2071,124 +1950,6 @@ describe('SystemPromptBuilder', () => {
     assert.ok(codexId.includes('进度说明无需 @ 或唤醒队友'));
     assert.ok(!codexId.includes('只发状态迁移消息'));
     assert.ok(codexId.includes('serial/handoff 场景且需要对方行动 → @ 对应猫'));
-  });
-
-  // ─── F129 Pack Block Injection ──────────────────────────────────────
-
-  test('F129: buildStaticIdentity injects all pack blocks', async () => {
-    const { buildStaticIdentity } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const prompt = buildStaticIdentity('opus', {
-      mcpAvailable: false,
-      packBlocks: {
-        packName: 'test-pack',
-        guardrailBlock: '## [Pack: test-pack] 硬约束\n- Never trade without risk disclosure',
-        defaultsBlock: '## [Pack: test-pack] 默认行为\n- Use formal financial terminology',
-        masksBlock: '## [Pack: test-pack] 角色叠加\n- Role: Quantitative Analyst',
-        workflowsBlock: '## [Pack: test-pack] 工作流\n- Trigger: /research',
-        worldDriverSummary: '## [Pack: test-pack] 世界引擎（只读摘要）\nResolver: hybrid',
-      },
-    });
-
-    assert.ok(prompt.includes('硬约束'), 'Should inject guardrail block');
-    assert.ok(prompt.includes('默认行为'), 'Should inject defaults block');
-    assert.ok(prompt.includes('角色叠加'), 'Should inject masks block');
-    assert.ok(prompt.includes('工作流'), 'Should inject workflows block');
-    assert.ok(prompt.includes('世界引擎'), 'Should inject world driver summary');
-  });
-
-  test('F129: pack masks appear after identity, before governance', async () => {
-    const { buildStaticIdentity } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const prompt = buildStaticIdentity('opus', {
-      packBlocks: {
-        packName: 'test-pack',
-        masksBlock: '## PACK_MASK_MARKER',
-        guardrailBlock: '## PACK_GUARD_MARKER',
-        defaultsBlock: null,
-        workflowsBlock: null,
-        worldDriverSummary: null,
-      },
-    });
-
-    const maskPos = prompt.indexOf('PACK_MASK_MARKER');
-    const guardPos = prompt.indexOf('PACK_GUARD_MARKER');
-    const identityPos = prompt.indexOf('布偶猫');
-
-    assert.ok(maskPos > identityPos, 'Masks should appear after identity');
-    assert.ok(guardPos > maskPos, 'Guardrails should appear after masks');
-  });
-
-  test('F129: pack guardrails appear after core governance', async () => {
-    const { buildStaticIdentity } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const prompt = buildStaticIdentity('opus', {
-      packBlocks: {
-        packName: 'test-pack',
-        guardrailBlock: '## PACK_GUARD_MARKER',
-        defaultsBlock: '## PACK_DEFAULT_MARKER',
-        masksBlock: null,
-        workflowsBlock: null,
-        worldDriverSummary: null,
-      },
-    });
-
-    const guardPos = prompt.indexOf('PACK_GUARD_MARKER');
-    const defaultPos = prompt.indexOf('PACK_DEFAULT_MARKER');
-    // Core governance (L0 家规) must come before pack guardrails
-    const coreGovPos = prompt.indexOf('家规');
-
-    assert.ok(coreGovPos > -1, 'Core governance (家规) should exist in prompt');
-    assert.ok(guardPos > coreGovPos, 'Pack guardrails must come AFTER core governance (KD-9)');
-    assert.ok(defaultPos > guardPos, 'Pack defaults must come after pack guardrails');
-  });
-
-  test('F129: buildSystemPrompt passes packBlocks through', async () => {
-    const { buildSystemPrompt } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const prompt = buildSystemPrompt({
-      catId: 'opus',
-      mode: 'independent',
-      teammates: [],
-      mcpAvailable: false,
-      packBlocks: {
-        packName: 'quant-cats',
-        guardrailBlock: '## [Pack: quant-cats] 硬约束\n- Risk disclosure required',
-        defaultsBlock: '## [Pack: quant-cats] 默认行为\n- Financial terminology',
-        masksBlock: '## [Pack: quant-cats] 角色叠加\n- Quantitative Analyst',
-        workflowsBlock: null,
-        worldDriverSummary: null,
-      },
-    });
-
-    assert.ok(prompt.includes('硬约束'), 'buildSystemPrompt should include guardrail block');
-    assert.ok(prompt.includes('角色叠加'), 'buildSystemPrompt should include masks block');
-    assert.ok(prompt.includes('默认行为'), 'buildSystemPrompt should include defaults block');
-  });
-
-  test('F129: null/undefined packBlocks produce no pack sections', async () => {
-    const { buildStaticIdentity } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const withNull = buildStaticIdentity('opus', { packBlocks: null });
-    const withUndef = buildStaticIdentity('opus', {});
-
-    assert.ok(!withNull.includes('角色叠加'), 'null packBlocks should not inject masks');
-    assert.ok(!withNull.includes('硬约束'), 'null packBlocks should not inject guardrails');
-    assert.ok(!withUndef.includes('角色叠加'), 'undefined packBlocks should not inject masks');
-    assert.ok(!withUndef.includes('硬约束'), 'undefined packBlocks should not inject guardrails');
-  });
-
-  test('F129: partial packBlocks only inject present fields', async () => {
-    const { buildStaticIdentity } = await import('../dist/domains/cats/services/context/SystemPromptBuilder.js');
-    const prompt = buildStaticIdentity('opus', {
-      packBlocks: {
-        packName: 'partial-pack',
-        guardrailBlock: '## ONLY_GUARDRAILS_HERE',
-        defaultsBlock: null,
-        masksBlock: null,
-        workflowsBlock: null,
-        worldDriverSummary: null,
-      },
-    });
-
-    assert.ok(prompt.includes('ONLY_GUARDRAILS_HERE'), 'Should inject the one present block');
-    assert.ok(!prompt.includes('角色叠加'), 'Should not inject null masks');
-    assert.ok(!prompt.includes('默认行为'), 'Should not inject null defaults');
   });
 
   // ── Drift guard: magic words in shared-rules.md ↔ GOVERNANCE_L0_DIGEST ──
@@ -2350,7 +2111,8 @@ describe('SystemPromptBuilder', () => {
       },
     });
     // Verify whitelist mentions from the岗位 section
-    assert.ok(result.includes('graph_resolve'), 'whitelist should include graph_resolve');
+    assert.ok(result.includes('search_evidence'), 'whitelist should include the find entry');
+    assert.equal(result.includes('graph_resolve'), false, 'whitelist no longer lists the retired graph tool');
     assert.ok(result.includes('feat_index'), 'whitelist should include feat_index');
     assert.ok(result.includes('teleport'), 'whitelist should include teleport');
     // Verify escalation protocol is mentioned

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, expect, it } from 'vitest';
 import { createArtifactReviewSurface } from '../artifact-review-surface';
 import { useF307ExperienceWorkbenchStore } from '../experience-workbench-store';
@@ -41,14 +42,12 @@ it('atomically removes unpinned tabs without following Artifact return edges int
     ...createInitialWorkbenchState([file, browser, review]),
     activeSurfaceId: review.id,
     pinnedSurfaceIds: [file.id],
-    sidecar: returnSurface,
     split: { primarySurfaceId: file.id, secondarySurfaceId: review.id },
   };
   const closed = reduceWorkbench(state, closeAll);
   expect(closed.surfaces).toEqual([file]);
   expect(closed.activeSurfaceId).toBe(file.id);
   expect(closed.pinnedSurfaceIds).toEqual([file.id]);
-  expect(closed.sidecar).toBe(returnSurface);
   expect(closed.split).toBeNull();
   expect(closed.recentlyClosed).toEqual([browser, review]);
   expect(closed).not.toHaveProperty('ownerRecords');

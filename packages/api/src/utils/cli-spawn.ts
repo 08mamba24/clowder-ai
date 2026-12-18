@@ -8,9 +8,9 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { deploymentDefaults } from '@cat-cafe/shared';
-import type { Span } from '@opentelemetry/api';
-import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { SpanStatusCode } from '@opentelemetry/api';
 import { createModuleLogger } from '../infrastructure/logger.js';
 import { registerLivenessProbe, unregisterLivenessProbe } from '../infrastructure/telemetry/instruments.js';
 import { emitOtelLog } from '../infrastructure/telemetry/otel-logger.js';
@@ -32,22 +32,26 @@ import {
 import {
   CLI_EXECUTION_ID_ENV,
   CLI_EXECUTION_OWNER_BINDING_ENV,
+  CLI_PROCESS_SNAPSHOT_TIMEOUT_MS,
   cliExecutionOwnerRefFromEnvironment,
 } from './cli-process-ownership.js';
 import { invalidateCliCommand } from './cli-resolve.js';
 import { resolveWindowsSpawnPlan } from './cli-spawn-win.js';
 import { buildUnixSupervisedSpawnPlan } from './cli-supervised-process.js';
 import { prepareGuardedZshDirectory } from './guarded-zsh-directory.js';
+import { startCliSessionSpan } from './native-cli/cli-session-span.js';
 import { registerProcessActivity } from './process-activity-registry.js';
 
 export { resolveCliSupervisorNodeArgs } from './cli-supervised-process.js';
 
+import { sanitizeChildNodeOptions } from './child-env/child-node-environment.js';
 import type { ChildProcessLike, CliSpawnOptions, SpawnFn } from './cli-types.js';
 import { isParseError, parseNDJSON } from './ndjson-parser.js';
 import { ProcessLivenessProbe } from './ProcessLivenessProbe.js';
 import { RUNTIME_ONLY_LIFECYCLE_ENV_KEYS } from './runtime-only-env.js';
 import { sanitizeCliStderr } from './sanitize-cli-stderr.js';
 import { createStderrTail } from './stderr-tail.js';
+import { type WindowsProviderHost, windowsProviderHostScopeFor } from './windows-provider-host.js';
 
 const log = createModuleLogger('cli-spawn');
 
@@ -226,6 +230,12 @@ function isStallAutoKillWarning(
 /** Grace period between SIGTERM and SIGKILL */
 export const KILL_GRACE_MS = 3_000;
 
+// The Unix child is a supervisor, whose TERM→KILL sequence includes bounded
+// ownership scans before signalling and after root exit. A 500ms head start
+// covers neither scan latency nor tree settlement. Reserve six snapshot budgets
+// for that cleanup before escalating against the supervisor itself.
+const SUPERVISED_KILL_GRACE_MS = KILL_GRACE_MS + 6 * CLI_PROCESS_SNAPSHOT_TIMEOUT_MS;
+
 /** Codex gets a short cooperative interrupt window before the existing terminate path. */
 export const INTERRUPT_GRACE_MS = 2_000;
 
@@ -265,6 +275,7 @@ const ENV_VARS_TO_STRIP: ReadonlySet<string> = new Set([
   // Legacy F296 process-scoped bearer. Session hooks authenticate with the
   // invocation-bound callback pair; never leak a stale operator token to any child.
   'CAT_CAFE_HOOK_TOKEN',
+  'CAT_CAFE_OPENCODE_DATA_HOME', // Only the OpenCode grant projects this as child XDG_DATA_HOME.
   // Jev is an API-owned selector. Neither credentials nor its private page
   // configuration may be delegated through ambient or overridden child env.
   'TYPESAFE_API_KEY',
@@ -284,6 +295,12 @@ export interface CliPlainTextResult {
   signal: NodeJS.Signals | null;
   command: string;
 }
+
+export {
+  childProcessEnvironment,
+  sanitizeChildExecArgv,
+  sanitizeChildNodeOptions,
+} from './child-env/child-node-environment.js';
 
 function terminationStageForSignal(signal: NodeJS.Signals | undefined): CliTimeoutTerminalContext['finalStage'] {
   if (signal === 'SIGINT') return 'interrupt';
@@ -306,12 +323,10 @@ export function buildCliTimeoutTelemetryAttributes(terminal: CliTimeoutTerminalC
   } as const;
 }
 
-async function waitForIteratorUntil<T>(
-  pending: Promise<IteratorResult<T>>,
-  deadlineMs: number,
-): Promise<IteratorResult<T> | undefined> {
+async function waitUntil<T>(pending: Promise<T>, deadlineMs: number): Promise<T | undefined> {
   const remainingMs = deadlineMs - Date.now();
-  if (remainingMs <= 0) return undefined;
+  // Observe a pending rejection even when the deadline has already elapsed.
+  if (remainingMs <= 0) return Promise.race([undefined, pending]);
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -335,6 +350,11 @@ export function buildChildEnv(
   if (options.inheritParentEnv !== false) {
     for (const [key, value] of Object.entries(process.env)) {
       if (ENV_VARS_TO_STRIP.has(key)) continue;
+      if (key === 'NODE_OPTIONS') {
+        const sanitized = sanitizeChildNodeOptions(value);
+        if (sanitized !== undefined) merged[key] = sanitized;
+        continue;
+      }
       merged[key] = value;
     }
   }
@@ -351,6 +371,12 @@ export function buildChildEnv(
         delete merged[key];
         continue;
       }
+      if (key === 'NODE_OPTIONS') {
+        const sanitized = sanitizeChildNodeOptions(value);
+        if (sanitized === undefined) delete merged[key];
+        else merged[key] = sanitized;
+        continue;
+      }
       merged[key] = value;
     }
   }
@@ -364,16 +390,6 @@ export function buildChildEnv(
     delete merged.CAT_CAFE_CALLBACK_TOKEN;
   }
   return withVerdictGhGuardEnv(merged, overrides);
-}
-
-export function buildCliSpawnEnv(
-  options: Pick<CliSpawnOptions, 'env' | 'bindExecutionOwner' | 'cwd' | 'inheritParentEnv'>,
-) {
-  return buildChildEnv(options.env, {
-    bindExecutionOwner: options.bindExecutionOwner !== false,
-    workingDirectory: options.cwd,
-    inheritParentEnv: options.inheritParentEnv,
-  });
 }
 
 /**
@@ -411,16 +427,40 @@ export async function* spawnCli(
     '[cli-spawn] Spawning CLI process',
   );
 
-  const childEnv = buildCliSpawnEnv(options);
-  const child = doSpawn(options.command, options.args, {
-    cwd: options.cwd,
-    env: childEnv,
-    // Incident 2026-05-29 (cross-thread-context-contamination): when stdinInput is
-    // provided, open stdin as a pipe so the prompt can be streamed off the command
-    // line. Otherwise keep 'ignore' (unchanged for providers not using stdin).
-    stdio: [options.stdinInput != null || options.onStdinReady ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  const childEnv = buildChildEnv(options.env, {
     bindExecutionOwner: options.bindExecutionOwner !== false,
+    workingDirectory: options.cwd,
+    inheritParentEnv: options.inheritParentEnv,
   });
+  // Incident 2026-05-29 (cross-thread-context-contamination): when stdinInput is
+  // provided, open stdin as a pipe so the prompt can be streamed off the command
+  // line. Otherwise keep 'ignore' (unchanged for providers not using stdin).
+  const stdin = options.stdinInput != null || options.onStdinReady ? 'pipe' : 'ignore';
+  // #1838: inside its execution's host scope, a Windows provider starts in a linked host whose own
+  // kernel job owns the whole tree. Same spawn plan as defaultSpawn; only the parent changes.
+  const hostScope = !deps?.spawnFn && IS_WINDOWS ? windowsProviderHostScopeFor(options.invocationId) : undefined;
+  const windowsHost = hostScope ? await hostScope.take() : undefined;
+  try {
+    if (options.assertLaunchCurrent) {
+      await options.assertLaunchCurrent();
+      options.signal?.throwIfAborted();
+    }
+  } catch (error) {
+    if (windowsHost) await windowsHost.close();
+    throw error;
+  }
+  const child = windowsHost
+    ? launchInWindowsHost(windowsHost, options.command, options.args, {
+        cwd: options.cwd,
+        env: childEnv,
+        stdin,
+      })
+    : doSpawn(options.command, options.args, {
+        cwd: options.cwd,
+        env: childEnv,
+        stdio: [stdin, 'pipe', 'pipe'],
+        bindExecutionOwner: options.bindExecutionOwner !== false,
+      });
   if (options.bindExecutionOwner !== false) {
     const executionOwner = cliExecutionOwnerRefFromEnvironment({
       ...childEnv,
@@ -465,25 +505,13 @@ export async function* spawnCli(
 
   log.debug({ pid: child.pid, command: options.command }, 'CLI process spawned');
 
-  // F153 Phase B: Create CLI session child span under invocation span
-  let cliSpan: Span | undefined;
-  if (options.parentSpan) {
-    const tracer = trace.getTracer('cat-cafe-api');
-    const parentCtx = trace.setSpan(context.active(), options.parentSpan);
-    cliSpan = tracer.startSpan(
-      'cat_cafe.cli_session',
-      {
-        attributes: {
-          'cli.command': options.command,
-          'cli.arg_count': options.args.length,
-          ...(child.pid ? { 'cli.pid': child.pid } : {}),
-          ...(options.invocationId ? { invocationId: options.invocationId } : {}),
-          ...(options.cliSessionId ? { sessionId: options.cliSessionId } : {}),
-        },
-      },
-      parentCtx,
-    );
-  }
+  const cliSpan = startCliSessionSpan(options.parentSpan, {
+    command: options.command,
+    argCount: options.args.length,
+    pid: child.pid,
+    invocationId: options.invocationId,
+    sessionId: options.cliSessionId,
+  });
 
   // Buffer stderr for error reporting (handler attached after resetTimeout is defined).
   // F319: bounded to a tail — trace-level provider logging can emit megabytes per turn,
@@ -491,6 +519,7 @@ export async function* spawnCli(
   const stderrTail = createStderrTail({
     maxChars: STDERR_BUFFER_MAX_CHARS,
     ...(options.onStderrLine ? { onLine: options.onStderrLine } : {}),
+    ...(options.retainStderrLine ? { retainLine: options.retainStderrLine } : {}),
   });
   const appendStderr = (text: string): void => stderrTail.append(text);
   const flushStderrLineCarry = (): void => stderrTail.flush();
@@ -543,12 +572,15 @@ export async function* spawnCli(
   let processAliveAtTimeout = false;
   let timeoutObservedSilenceMs: number | undefined;
   let terminalCause: 'response_timeout' | 'stall_timeout' | 'abort' | 'cleanup' | undefined;
+  let semanticDrainDeadline: number | undefined;
   const terminationController = new CliTerminationController({
     child,
     isChildExited: () => childExited,
     graces: {
       interruptMs: deps?.terminationGraces?.interruptMs ?? INTERRUPT_GRACE_MS,
-      terminateMs: deps?.terminationGraces?.terminateMs ?? KILL_GRACE_MS,
+      terminateMs:
+        deps?.terminationGraces?.terminateMs ??
+        (!IS_WINDOWS && !deps?.spawnFn ? SUPERVISED_KILL_GRACE_MS : KILL_GRACE_MS),
     },
     onTransition: ({ signal, stage, state, sequence }) => {
       const attributes = {
@@ -617,7 +649,7 @@ export async function* spawnCli(
     observedSilenceDurationMs: number,
     mode: CliTerminationMode,
   ): boolean {
-    if (timedOut || killed || childExited) return false;
+    if (timedOut || killed || childExited || semanticDrainDeadline !== undefined) return false;
     terminalCause = kind;
     timedOut = true;
     stallKilled = kind === 'stall_timeout';
@@ -724,14 +756,11 @@ export async function* spawnCli(
     }
   }
 
-  const withStreamContext = (
-    warning: import('./ProcessLivenessProbe.js').LivenessWarningEvent,
-  ): import('./ProcessLivenessProbe.js').LivenessWarningEvent => ({
-    ...warning,
-    firstEventAt,
-    lastEventAt,
-    lastEventType,
-  });
+  const withStreamContext = (warning: import('./ProcessLivenessProbe.js').LivenessWarningEvent) => {
+    const event = { ...warning, firstEventAt, lastEventAt, lastEventType };
+    options.onLivenessWarning?.(event);
+    return event;
+  };
 
   let timeoutTerminalContext: CliTimeoutTerminalContext | undefined;
   let terminationStreamDrainDeadline: number | undefined;
@@ -747,7 +776,23 @@ export async function* spawnCli(
     finalStage: terminationController.getFinalStage(),
   });
 
+  const semanticSignal = options.outputMode === 'plainText' ? undefined : options.semanticCompletionSignal;
+  let onSemanticCompletion: (() => void) | undefined;
+  const semanticRace =
+    semanticSignal &&
+    new Promise<{ source: 'semantic' }>((resolve) => {
+      onSemanticCompletion = () => {
+        if (killed) return;
+        semanticDrainDeadline = Date.now() + SEMANTIC_COMPLETION_GRACE_MS;
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        resolve({ source: 'semantic' });
+      };
+      if (semanticSignal.aborted) onSemanticCompletion();
+      else semanticSignal.addEventListener('abort', onSemanticCompletion, { once: true });
+    });
+
   let streamCompleted = false;
+  let reportedTurnFailure = false;
   try {
     if (!stdoutDrain) {
       throw new Error(`CLI process ${options.command} has no stdout`);
@@ -801,7 +846,7 @@ export async function* spawnCli(
 
         if (raceResult.source === 'termination') {
           terminationStreamDrainDeadline ??= Date.now() + TERMINATION_STDIO_DRAIN_GRACE_MS;
-          const drained = await waitForIteratorUntil(pendingNext, terminationStreamDrainDeadline);
+          const drained = await waitUntil(pendingNext, terminationStreamDrainDeadline);
           if (!drained) break;
           raceResult = { source: 'stdout', result: drained };
         }
@@ -848,8 +893,8 @@ export async function* spawnCli(
       for (;;) {
         if (spawnError) throw spawnError;
 
-        // F118: Drain probe warnings and check for dead process
-        if (probe && terminationStreamDrainDeadline === undefined) {
+        // F118: Drain probe warnings until a terminal drain owns the wait.
+        if (probe && terminationStreamDrainDeadline === undefined && semanticDrainDeadline === undefined) {
           for (const warning of probe.drainWarnings()) {
             yield withStreamContext(warning);
             // #774: Mark for deferred kill — don't kill here (recovery NDJSON may be pending)
@@ -857,44 +902,54 @@ export async function* spawnCli(
               pendingStallKill = warning;
             }
           }
-          if (probe.getState() === 'dead') {
+          if (semanticDrainDeadline === undefined && probe.getState() === 'dead') {
             killChild('terminate-first', 'cleanup');
             break;
           }
         }
 
-        // Race NDJSON event vs probe poll interval
+        // A semantic wake keeps the same pending read alive for the bounded tail.
         let raceTimer: ReturnType<typeof setTimeout> | undefined;
-        const ndjsonRace = pendingNext.then((result) => ({ source: 'ndjson' as const, result }));
-        let raceResult = probe
-          ? await Promise.race([
-              ndjsonRace,
-              terminationCommittedRace,
-              new Promise<{ source: 'probe' }>((resolve) => {
-                const pollMs = Math.min(probe.config.sampleIntervalMs, livenessWarningDrainIntervalMs);
-                raceTimer = setTimeout(() => resolve({ source: 'probe' }), pollMs);
-              }),
-            ])
-          : await Promise.race([ndjsonRace, terminationCommittedRace]);
+        const activeProbe = semanticDrainDeadline === undefined ? probe : undefined;
+        const nextEvent = Promise.race([
+          pendingNext.then((result) => ({ source: 'ndjson' as const, result })),
+          terminationCommittedRace,
+          ...(semanticRace && semanticDrainDeadline === undefined ? [semanticRace] : []),
+          ...(activeProbe
+            ? [
+                new Promise<{ source: 'probe' }>((resolve) => {
+                  const pollMs = Math.min(activeProbe.config.sampleIntervalMs, livenessWarningDrainIntervalMs);
+                  raceTimer = setTimeout(() => resolve({ source: 'probe' }), pollMs);
+                }),
+              ]
+            : []),
+        ]);
+        let raceResult =
+          semanticDrainDeadline !== undefined && terminationStreamDrainDeadline === undefined
+            ? await waitUntil(nextEvent, semanticDrainDeadline)
+            : await nextEvent;
         if (raceTimer !== undefined) clearTimeout(raceTimer);
+        if (!raceResult) break;
+        if (raceResult.source === 'semantic') continue;
 
         if (raceResult.source === 'termination') {
           terminationStreamDrainDeadline ??= Date.now() + TERMINATION_STDIO_DRAIN_GRACE_MS;
-          const drained = await waitForIteratorUntil(pendingNext, terminationStreamDrainDeadline);
+          const drained = await waitUntil(pendingNext, terminationStreamDrainDeadline);
           if (!drained) break;
           raceResult = { source: 'ndjson', result: drained };
         }
 
         if (raceResult.source === 'probe') {
-          // No NDJSON arrived — if stall-kill is pending, execute it now
-          if (pendingStallKill) {
+          // No NDJSON arrived. Exit only if the pending stall actually commits.
+          if (
+            pendingStallKill &&
             commitTimeout(
               'stall_timeout',
               pendingStallKill.silenceDurationMs,
               options.livenessProbe?.stallTerminationMode ?? 'terminate-first',
-            );
+            )
+          )
             break;
-          }
           continue;
         }
 
@@ -913,7 +968,7 @@ export async function* spawnCli(
         }
         // Reset timeout only after a valid NDJSON event.
         // Invalid chatter should not keep a stuck invocation alive forever.
-        if (terminationStreamDrainDeadline === undefined) {
+        if (terminationStreamDrainDeadline === undefined && semanticDrainDeadline === undefined) {
           resetTimeout();
           if (probe) probe.notifyActivity();
         }
@@ -941,7 +996,7 @@ export async function* spawnCli(
       }
     }
 
-    if (probe) {
+    if (probe && semanticDrainDeadline === undefined) {
       await probe.flushPendingWarnings();
       for (const warning of probe.drainWarnings()) {
         yield withStreamContext(warning);
@@ -958,31 +1013,33 @@ export async function* spawnCli(
     // Check for spawn error that arrived during/after iteration
     if (spawnError) throw spawnError;
 
-    // Issue #116: If provider signaled semantic completion, give a short grace period
-    // instead of blocking on full exit. Process gets SEMANTIC_COMPLETION_GRACE_MS to
-    // exit naturally; if it doesn't, killChild() in finally will clean up.
-    const semanticDone = options.semanticCompletionSignal?.aborted === true;
+    if (!killed && !options.semanticCompletionSignal?.aborted) {
+      // EOF can arrive before either process exit or the provider's signal.
+      await Promise.race([
+        closePromise,
+        exitDrainComplete,
+        terminationCommittedRace,
+        ...(semanticRace ? [semanticRace] : []),
+      ]);
+    }
 
-    if (!semanticDone) {
-      if (killed) {
-        // A timeout/abort must not depend forever on a broken wrapper closing stdout.
-        // Wait through the bounded signal sequence, then allow one final short stdio drain.
-        await Promise.race([closePromise, terminationController.waitForCompletion()]);
-        if (!childClosed) {
-          const drainDeadline = terminationStreamDrainDeadline ?? Date.now() + TERMINATION_STDIO_DRAIN_GRACE_MS;
-          const remainingDrainMs = drainDeadline - Date.now();
-          if (remainingDrainMs > 0) {
-            await Promise.race([closePromise, new Promise<void>((resolve) => setTimeout(resolve, remainingDrainMs))]);
-          }
-        }
-      } else {
-        // Healthy completion still waits for close so trailing stderr is not truncated.
-        await Promise.race([closePromise, exitDrainComplete]);
+    const semanticDone = options.semanticCompletionSignal?.aborted === true;
+    if (semanticDone && !killed && !childClosed) {
+      // stdout EOF can arrive before exit or trailing stderr. Use the time left
+      // in the same semantic window, then request cleanup of a lingering child.
+      await waitUntil(
+        Promise.race([closePromise, terminationCommittedRace]),
+        semanticDrainDeadline ?? Date.now() + SEMANTIC_COMPLETION_GRACE_MS,
+      );
+      killChild();
+    }
+
+    if (killed) {
+      // Wait through the bounded signal sequence, then allow one final short stdio drain.
+      await Promise.race([closePromise, terminationController.waitForCompletion()]);
+      if (!childClosed) {
+        await waitUntil(closePromise, terminationStreamDrainDeadline ?? Date.now() + TERMINATION_STDIO_DRAIN_GRACE_MS);
       }
-    } else if (!childClosed) {
-      // Grace period: give the process time to exit naturally before force-killing.
-      // If it exits within grace, great; if not, killChild() in finally will clean up.
-      await Promise.race([closePromise, new Promise<void>((r) => setTimeout(r, SEMANTIC_COMPLETION_GRACE_MS).unref())]);
     }
 
     // F212 AC-A7 / OQ-2 (砚砚 review BLOCKED P1-1): successful exit stderr also gated by
@@ -1031,16 +1088,30 @@ export async function* spawnCli(
     // outranks a prior `turn.completed`. Sticky abort only fires when we saw NO
     // turn-level terminal at all (cell 3).
     const finalSemanticDone = localFinalTerminal === 'completed' || (localFinalTerminal === null && semanticDone);
-    // Yield error on abnormal exit (only if WE didn't kill it AND semantic completion
-    // did not truly land). Covers non-zero exitCode + external signal kills.
-    // Windows libuv-crash quirk: exit code 3221226505 (0xC0000409 STATUS_STACK_BUFFER_OVERRUN)
-    // is a libuv assertion crash on MCP subprocess shutdown. Use the same unified
-    // predicate for the tie-break so cell 2 (multi-turn failure) still surfaces.
-    const isWindowsLibuvCrash = process.platform === 'win32' && exitCode === 3221226505 && finalSemanticDone;
-    if (!finalSemanticDone && !killed && !isWindowsLibuvCrash && (exitCode !== 0 || exitSignal !== null)) {
+    const abnormalExit = !killed && (exitCode !== 0 || exitSignal !== null);
+    // A late failure is real even when the process exits cleanly or cleanup
+    // supplies the exit signal. A committed timeout or cancel keeps its own verdict.
+    const lateTurnFailure =
+      semanticDrainDeadline !== undefined && localFinalTerminal === 'failed' && terminalCause !== 'abort' && !timedOut;
+    if (!finalSemanticDone && (abnormalExit || lateTurnFailure)) {
+      reportedTurnFailure = !abnormalExit;
       // F212 AC-A1 + AC-A8: build structured diagnostics from BOTH stderr and stream error events.
       // Stream errors (NDJSON `{type:"error"}`) often carry the real semantic (Codex code 1 case).
       const rawText = [...streamErrorTexts, stderrTail.value].filter(Boolean).join('\n');
+      const kimiResume = options.kimiResumeDiagnostic;
+      const kimiSessionUpdated =
+        kimiResume &&
+        abnormalExit &&
+        exitCode === 1 &&
+        exitSignal === null &&
+        stripVTControlCharacters(stderrTail.value)
+          .split(/\r?\n/)
+          .some(
+            (line) =>
+              line.trim().toLowerCase() ===
+              `error: failed to run prompt: session "${kimiResume.nativeSessionId.toLowerCase()}" was updated by another client; reload it before continuing`,
+          );
+      if (kimiSessionUpdated) kimiResume.report('kimi_session_updated');
       // F212 Phase F (AC-F4/F5): pass stderrEmpty so buildCliDiagnostics can pick the
       // honest unknown-fallback hint (empty → "no stderr produced" vs non-empty → env-summary).
       const stderrTrimLen = stderrTail.value.trim().length;
@@ -1064,27 +1135,28 @@ export async function* spawnCli(
       // P1-1 (砚砚 R1): use options.diagnosticLogger when provided so AC-F6 tests can
       // assert the actual log payload — production omits and falls back to module log.
       const diagLog = options.diagnosticLogger ?? log;
+      const exitDiagnostic = buildCliExitDiagnostic({
+        ...(options.invocationId ? { invocationId: options.invocationId } : {}),
+        command: options.command,
+        exitCode,
+        signal: exitSignal,
+        ...(cliDiagnostics.reasonCode ? { reasonCode: cliDiagnostics.reasonCode } : {}),
+        stderrLength: stderrTrimLen,
+        streamErrorCount: streamErrorTexts.length,
+        // P1-2 (砚砚 R1): cwd dropped entirely. sanitizeCliStderr only covers HOME /
+        // userprofile / C:\Users / /tmp — non-HOME server installs (/srv, /workspace,
+        // /var/lib, D:\work) would leak raw absolute paths. Per 砚砚 directive "无法证明
+        // 安全就 omit" — the diagnostic value of cwd is redundant with `command` (binary
+        // path already conveys install context) and invocationId (lookup via thread metadata).
+      });
       diagLog.error(
-        buildCliExitDiagnostic({
-          ...(options.invocationId ? { invocationId: options.invocationId } : {}),
-          command: options.command,
-          exitCode,
-          signal: exitSignal,
-          ...(cliDiagnostics.reasonCode ? { reasonCode: cliDiagnostics.reasonCode } : {}),
-          stderrLength: stderrTrimLen,
-          streamErrorCount: streamErrorTexts.length,
-          // P1-2 (砚砚 R1): cwd dropped entirely. sanitizeCliStderr only covers HOME /
-          // userprofile / C:\Users / /tmp — non-HOME server installs (/srv, /workspace,
-          // /var/lib, D:\work) would leak raw absolute paths. Per 砚砚 directive "无法证明
-          // 安全就 omit" — the diagnostic value of cwd is redundant with `command` (binary
-          // path already conveys install context) and invocationId (lookup via thread metadata).
-        }),
-        'CLI abnormal exit',
+        kimiSessionUpdated ? { ...exitDiagnostic, reasonCode: 'kimi_session_updated' } : exitDiagnostic,
+        abnormalExit ? 'CLI abnormal exit' : 'CLI semantic failure',
       );
       // F212 AC-A7 + OQ-2 + Phase F AC-F3: stderr log gated + sanitized via shared helper.
       // AC-F3 adds invocationId to the payload so frontend debugRef.invocationId can be used
       // to grep the corresponding stderr log line (previously the field was missing).
-      const stderrForLog = formatCliStderrForLog(stderrTail.value);
+      const stderrForLog = kimiSessionUpdated ? null : formatCliStderrForLog(stderrTail.value);
       if (stderrForLog) {
         diagLog.error(
           {
@@ -1098,7 +1170,7 @@ export async function* spawnCli(
       }
       // Diagnostic: always log sanitized stderr summary when reasonCode is unknown
       // (the actual root cause is invisible otherwise). Safe: uses sanitizer, capped length.
-      if (!cliDiagnostics.reasonCode && stderrTail.value.trim()) {
+      if (!kimiSessionUpdated && !cliDiagnostics.reasonCode && stderrTail.value.trim()) {
         const sanitized = sanitizeCliStderr(stderrTail.value).slice(-500);
         log.info(
           {
@@ -1117,7 +1189,9 @@ export async function* spawnCli(
         exitCode,
         signal: exitSignal,
         // AC-A9 红线: message is humanized only — no raw stderr exposed
-        message: `CLI 异常退出 (code: ${exitCode ?? 'null'}, signal: ${exitSignal ?? 'none'})`,
+        message: abnormalExit
+          ? `CLI 异常退出 (code: ${exitCode ?? 'null'}, signal: ${exitSignal ?? 'none'})`
+          : 'CLI 报告本轮失败',
         command: options.command,
         ...(cliDiagnostics.reasonCode ? { reasonCode: cliDiagnostics.reasonCode } : {}),
         cliDiagnostics,
@@ -1217,6 +1291,7 @@ export async function* spawnCli(
       child.stderr?.destroy();
     }
     if (timeoutTimer) clearTimeout(timeoutTimer);
+    if (onSemanticCompletion) semanticSignal?.removeEventListener('abort', onSemanticCompletion);
     if (closeStdin) options.stdinCloseSignal?.removeEventListener('abort', closeStdin);
     if (options.signal) {
       options.signal.removeEventListener('abort', abortHandler);
@@ -1236,6 +1311,16 @@ export async function* spawnCli(
         const timeoutAttributes = buildCliTimeoutTelemetryAttributes(timeoutTerminalContext);
         cliSpan.setAttributes(timeoutAttributes);
         emitOtelLog('ERROR', 'cli_session_timeout', timeoutAttributes, cliSpan);
+      } else if (reportedTurnFailure) {
+        cliSpan.setStatus({ code: SpanStatusCode.ERROR, message: 'CLI semantic failure' });
+        emitOtelLog('ERROR', 'cli_session_error', { 'cli.exit_code': exitCode ?? -1 }, cliSpan);
+      } else if (
+        streamCompleted &&
+        semanticDrainDeadline !== undefined &&
+        terminalCause === 'cleanup' &&
+        localFinalTerminal !== 'failed'
+      ) {
+        cliSpan.setStatus({ code: SpanStatusCode.OK });
       } else if (exitCode !== null && exitCode !== 0) {
         cliSpan.setStatus({ code: SpanStatusCode.ERROR, message: `CLI exit code ${exitCode}` });
         emitOtelLog('ERROR', 'cli_session_error', { 'cli.exit_code': exitCode }, cliSpan);
@@ -1329,6 +1414,27 @@ export function isLivenessWarning(value: unknown): value is import('./ProcessLiv
   );
 }
 
+/** #1838: defaultSpawn's Windows plan, launched in a linked provider host instead of directly. */
+function launchInWindowsHost(
+  host: WindowsProviderHost,
+  command: string,
+  args: readonly string[],
+  options: { cwd?: string | undefined; env?: NodeJS.ProcessEnv | undefined; stdin: 'pipe' | 'ignore' },
+): ChildProcessLike {
+  const plan = resolveWindowsSpawnPlan(command, args);
+  const child = host.launch({
+    command: plan.command,
+    args: plan.args,
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    ...(options.env || plan.env ? { env: { ...(options.env ?? process.env), ...plan.env } } : {}),
+    ...(plan.shell !== undefined ? { shell: plan.shell } : {}),
+    stdin: options.stdin,
+  });
+  // The host's own stdin is always a pipe; a provider started without stdin must not hold it open.
+  if (options.stdin === 'ignore') child.stdin?.end();
+  return child;
+}
+
 /**
  * Default spawn function wrapping child_process.spawn.
  *
@@ -1373,8 +1479,9 @@ function defaultSpawn(
     }
     return nodeSpawn(spawnPlan.command, spawnPlan.args, {
       cwd: options.cwd,
-      env: options.env,
+      env: spawnPlan.env ? { ...(options.env ?? process.env), ...spawnPlan.env } : options.env,
       stdio: options.stdio,
+      windowsHide: true,
       ...(spawnPlan.shell !== undefined ? { shell: spawnPlan.shell } : {}),
     });
   }

@@ -15,17 +15,9 @@ import type { CapabilityBoardItem, CapabilityEntry, CatFamily, McpToolInfo, Moun
 import { catRegistry } from '@cat-cafe/shared';
 import { resolvePencilCommand } from '../../config/capabilities/capability-orchestrator.js';
 import { sanitizeCapabilityForResponse } from '../../config/capabilities/capability-redaction.js';
+import { findMonorepoRoot } from '../../utils/monorepo-root.js';
 import { buildSkillMountTargets } from '../../utils/skill-mount.js';
-
-/** Walk up from CWD to find pnpm-workspace.yaml — the monorepo root. */
-export function findMonorepoRoot(): string {
-  let dir = process.cwd();
-  while (dir !== dirname(dir)) {
-    if (existsSync(join(dir, 'pnpm-workspace.yaml'))) return dir;
-    dir = dirname(dir);
-  }
-  return process.cwd();
-}
+import { SHARED_BROWSER_RESOLVER, sharedBrowserStdioServer } from '../browser/shared-browser-descriptor.js';
 
 /**
  * Resolve Clowder AI skills source from module location (stable), not selected project path.
@@ -212,7 +204,6 @@ const MCP_DESCRIPTIONS: Record<string, string> = {
   'cat-cafe-memory': '三猫记忆工具 — 证据检索、反思、会话链回放',
   'cat-cafe-signals': '信号猎手工具 — inbox 检索、搜索、摘要',
   'cat-cafe-audio': '音频工具 — 音频捕获、转录、说话人识别、会议 Copilot',
-  'cat-cafe-finance': '金融事实工具 — 只读查询基金与宏观数据，返回 source/asOf/confidence/snapshot_id',
 };
 const DOCKER_GATEWAY_DESCRIPTION_BASE =
   'Docker MCP Gateway（聚合器）— 工具来自启用的子 server，不等于 Docker 本体工具集。';
@@ -305,6 +296,8 @@ export async function buildBoardMcpServer(
         args = resolved.args;
       }
     }
+    // F333: shows the pinned fallback launch; cats on the shared transport reach the API route instead.
+    if (!command && server.resolver === SHARED_BROWSER_RESOLVER) ({ command, args } = sharedBrowserStdioServer());
     if (command) boardServer.command = command;
     if (Array.isArray(args)) boardServer.args = [...args];
     if (server.url) boardServer.url = server.url;

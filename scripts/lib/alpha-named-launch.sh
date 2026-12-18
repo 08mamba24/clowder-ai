@@ -50,10 +50,10 @@ init_named_alpha_worktree() {
     return 0
   fi
   [ ! -e "$ALPHA_DIR" ] || die "preserve the existing unregistered named Alpha path"
-  ! alpha_git -C "$PROJECT_DIR" show-ref --verify --quiet "refs/heads/$ALPHA_BRANCH" || die "named Alpha branch already exists without its registered checkout"
-  alpha_git -C "$PROJECT_DIR" fetch origin main
+  ! alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" show-ref --verify --quiet "refs/heads/$ALPHA_BRANCH" || die "named Alpha branch already exists without its registered checkout"
+  alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" fetch origin main
   local target
-  target="$(alpha_git -C "$PROJECT_DIR" rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+  target="$(alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" rev-parse --verify 'refs/remotes/origin/main^{commit}')"
   (cd "$PROJECT_DIR" && alpha_env node "$SCRIPT_DIR/worktree-new.mjs" "$ALPHA_DIR" \
     --branch "$ALPHA_BRANCH" --base "$target" --policy merged --role alpha --full)
   assert_named_alpha_prepared
@@ -63,10 +63,10 @@ init_named_alpha_worktree() {
 
 sync_named_alpha_worktree() {
   assert_named_alpha_prepared
-  alpha_git -C "$PROJECT_DIR" fetch origin main
+  alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" fetch origin main
   local target
-  target="$(alpha_git -C "$PROJECT_DIR" rev-parse --verify 'refs/remotes/origin/main^{commit}')"
-  alpha_git -C "$ALPHA_DIR" merge --ff-only "$target"
+  target="$(alpha_git -c core.fsmonitor=false -C "$PROJECT_DIR" rev-parse --verify 'refs/remotes/origin/main^{commit}')"
+  alpha_git -c core.fsmonitor=false -C "$ALPHA_DIR" merge --ff-only "$target"
   NAMED_ALPHA_COORDINATES="$(named_alpha_coordinates derive --main-root "$PROJECT_DIR" --instance "$NAMED_ALPHA_INSTANCE" --ports "$NAMED_ALPHA_PORTS" --target-sha "$target")" || die "cannot freeze Alpha main revision"
   named_alpha_coordinates inspect --record "$NAMED_ALPHA_COORDINATES" >/dev/null || die "Alpha revision changed after exact main sync"
 }

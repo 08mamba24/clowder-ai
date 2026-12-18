@@ -7,6 +7,7 @@ import {
 } from '@cat-cafe/shared/routing-preview';
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/utils/api-client';
+import { API_HTTP_RECOVERED, type ApiSessionIdentity, apiSessionIdentity } from '@/utils/api-session-identity';
 
 export type RoutingPreviewScope =
   | { scope: 'thread'; threadId: string }
@@ -23,7 +24,16 @@ export type RoutingPreviewState =
       targetCats: RoutingPreviewResponse['targetCats'];
       reason: ComposerRoutingPreviewReason;
       unavailableTargets?: RoutingPreviewResponse['unavailableTargets'];
+      requiresConfirmation?: boolean;
     };
+
+const pendingPreview: RoutingPreviewState = { status: 'loading', targetCats: [], reason: null };
+
+function sameTargets(left: readonly string[] | undefined, right: readonly string[] | undefined) {
+  return (
+    left === right || (!!left && !!right && left.length === right.length && left.every((id, i) => id === right[i]))
+  );
+}
 
 export function useRoutingPreview({
   enabled,
@@ -31,18 +41,31 @@ export function useRoutingPreview({
   scope,
   refreshKey = '',
   suspended = false,
+  sessionIdentity,
 }: {
   enabled: boolean;
   content: string;
   scope: RoutingPreviewScope | null;
   refreshKey?: string | number;
   suspended?: boolean;
+  sessionIdentity?: ApiSessionIdentity;
 }): RoutingPreviewState {
+  const [readRevision, refresh] = useState(0);
+  useEffect(() => {
+    const changed = () => refresh((n) => n + 1);
+    window.addEventListener('plugin-addresses-refreshed', changed);
+    return () => window.removeEventListener('plugin-addresses-refreshed', changed);
+  }, []);
   const [state, setState] = useState<RoutingPreviewState>({ status: 'idle', targetCats: [], reason: null });
   const scopeKind = scope?.scope;
   const threadId = scope?.scope === 'thread' ? scope.threadId : '';
   const preferredCatsKey = scope?.scope === 'new-thread' ? scope.preferredCats.join('\u0000') : '';
-  const scopeKey = scopeKind === 'thread' ? `thread:${threadId}` : scopeKind === 'new-thread' ? 'new-thread' : '';
+  const scopeKey =
+    scopeKind === 'thread'
+      ? `thread:${threadId}`
+      : scopeKind === 'new-thread'
+        ? JSON.stringify(['new-thread', refreshKey, preferredCatsKey])
+        : '';
   const previousScopeKey = useRef('');
 
   // `refreshKey` is an event identity rather than request payload: a reply or a
@@ -55,17 +78,26 @@ export function useRoutingPreview({
   useEffect(() => {
     if (!enabled || !scopeKind) {
       previousScopeKey.current = '';
-      setState({ status: 'idle', targetCats: [], reason: null });
+      setState((previous) =>
+        previous.status === 'idle' ? previous : { status: 'idle', targetCats: [], reason: null },
+      );
       return;
     }
     const scopeChanged = previousScopeKey.current !== scopeKey;
     previousScopeKey.current = scopeKey;
-    if (scopeChanged) setState({ status: 'loading', targetCats: [], reason: null });
+    if (scopeChanged) setState((previous) => (previous.status === 'loading' ? previous : pendingPreview));
     if (suspended) return;
     const controller = new AbortController();
     let current = true;
+    const recover = () => {
+      if (sessionIdentity === apiSessionIdentity.getSnapshot()) refresh((n) => n + 1);
+    };
     setState((previous) =>
-      scopeChanged || previous.status !== 'ready' ? { status: 'loading', targetCats: [], reason: null } : previous,
+      scopeChanged || previous.status !== 'ready'
+        ? previous.status === 'loading'
+          ? previous
+          : pendingPreview
+        : previous,
     );
     const timer = window.setTimeout(() => {
       const body =
@@ -76,30 +108,61 @@ export function useRoutingPreview({
               preferredCats: preferredCatsKey ? preferredCatsKey.split('\u0000') : [],
               content,
             };
-      void apiFetch('/api/routing/preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      })
+      void apiFetch(
+        '/api/routing/preview',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        },
+        sessionIdentity ? { sessionIdentity } : undefined,
+      )
         .then(async (response) => {
           if (!response.ok) throw new Error(`Routing preview failed: ${response.status}`);
           const parsed = routingPreviewResponseSchema.safeParse(await response.json());
           if (!parsed.success) throw new Error('Invalid routing preview response');
-          if (current) setState({ status: 'ready', ...parsed.data });
+          if (current)
+            setState((previous) =>
+              previous.status === 'ready' &&
+              previous.reason.kind === parsed.data.reason.kind &&
+              (previous.reason.kind !== 'thread_policy' ||
+                (parsed.data.reason.kind === 'thread_policy' &&
+                  previous.reason.baseKind === parsed.data.reason.baseKind)) &&
+              sameTargets(previous.targetCats, parsed.data.targetCats) &&
+              previous.requiresConfirmation === parsed.data.requiresConfirmation &&
+              sameTargets(previous.unavailableTargets, parsed.data.unavailableTargets)
+                ? previous
+                : { status: 'ready', ...parsed.data },
+            );
         })
         .catch((error: unknown) => {
           if (!current || controller.signal.aborted) return;
           if (error instanceof DOMException && error.name === 'AbortError') return;
-          setState({ status: 'error', targetCats: [], reason: null });
+          if (sessionIdentity) window.addEventListener(API_HTTP_RECOVERED, recover, { once: true });
+          setState((previous) =>
+            previous.status === 'error' ? previous : { status: 'error', targetCats: [], reason: null },
+          );
         });
     }, 150);
     return () => {
       current = false;
       window.clearTimeout(timer);
       controller.abort();
+      window.removeEventListener(API_HTTP_RECOVERED, recover);
     };
-  }, [content, enabled, preferredCatsKey, refreshKey, scopeKey, scopeKind, suspended, threadId]);
+  }, [
+    content,
+    enabled,
+    readRevision,
+    preferredCatsKey,
+    refreshKey,
+    scopeKey,
+    scopeKind,
+    sessionIdentity,
+    suspended,
+    threadId,
+  ]);
 
-  return state;
+  return enabled && scopeKind === 'new-thread' && previousScopeKey.current !== scopeKey ? pendingPreview : state;
 }

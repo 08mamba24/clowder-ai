@@ -9,14 +9,14 @@ import Fastify from 'fastify';
 import { InvocationRegistry } from '../src/domains/cats/services/agents/invocation/InvocationRegistry.js';
 import { deriveGrowingSourceMessageRevision } from '../src/domains/cats/services/stores/ports/MessageStore.js';
 import { ArtifactReviewService } from '../src/domains/collaborative-content/artifact-review/service.js';
-import { ArtifactReviewStore } from '../src/domains/collaborative-content/artifact-review/store.js';
+import { ArtifactReviewStore } from '../src/domains/collaborative-content/artifact-review/storage/store.js';
 import { createWorkAuthorizer, workMediaPrincipal } from '../src/domains/collaborative-content/works/access.js';
 import { WorkReviewResponseService } from '../src/domains/collaborative-content/works/review-response.js';
 import { createWorkResponseAuthority } from '../src/domains/collaborative-content/works/review-response-authority.js';
 import { LivingWorkService } from '../src/domains/collaborative-content/works/service.js';
 import { createWorkWorkspaceSource } from '../src/domains/collaborative-content/works/workspace-source.js';
+import { withContentTask } from '../src/domains/content-owner/published-media-access.js';
 import { reviewReturnMessageProjection } from '../src/domains/growing/ArtifactReviewReturnDispatcher.js';
-import { withContentTask } from '../src/domains/video-studio/content-owner/published-media-access.js';
 import { registerLivingWorkRoutes } from '../src/routes/living-work-routes.js';
 import { createReviewFixture, reviewHuman } from './helpers/artifact-review-fixture.js';
 import { screeningFixture } from './helpers/video-project-screening.js';
@@ -74,12 +74,12 @@ test('real callback submits one MP4 with original Human feedback and repairs its
     db.close();
     store.close();
   });
-  const call = (command: unknown) =>
+  const call = (command: unknown, contentTaskId = 'task-cover') =>
     app.inject({
       method: 'POST',
       url: '/api/callbacks/work',
       headers: { 'x-invocation-id': credentials.invocationId, 'x-callback-token': credentials.callbackToken },
-      payload: { command, contentTaskId: 'task-cover' },
+      payload: { command, contentTaskId },
     });
   const inspected = await service.inspectSource({ worktreeId: 'root', path: 'movie.mp4' }, human);
   const created = await call({
@@ -226,6 +226,17 @@ test('real callback submits one MP4 with original Human feedback and repairs its
       })),
     },
   };
+  credentials = await registry.create(
+    'operator',
+    createCatId('codex-astra'),
+    'thread-cover',
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    'unknown',
+  );
+  assert.equal((await call(command, 'unrelated-task')).statusCode, 403);
   f.messages.set(message.id, { ...message, deletedAt: 10002 });
   assert.equal(
     (await call(command)).statusCode,

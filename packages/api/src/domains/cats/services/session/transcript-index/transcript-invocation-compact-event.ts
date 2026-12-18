@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import { sliceUnicodeSafe } from '../../../../../utils/unicode-safe-slice.js';
 import { compactAssistantOutput } from '../FirstAssistantOutputAccumulator.js';
+import { materializeFilesTouched, recordFilesTouched } from '../file-evidence/transcript-file-touches.js';
 import { projectInvocationTerminalEvidence } from '../InvocationTrajectoryProjector.js';
 import { transcriptEventFingerprint } from '../TranscriptEventEnvelope.js';
 import type { TranscriptEvent } from '../TranscriptReader.js';
-import { materializeFilesTouched, recordFilesTouched } from '../transcript-file-touches.js';
 import type { CompactTranscriptEvent } from './transcript-invocation-index-types.js';
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -34,7 +35,7 @@ export function compactTranscriptEvent(envelope: TranscriptEvent): CompactTransc
               })
               .join('\n')
           : undefined;
-    if (content) projected.content = content.slice(0, 140);
+    if (content) projected.content = sliceUnicodeSafe(content, 0, 140);
   }
   const usage = record(record(event.metadata)?.usage);
   if (usage)

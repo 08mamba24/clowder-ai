@@ -3,35 +3,6 @@
  * 导出所有类型定义
  */
 
-// F093 World Engine types (re-exported from schemas for convenience)
-export type {
-  CanonPromotionRecord,
-  CanonStatus,
-  CanonSummaryEntry,
-  CareLoopHint,
-  CharacterCoreIdentity,
-  CharacterGrowthState,
-  CharacterInnerDrive,
-  CharacterMaskOverlay,
-  CharacterRecord,
-  CharacterRelationshipTension,
-  CharacterVoiceAndImage,
-  JsonPatchOperation,
-  RelationshipBond,
-  SceneRecord,
-  SceneStatus,
-  WorldAction,
-  WorldActionEnvelope,
-  WorldActorKind,
-  WorldActorRef,
-  WorldContextEnvelope,
-  WorldEventEntry,
-  WorldEventType,
-  WorldMode,
-  WorldRecallResult,
-  WorldRecord,
-  WorldStatus,
-} from '../schemas/world.js';
 // A2A Protocol types (F050 Phase 3)
 export type {
   A2AAgentCard,
@@ -83,6 +54,7 @@ export type {
   ActiveExecutionListResponse,
   ActiveExecutionNonCancelableReason,
   ActiveExecutionProjection,
+  ActiveHoldWaitProjection,
   LiveInvocationCancelTarget,
   ManagedCommandActivity,
   ManagedCommandCancelTarget,
@@ -224,6 +196,7 @@ export type {
   CapabilityReadEnvelope,
   CapabilityReadScope,
   CapabilitySnapshotResponse,
+  CapabilitySourceVariant,
   CatCapabilityOverride,
   CatFamily,
   DispatchExecutionDigest,
@@ -245,6 +218,7 @@ export type {
   McpSyncState,
   McpToolInfo,
   McpTransport,
+  PluginMcpToolIssue,
   ProbeState,
   SkillHealthSummary,
 } from './capability.js';
@@ -495,7 +469,6 @@ export {
   type AssetContextAttachment,
   type CliOutputQuoteSource,
   CONTEXT_ATTACHMENT_COMMENT_MAX_LENGTH,
-  CONTEXT_ATTACHMENT_MAX_COUNT,
   CONTEXT_ATTACHMENT_PROMPT_MAX_CHARS,
   CONTEXT_ATTACHMENT_QUOTE_MAX_LENGTH,
   CONTEXT_ATTACHMENT_VERSION,
@@ -507,6 +480,7 @@ export {
   type QuoteContextSource,
   serializeContextAttachmentsPrompt,
   type ThreadContextAttachment,
+  type WorkContextAttachment,
   type WorkspaceFileContextAttachment,
   type WorkspaceFileQuotePage,
   type WorkspaceFileQuoteReference,
@@ -545,7 +519,6 @@ export {
   DISTILLATION_SOURCE_EVENTS,
   isDistillationSourceEvent,
 } from './dossier-distillation.js';
-// Entity proposal types (F260 Phase A 实体治理)
 export type {
   EntityConflictContext,
   EntityConflictReason,
@@ -565,6 +538,8 @@ export {
   ENTITY_STANCES,
   ENTITY_VISIBILITY_SCOPES,
 } from './entity-proposal.js';
+// Entity proposal types (F260 Phase A 实体治理)
+export { type EntityProvenance, entityProvenanceSchema } from './entity-provenance.js';
 // F310 Phase B: source-owned custody, Task-owned entrusted work, and shared owner-read contracts.
 export {
   type CustodyAdmissionRequestV1,
@@ -618,11 +593,6 @@ export {
   isValidOwnerUserId,
   type StoredEventMemory,
 } from './event-memory.js';
-// External project types (F076 跨项目作战面板)
-export type {
-  CreateExternalProjectInput,
-  ExternalProject,
-} from './external-project.js';
 // F233 Phase C C2a: Feat Trajectory types (OQ-8 三源 source-contract: event-stream / historical-stitched / git-ref-snapshot)
 export type {
   BallShapedTrajectoryKind,
@@ -836,21 +806,6 @@ export type {
   ObservedSegment,
   StageDeliveryDecision,
 } from './injection-trace.js';
-// Intent Card + Need Audit types (F076 需求翻译官)
-export type {
-  CreateIntentCardInput,
-  CreateNeedAuditFrameInput,
-  IntentCard,
-  NeedAuditFrame,
-  ResolutionPath,
-  RiskDetectionResult,
-  RiskSignal,
-  SizeBand,
-  SourceTag,
-  TriageBucket,
-  TriageIntentCardInput,
-  TriageResult,
-} from './intent-card.js';
 // F299: invocation-first trajectory projection and typed source navigation.
 export type {
   InvocationPromptInputProjection,
@@ -861,23 +816,6 @@ export type {
   InvocationTrajectoryTokens,
   TrajectoryOriginRef,
 } from './invocation-trajectory.js';
-// Leaderboard types (F075 排行榜)
-export type {
-  Achievement,
-  CvoLevel,
-  GameRecord,
-  GameRecordInput,
-  GameStats,
-  LeaderboardEvent,
-  LeaderboardRange,
-  LeaderboardStatsResponse,
-  MentionStats,
-  RankedCat,
-  SillyCatEntry,
-  SillyStats,
-  StreakCat,
-  WorkStats,
-} from './leaderboard.js';
 export {
   type LessonConsumptionReplayV1,
   type LessonPromotionContractV1,
@@ -1024,10 +962,13 @@ export {
   subjectSeenOpportunityV1Schema,
   type ThreadOpenedOpportunityV1,
   threadOpenedOpportunityV1Schema,
+  workPreparationOpportunityV1Schema,
 } from './memory-cue.js';
 export { type ContextSourceEvidenceV1, contextSourceEvidenceV1Schema } from './memory-cue-context.js';
 export * from './memory-owner-lifecycle.js';
 export * from './memory-owner-views.js';
+export * from './memory-read.js';
+export * from './memory-read-usage.js';
 export {
   ASR_PERSON_MEMORY_REFLEX_ENTRY_V1,
   type AsrPersonMemoryDynamicSceneEntryV1,
@@ -1095,7 +1036,9 @@ export type {
   TimelineMessageKind,
 } from './message-lifecycle.js';
 export {
+  getLifecycleAppendOutcome,
   hasExactLifecycleProcessingDispatch,
+  isAppendRepeatSource,
   isLifecycleAppendFailure,
   isLifecycleInputReadReceipt,
   isLifecycleStoredMessageMetadata,
@@ -1129,27 +1072,6 @@ export {
   MIN_TIMEOUT_MINUTES,
   MULTI_MENTION_TERMINAL_STATES,
 } from './multi-mention.js';
-// Pack System types (F129 Multi-Agent Mod)
-export type {
-  CompiledPackBlocks,
-  ConstraintSeverity,
-  MaskActivation,
-  PackBehavior,
-  PackCompatibility,
-  PackConstraint,
-  PackDefaults,
-  PackGuardrails,
-  PackManifest,
-  PackMask,
-  PackOnDisk,
-  PackScope,
-  PackType,
-  PackWorkflow,
-  PackWorkflowStep,
-  PackWorldDriver,
-  ResolverType,
-  WorkflowAction,
-} from './pack.js';
 export {
   PAW_FEEL_CONTINUATION_KINDS,
   PAW_FEEL_ISSUE_RESOLUTIONS,
@@ -1344,12 +1266,14 @@ export type {
   PluginManagerListItem,
   PluginManagerListResponse,
   PluginManagerLiveState,
+  PluginManagerOperation,
   PluginManagerPackageSource,
   PluginManagerPublicOperation,
   PluginManagerSetEnabledRequest,
   PluginManagerUninstallRequest,
   PluginManifest,
   PluginMarketplaceSelection,
+  PluginMentionTarget,
   PluginOperationRow,
   PluginOperationRowAction,
   PluginOperationRows,
@@ -1401,6 +1325,7 @@ export {
 export type {
   CollectionSignalKind,
   ProfileUpdateApproveOverrides,
+  ProfileUpdateDiffSummary,
   ProfileUpdateProposal,
   ProfileUpdateProposalStatus,
   ProfileUpdateSignalProvenance,
@@ -1414,7 +1339,6 @@ export {
 } from './profile-update.js';
 export * from './profile-usage.js';
 export type {
-  ActiveParticipantInput,
   AssemblerInput,
   BootcampInput,
   CallableMentionsData,
@@ -1440,7 +1364,6 @@ export type {
   TraceEventSkipped,
   TraceEventSummary,
   TransparencyTier,
-  WorldContextInput,
 } from './prompt-hook.js';
 // Proposal types (F128 Cat Thread Proposal)
 export type {
@@ -1509,21 +1432,17 @@ export {
   parseFreshnessCarrierCapability,
   supportsActiveInvocationGuidance,
 } from './queue-receipt.js';
-// Reflux types (F076 Phase 2 — 回流)
 export type {
-  CreateRefluxPatternInput,
-  RefluxCategory,
-  RefluxPattern,
-} from './reflux.js';
+  RememberGroup,
+  RememberGroupRow,
+  RememberInput,
+  RememberItem,
+  RememberResult,
+  RememberRowResult,
+} from './remember.js';
+export { REMEMBER_QUIET_TARGETS, REMEMBER_TARGETS, rememberInputSchema, rememberItemSchema } from './remember.js';
 // F299 Phase D: transcript-owned provider request generations.
 export * from './request-generation-envelope.js';
-// Resolution types (F076 Phase 2 — 风险消解)
-export type {
-  AnswerResolutionInput,
-  CreateResolutionInput,
-  ResolutionItem,
-  ResolutionStatus,
-} from './resolution.js';
 // Rich block types (F22 Rich Blocks 富消息系统)
 export type {
   InteractiveOption,
@@ -1588,6 +1507,8 @@ export type {
   SessionUsageSnapshot,
   StrategyAction,
 } from './session.js';
+export type { SessionCacheObservation, SessionCacheWarmth } from './session-cache.js';
+export { sessionCacheWarmthSchema } from './session-cache.js';
 // Session handoff proposal types (F225 Cat-Initiated Session Handoff)
 export type {
   CatHandoffNote,
@@ -1625,16 +1546,8 @@ export type {
   SkillSecurityStatus,
 } from './skill-security.js';
 export { DEFAULT_INSTALL_POLICY } from './skill-security.js';
-// Slice types (F076 Phase 2 — 切片)
-export type {
-  CreateSliceInput,
-  Slice,
-  SliceStatus,
-  SliceType,
-  UpdateSliceInput,
-} from './slice.js';
 // Socket.IO room membership convergence contract shared by API and Web.
-export type { RoomJoinAck } from './socket-room.js';
+export type { ResponseStreamReplay, RoomJoinAck } from './socket-room.js';
 // SOP definition generated truth source (#748)
 export {
   DEVELOPMENT_SOP_DEFINITION,
@@ -1688,6 +1601,9 @@ export type {
   StudyMeta,
   StudyThreadLink,
 } from './study.js';
+// F335 交付二：回话下面那一排（一键提议 + 原地回执）
+export * from './suggestion.js';
+export * from './suggestion-desk.js';
 // Summary types (拍立得照片墙)
 export type {
   CreateSummaryInput,
@@ -1711,6 +1627,8 @@ export type {
   TaskItem,
   TaskKind,
   TaskProbeSpec,
+  TaskRecoveryIncident,
+  TaskRecoveryProjection,
   TaskStatus,
   UpdateTaskInput,
 } from './task.js';
@@ -1753,8 +1671,12 @@ export type {
   ThreadMemberSpeedPatch,
   ThreadMemberSpeedRow,
 } from './thread-speed.js';
+// MCP tool-surface governance phase 1: declared/provider_sent/invoked telemetry baseline.
+export * from './tool-surface-telemetry.js';
 // TTS types (F34 TTS Provider)
 export type {
+  CatVoiceOption,
+  CatVoiceResolution,
   ITtsProvider,
   TtsStreamEvent,
   TtsStreamRequest,
@@ -1762,6 +1684,7 @@ export type {
   TtsSynthesizeResult,
   TtsSynthesizeStreamEvent,
   TtsSynthesizeStreamOptions,
+  TtsVoiceSelection,
   VoiceChunkEvent,
   VoiceConfig,
   VoiceStreamEndEvent,
@@ -1770,6 +1693,7 @@ export type {
 } from './tts.js';
 // F177/F254/F264: durable child execution lifecycle and message projection.
 export type {
+  AcpProviderTeardownEvidence,
   CreateTurnExecutionInput,
   CreateTurnExecutionOutcome,
   CreateTurnExecutionResult,
@@ -1785,6 +1709,7 @@ export type {
   TurnExecutionTerminalStatus,
   TurnOutputFence,
   TurnOutputFenceVerdict,
+  TurnResponseSettlement,
 } from './turn-execution.js';
 export * from './unified-attention.js';
 export * from './unified-attention-decision.js';
@@ -1814,6 +1739,8 @@ export {
   waitTerminationEventSchema,
   waitTerminationReasonSchema,
 } from './wait-termination.js';
+export * from './watcher.js';
+export * from './watcher-panel.js';
 export type {
   CheckStatus,
   ResumeCapsule,

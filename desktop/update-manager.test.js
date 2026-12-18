@@ -1317,7 +1317,7 @@ describe('main process update-schedule lifecycle', () => {
     const controllerSource = readFileSync(path.join(__dirname, 'update-prompt-controller.js'), 'utf8');
     const preloadSource = readFileSync(path.join(__dirname, 'preload.js'), 'utf8');
 
-    assert.match(source, /preload:\s*path\.join\(__dirname,\s*'preload\.js'\)/);
+    assert.match(visibleSource, /preload:\s*path\.join\(__dirname,\s*'preload\.js'\)/);
     assert.match(source, /new UpdatePromptController/);
     assert.match(source, /showUpdatePrompt:\s*\(prompt, options\)\s*=>\s*updatePrompt\.show\(prompt, options\)/);
     assert.match(source, /netSession:\s*session\.defaultSession/);
@@ -1334,8 +1334,11 @@ describe('main process update-schedule lifecycle', () => {
       /showVisibleRenderer\(\{\s*window: mainWindow,\s*url: createVersionedRendererUrl\(APP_URL,\s*app\.getVersion\(\)\),/,
       "desktop startup must bypass another package version's service-worker document cache",
     );
-    assert.match(mainSource, /const \{ showVisibleRenderer \} = require\('\.\/visible-renderer'\)/);
-    assert.match(visibleSource, /window\.loadURL\(url\)/);
+    assert.match(
+      mainSource,
+      /const \{\s*createHiddenMainWindow,\s*createStartupSplash,\s*showVisibleRenderer,\s*waitForStartupSplash,?\s*\} = require\('\.\/visible-renderer'\)/,
+    );
+    assert.match(visibleSource, /window\.loadURL\(/);
     assert.match(source, /rendererLinkOrigins\s*=\s*createBaseRendererLinkOrigins\(\)/);
     assert.match(source, /resolveRendererLinkOrigins/);
     assert.match(source, /net\.fetch\(`\$\{API_ORIGIN\}\/api\/preview\/status`/);
@@ -1415,6 +1418,7 @@ describe('main process update-schedule lifecycle', () => {
     assert.equal(installerId, DESKTOP_APP_ID, 'Inno shortcuts must use the runtime AppUserModelID');
     assert.ok(pkg.build.files.includes('app-identity.js'), 'the runtime identity module must be packaged');
     for (const runtimeModule of [
+      'desktop-log-writer.js',
       'desktop-update-menu.js',
       'desktop-update-runtime.js',
       'mac-install-location.js',
@@ -1588,9 +1592,6 @@ describe('main process update-schedule lifecycle', () => {
       'update-manager.js',
       'update-install-flow.js',
       'update-prompt-controller.js',
-      '../packages/web/src/components/DesktopUpdatePrompt.tsx',
-      '../packages/web/src/components/DesktopUpdatePromptDialog.tsx',
-      '../packages/web/src/components/DesktopUpdatePromptContent.tsx',
     ];
     for (const file of files) {
       const lines = readFileSync(path.join(__dirname, file), 'utf8').trimEnd().split('\n').length;

@@ -10,9 +10,19 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { FastifyPluginAsync } from 'fastify';
+import {
+  compareGitStatusEntries,
+  type GitStatusEntry,
+  GitStatusReadError,
+  readGitStatus,
+} from '../domains/workspace/git-status.js';
+import { probeGitWorkTree } from '../domains/workspace/git-worktree-probe.js';
 import { getWorktreeRoot, WorkspaceSecurityError } from '../domains/workspace/workspace-security.js';
+import { addLocalOwnerGate } from './local-owner-gate.js';
 
 const execFileAsync = promisify(execFile);
+
+export { isGitWorkTree, probeGitRepository, probeGitWorkTree } from '../domains/workspace/git-worktree-probe.js';
 
 // ── Parsers (exported for unit testing) ─────────────────────────────
 
@@ -41,33 +51,15 @@ export interface GitStatusResult {
   untracked: Array<{ status: string; path: string }>;
 }
 
-function classifyStatusLine(
-  line: string,
-): { category: 'staged' | 'unstaged' | 'untracked'; status: string; path: string }[] {
-  if (line.length < 4) return [];
-  const x = line[0] ?? ' ';
-  const y = line[1] ?? ' ';
-  const filePath = line.slice(3);
-  if (x === '?' && y === '?') return [{ category: 'untracked', status: '??', path: filePath }];
-  const entries: { category: 'staged' | 'unstaged'; status: string; path: string }[] = [];
-  if (x !== ' ' && x !== '?') entries.push({ category: 'staged', status: x, path: filePath });
-  if (y !== ' ' && y !== '?') entries.push({ category: 'unstaged', status: y, path: filePath });
-  return entries;
-}
-
-export function parseGitStatus(stdout: string): GitStatusResult {
-  const result: GitStatusResult = { staged: [], unstaged: [], untracked: [] };
-  if (!stdout.trim()) return result;
-  // Do NOT trim the whole blob: the X/Y status columns are leading spaces, and
-  // trimming eats the first line's X column (' M …' → 'M …'), misclassifying
-  // the entry as staged and shifting its path. Lines without 4+ chars (e.g. the
-  // trailing newline's empty tail) are ignored by classifyStatusLine.
-  for (const line of stdout.split('\n')) {
-    for (const entry of classifyStatusLine(line)) {
-      result[entry.category].push({ status: entry.status, path: entry.path });
-    }
+export function appendGitStatus(result: GitStatusResult, entry: GitStatusEntry): void {
+  const [x = ' ', y = ' '] = entry.status;
+  const path = entry.path;
+  if (x === '?' && y === '?') {
+    result.untracked.push({ status: '??', path });
+    return;
   }
-  return result;
+  if (x !== ' ' && x !== '?') result.staged.push({ status: x, path });
+  if (y !== ' ' && y !== '?') result.unstaged.push({ status: y, path });
 }
 
 export function parseGitShow(statOutput: string): Array<{ path: string; summary: string }> {
@@ -90,14 +82,14 @@ export interface StaleBranch {
   mergedInto: string;
 }
 
-const PROTECTED_BRANCHES = new Set(['main', 'master', 'develop']);
+const PROTECTED_BRANCHES = new Set(['main', 'master', 'next', 'develop']);
 
 // ref-filter (git branch --format) uses %00 for NUL — git-log's %x00 is not
 // ref-filter syntax and comes back as literal text, fusing name/date/author
 // into one bogus branch name (even main landed in the stale list).
 export const STALE_BRANCH_FORMAT = '%(refname:short)%00%(committerdate:iso-strict)%00%(authorname)';
 
-export function parseStaleBranches(stdout: string): StaleBranch[] {
+export function parseStaleBranches(stdout: string, mergedInto = 'main'): StaleBranch[] {
   if (!stdout.trim()) return [];
   return stdout
     .trim()
@@ -105,9 +97,40 @@ export function parseStaleBranches(stdout: string): StaleBranch[] {
     .map((line) => {
       const clean = line.replace(/^\*\s*/, '').trim();
       const [name = '', lastCommitDate = '', author = ''] = clean.split('\x00');
-      return { name: name.trim(), lastCommitDate, author, mergedInto: 'main' };
+      return { name: name.trim(), lastCommitDate, author, mergedInto };
     })
-    .filter((b) => b.name && !PROTECTED_BRANCHES.has(b.name));
+    .filter((b) => b.name && b.name !== mergedInto && !PROTECTED_BRANCHES.has(b.name));
+}
+
+/** Read local refs only; never fetch or use the selected topic HEAD as a default. */
+async function healthBase(root: string): Promise<string | null> {
+  const { stdout } = await execFileAsync(
+    'git',
+    ['for-each-ref', '--format=%(refname)%00%(symref)', 'refs/heads/', 'refs/remotes/'],
+    { cwd: root, timeout: 5000 },
+  );
+  const refs = new Map(
+    stdout
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => {
+        const [ref, target] = line.split('\0');
+        return [ref, target] as [string, string];
+      }),
+  );
+  const defaults = [...refs].filter(
+    ([ref, target]) => ref.startsWith('refs/remotes/') && ref.endsWith('/HEAD') && refs.has(target),
+  );
+  const remoteDefault =
+    defaults.find(([ref]) => ref === 'refs/remotes/origin/HEAD')?.[1] ??
+    (defaults.length === 1 ? defaults[0][1] : null);
+  if (remoteDefault && refs.has(remoteDefault)) return remoteDefault;
+  for (const name of ['main', 'master', 'next', 'develop']) {
+    const ref = `refs/heads/${name}`;
+    if (refs.has(ref)) return ref;
+  }
+  return null;
 }
 
 export interface WorktreeHealthEntry {
@@ -185,12 +208,11 @@ export function parseRuntimeDrift(
   };
 }
 
-async function detectRuntimeDrift(repoRoot: string): Promise<RuntimeDrift | null> {
+async function detectRuntimeDrift(repoRoot: string, mainBranch: string): Promise<RuntimeDrift | null> {
   const runtimePath = process.env.RUNTIME_REPO_PATH;
   if (!runtimePath) return null;
   try {
-    // Always compare against main, not HEAD — HEAD varies per worktree (VG-1 P1 fix)
-    const mainBranch = 'refs/heads/main';
+    // Use the same resolved base as health, never the selected worktree's HEAD.
     const { stdout: mainRef } = await execFileAsync('git', ['rev-parse', '--short', mainBranch], {
       cwd: repoRoot,
       timeout: 3000,
@@ -219,7 +241,29 @@ async function detectRuntimeDrift(repoRoot: string): Promise<RuntimeDrift | null
 
 // ── Routes ──────────────────────────────────────────────────────────
 
+function isGitCommandFailure(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false;
+  const code = String((error as { code?: unknown }).code);
+  return code === 'ENOENT' || code === '128';
+}
+
+async function resolveGitRoot(
+  worktreeId: string,
+  reply: { status: (code: number) => unknown },
+): Promise<string | null> {
+  try {
+    return await getWorktreeRoot(worktreeId);
+  } catch (error) {
+    if (isGitCommandFailure(error)) {
+      reply.status(503);
+      return null;
+    }
+    throw error;
+  }
+}
+
 export const workspaceGitRoutes: FastifyPluginAsync = async (app) => {
+  addLocalOwnerGate(app);
   // GET /api/workspace/git-log
   app.get<{
     Querystring: { worktreeId?: string; limit?: string };
@@ -230,7 +274,16 @@ export const workspaceGitRoutes: FastifyPluginAsync = async (app) => {
       return { error: 'worktreeId required' };
     }
     try {
-      const root = await getWorktreeRoot(worktreeId);
+      const root = await resolveGitRoot(worktreeId, reply);
+      if (!root) return { error: 'Git is unavailable', code: 'git_unavailable' };
+      const probe = await probeGitWorkTree(root);
+      if (probe === 'unavailable') {
+        reply.status(503);
+        return { error: 'Git is unavailable', code: 'git_unavailable' };
+      }
+      if (probe === 'not-git') {
+        return { worktreeId, isGitRepository: false, commits: [] };
+      }
       const n = Math.min(Math.max(1, Number(limit) || 50), 200);
       const { stdout } = await execFileAsync(
         'git',
@@ -260,18 +313,39 @@ export const workspaceGitRoutes: FastifyPluginAsync = async (app) => {
       return { error: 'worktreeId required' };
     }
     try {
-      const root = await getWorktreeRoot(worktreeId);
-      const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-uall'], {
-        cwd: root,
-        timeout: 5000,
-        maxBuffer: 1024 * 1024,
-      });
+      const root = await resolveGitRoot(worktreeId, reply);
+      if (!root) return { error: 'Git is unavailable', code: 'git_unavailable' };
+      const probe = await probeGitWorkTree(root);
+      if (probe === 'unavailable') {
+        reply.status(503);
+        return { error: 'Git is unavailable', code: 'git_unavailable' };
+      }
+      if (probe === 'bare') {
+        reply.status(409);
+        return { error: 'Git worktree required', code: 'git_worktree_required' };
+      }
+      if (probe === 'not-git') {
+        return {
+          worktreeId,
+          isGitRepository: false,
+          branch: '',
+          staged: [],
+          unstaged: [],
+          untracked: [],
+        };
+      }
+      const status: GitStatusResult = { staged: [], unstaged: [], untracked: [] };
+      await readGitStatus(root, (entry) => appendGitStatus(status, entry));
+      for (const entries of Object.values(status)) entries.sort(compareGitStatusEntries);
       const { stdout: branchOut } = await execFileAsync('git', ['branch', '--show-current'], {
         cwd: root,
         timeout: 3000,
       });
-      return { worktreeId, branch: branchOut.trim(), ...parseGitStatus(stdout) };
+      return { worktreeId, branch: branchOut.trim(), ...status };
     } catch (e) {
+      if (e instanceof GitStatusReadError) {
+        request.log.warn({ worktreeId, gitStatus: e.diagnostics }, 'workspace Git status failed');
+      }
       if (e instanceof WorkspaceSecurityError) {
         reply.status(e.code === 'NOT_FOUND' ? 404 : 403);
         return { error: e.message };
@@ -294,7 +368,8 @@ export const workspaceGitRoutes: FastifyPluginAsync = async (app) => {
       return { error: 'invalid hash' };
     }
     try {
-      const root = await getWorktreeRoot(worktreeId);
+      const root = await resolveGitRoot(worktreeId, reply);
+      if (!root) return { error: 'Git is unavailable', code: 'git_unavailable' };
       const { stdout } = await execFileAsync('git', ['show', '--stat', '--no-color', hash], {
         cwd: root,
         timeout: 5000,
@@ -321,15 +396,35 @@ export const workspaceGitRoutes: FastifyPluginAsync = async (app) => {
       return { error: 'worktreeId required' };
     }
     try {
-      const root = await getWorktreeRoot(worktreeId);
+      const root = await resolveGitRoot(worktreeId, reply);
+      if (!root) return { error: 'Git is unavailable', code: 'git_unavailable' };
+      const probe = await probeGitWorkTree(root);
+      if (probe === 'unavailable') {
+        reply.status(503);
+        return { error: 'Git is unavailable', code: 'git_unavailable' };
+      }
+      if (probe === 'bare') {
+        reply.status(409);
+        return { error: 'Git worktree required', code: 'git_worktree_required' };
+      }
+      if (probe === 'not-git') {
+        return { isGitRepository: false, staleBranches: [], worktrees: [], runtimeDrift: null };
+      }
 
-      // 1. Stale branches: merged into main but not deleted
+      const base = await healthBase(root);
+      if (!base) {
+        reply.status(503);
+        return { error: 'Repository default branch is unavailable', code: 'git_base_unavailable' };
+      }
+      const baseName = base.replace(/^refs\/(heads|remotes)\//, '');
+      // 1. Branches merged into the repository's resolved default.
       const { stdout: mergedOut } = await execFileAsync(
         'git',
-        ['branch', '--merged', 'main', `--format=${STALE_BRANCH_FORMAT}`],
+        ['branch', '--merged', base, `--format=${STALE_BRANCH_FORMAT}`],
         { cwd: root, timeout: 5000 },
       );
-      const staleBranches = parseStaleBranches(mergedOut);
+      const localBase = base.replace(/^refs\/(?:heads\/|remotes\/[^/]+\/)/, '');
+      const staleBranches = parseStaleBranches(mergedOut, baseName).filter((branch) => branch.name !== localBase);
 
       // 2. Worktree health
       const mergedNames = new Set(staleBranches.map((b) => b.name));
@@ -340,9 +435,9 @@ export const workspaceGitRoutes: FastifyPluginAsync = async (app) => {
       const worktrees = parseWorktreeHealth(wtOut, mergedNames);
 
       // 3. Runtime drift (optional — needs RUNTIME_REPO_PATH env)
-      const runtimeDrift = await detectRuntimeDrift(root);
+      const runtimeDrift = await detectRuntimeDrift(root, base);
 
-      return { staleBranches, worktrees, runtimeDrift };
+      return { baseBranch: baseName, staleBranches, worktrees, runtimeDrift };
     } catch (e) {
       if (e instanceof WorkspaceSecurityError) {
         reply.status(e.code === 'NOT_FOUND' ? 404 : 403);

@@ -16,9 +16,19 @@ export interface RuntimeChoice {
   label: string;
   clientId: HubCatEditorFormState['clientId'];
   installed: boolean;
+  memberCarrier?: 'sdk' | 'app_server' | 'cli' | 'acp';
+  memberCarriers?: readonly ('sdk' | 'app_server' | 'cli' | 'acp')[];
+  isFirstParty?: true;
+  pluginProtocolVersion?: 1 | 2;
   agyCarrier?: 'native' | 'acp';
+  agyCarriers?: readonly ('native' | 'acp')[];
   readiness?: NativeLoginState;
   discoveryStatus?: 'configured' | 'acp_profile_missing' | 'acp_profile_invalid' | 'adapter_missing' | 'not_installed';
+  /** Existing backend setup validator accepted this exact native descriptor; display only. */
+  dshSetupSupported?: boolean;
+  dshDesktop?: boolean;
+  onboardingEligible?: boolean;
+  env?: Record<string, string>;
   models: string[];
   configuredModel?: string;
   modelSource?: 'tool_config' | 'tool_recent';
@@ -43,6 +53,7 @@ const runtimeFields = [
   'acpCommand',
   'acpAgentProvider',
   'acpStartupArgs',
+  'env',
   'acpTransport',
   'acpMaxLiveProcesses',
   'acpIdleTtlMinutes',
@@ -53,6 +64,7 @@ const runtimeFields = [
   'agyAutoApprove',
   'agyProfileId',
   'agyHomeRoot',
+  'agyTrustedWorkspaces',
 ] as const;
 type RuntimeFields = Pick<HubCatEditorFormState, (typeof runtimeFields)[number]>;
 export type RuntimeDrafts = Record<string, RuntimeFields>;
@@ -61,8 +73,14 @@ function runtimeKey(form: RuntimeFields): string {
   return JSON.stringify([
     form.clientId,
     resolveDraftCarrier(form) === 'acp'
-      ? [form.acpAgentProvider ?? '', form.acpCommand, splitCommandArgs(form.acpStartupArgs), form.acpTransport]
-      : null,
+      ? [
+          form.acpAgentProvider ?? '',
+          form.acpCommand,
+          splitCommandArgs(form.acpStartupArgs),
+          form.acpTransport,
+          Object.entries(form.env ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+        ]
+      : (form.acpAgentProvider ?? null),
   ]);
 }
 
@@ -85,6 +103,7 @@ export function rememberedRuntimes(drafts: RuntimeDrafts = {}): RuntimeChoice[] 
     clientId: form.clientId,
     installed: false,
     models: [],
+    env: form.env,
     ...(usesAgyNative(form)
       ? { agyCarrier: 'native' as const }
       : usesAgyAcp(form)
@@ -106,20 +125,27 @@ export function rememberedRuntimes(drafts: RuntimeDrafts = {}): RuntimeChoice[] 
 export function runtimeDefaults(next: RuntimeChoice, accounts: ProfileItem[] = []): RuntimeFields {
   const defaults = initialState();
   const agyNative = next.agyCarrier === 'native';
+  // Only bind a managed account when one is actually available; otherwise the
+  // runtime keeps the upstream "follow the local tool" binding.
+  const agyAccountRef = next.agyCarrier === 'acp' ? defaultAgyNativeAccountRef(accounts) : '';
   return {
     ...pickRuntime(defaults),
     clientId: next.clientId,
-    configurationSource: next.agyCarrier === 'acp' ? 'managed_account' : 'native_tool',
-    accountRef: next.agyCarrier === 'acp' ? defaultAgyNativeAccountRef(accounts) : '',
+    configurationSource: agyAccountRef ? 'managed_account' : 'native_tool',
+    accountRef: agyAccountRef,
     defaultModel: '',
     cliEffort: '',
     cliConfigArgs: [],
     commandArgs: '',
     codexSpeed: '',
     provider: '',
-    carrier: next.acp ? 'acp' : next.clientId === 'openai' ? 'app_server' : 'cli',
+    carrier:
+      next.memberCarrier ??
+      next.memberCarriers?.[0] ??
+      (next.acp ? 'acp' : next.clientId === 'openai' ? 'app_server' : 'cli'),
     acpCommand: next.acp?.command ?? '',
-    acpAgentProvider: next.acp?.agentProvider ?? null,
+    env: next.env,
+    acpAgentProvider: next.acp?.agentProvider ?? (next.id.startsWith('plugin:') ? next.id : null),
     acpStartupArgs: next.acp ? serializeCommandArgs(next.acp.startupArgs) : '',
     acpTransport: next.acp?.transport ?? 'stdio',
     acpMaxLiveProcesses: '',
@@ -130,7 +156,7 @@ export function runtimeDefaults(next: RuntimeChoice, accounts: ProfileItem[] = [
   };
 }
 
-function pickRuntime(form: RuntimeFields): RuntimeFields {
+export function pickRuntime(form: RuntimeFields): RuntimeFields {
   return {
     ...Object.fromEntries(runtimeFields.map((key) => [key, form[key]])),
     carrier: resolveDraftCarrier(form),
@@ -186,6 +212,9 @@ export function switchMemberRuntime(
   next: RuntimeChoice,
   accounts: ProfileItem[] = [],
 ): MemberDraft {
+  const carriers = next.memberCarriers ?? (next.memberCarrier ? [next.memberCarrier] : undefined);
+  if (carriers && draft.form.clientId === next.clientId && carriers.includes(draft.form.carrier))
+    return { ...draft, form: { ...draft.form, acpAgentProvider: next.id } };
   const defaults = runtimeDefaults(next, accounts);
   const nextKey = runtimeKey({ ...draft.form, ...defaults });
   const currentKey = runtimeKey(draft.form);

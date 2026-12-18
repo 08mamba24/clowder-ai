@@ -10,14 +10,16 @@ const registryPath = resolve(packageRoot, 'config/public-test-exclusions.json');
 const resolverModuleUrl = pathToFileURL(resolve(packageRoot, 'scripts/resolve-public-test-files.mjs')).href;
 
 const RECONCILED_EXCLUSIONS = [
+  '^test/send-attempt-correlation-redis\\.test\\.js$',
+  '^test/remember-(?:group-retry|original-entrypoints)\\.test\\.js$',
   '^test/alpha-managed-(?:lifecycle|materialization|scheduler|sleep)-integration\\.test\\.js$',
   '^test/alpha-browser-template-source\\.test\\.js$',
-  '^(?:test/approval\\-hub/approval\\-publication\\-redis\\-contract\\.test\\.js|test/approval\\-hub/redis\\-dispatch\\-proposal\\-store\\.test\\.js|test/approval\\-hub/redis\\-entity\\-proposal\\-dedup\\.test\\.js|test/dossier\\-distillation\\-redis\\-store\\.test\\.js|test/dossier\\-observation\\-redis\\-store\\.test\\.js|test/f254\\-freshness\\-closure\\-redis\\-store\\.test\\.js|test/f254\\-freshness\\-supplement\\-redis\\-store\\.test\\.js|test/f254\\-output\\-commit\\-redis\\-race\\.test\\.js|test/issue1371\\-redis\\-convergence\\.test\\.js|test/person\\-memory\\-redis\\-store\\.test\\.js|test/plugin\\-messaging\\-redis\\-event\\-fencing\\.test\\.js|test/plugin\\-messaging\\-redis\\-snapshot\\.test\\.js|test/plugin\\-messaging\\-redis\\-stores\\.test\\.js|test/redis\\-action\\-successor\\-lease\\-store\\.test\\.js|test/redis\\-action\\-successor\\-task\\-lifecycle\\.test\\.js|test/redis\\-backlog\\-store\\.test\\.js|test/redis\\-community\\-bootstrap\\.test\\.js|test/redis\\-community\\-event\\-log\\.test\\.js|test/redis\\-community\\-pr\\-lifecycle\\.test\\.js|test/redis\\-community\\-projector\\.test\\.js|test/redis\\-concierge\\-config\\-store\\.test\\.js|test/redis\\-connector\\-binding\\-store\\.test\\.js|test/redis\\-f168\\-phase\\-b\\-awaiting\\-external\\.test\\.js|test/redis\\-grounding\\-sample\\-store\\.test\\.js|test/redis\\-invocation\\-record\\-store\\.test\\.js|test/redis\\-label\\-store\\.test\\.js|test/redis\\-limb\\-pairing\\-persistence\\.test\\.js|test/redis\\-message\\-delivery\\-atomicity\\.test\\.js|test/redis\\-message\\-delivery\\-contracts\\.test\\.js|test/redis\\-message\\-store\\.test\\.js|test/redis\\-pr\\-tracking\\-store\\.test\\.js|test/redis\\-profile\\-update\\-proposal\\-store\\.test\\.js|test/redis\\-proposal\\-store\\-finalize\\.test\\.js|test/redis\\-proposal\\-withdraw\\.test\\.js|test/redis\\-read\\-state\\-store\\.test\\.js|test/redis\\-repo\\-comment\\-cursor\\.test\\.js|test/redis\\-runtime\\-interaction\\-store\\.test\\.js|test/redis\\-runtime\\-session\\-store\\.test\\.js|test/redis\\-session\\-chain\\-store\\.test\\.js|test/redis\\-session\\-handoff\\-disposition\\.test\\.js|test/redis\\-session\\-handoff\\-proposal\\-store\\.test\\.js|test/redis\\-summary\\-store\\.test\\.js|test/redis\\-task\\-progress\\-store\\.test\\.js|test/redis\\-task\\-store\\.test\\.js|test/redis\\-taste\\-proposal\\-recovery\\.test\\.js|test/redis\\-test\\-db\\-namespace\\.test\\.js|test/redis\\-thread\\-store\\.test\\.js|test/redis\\-tip\\-telemetry\\-sink\\.test\\.js|test/redis\\-turn\\-execution\\-store\\.test\\.js|test/redis\\-unread\\-summary\\-visibility\\-cursor\\.test\\.js|test/signal\\-intake/redis\\-signal\\-intake\\.test\\.js|test/stores/redis\\-frustration\\-issue\\-store\\-window\\.test\\.js)$',
+  '^test/scheduler/schedule-parameter-callback-journey\\.test\\.js$',
+  '^test/alpha-managed-preparation-sleep\\.test\\.js$',
+  '^(?:test/approval\\-hub/approval\\-publication\\-redis\\-contract\\.test\\.js|test/approval\\-hub/redis\\-dispatch\\-proposal\\-store\\.test\\.js|test/dossier\\-distillation\\-redis\\-store\\.test\\.js|test/dossier\\-observation\\-redis\\-store\\.test\\.js|test/f254\\-freshness\\-closure\\-redis\\-store\\.test\\.js|test/f254\\-freshness\\-supplement\\-redis\\-store\\.test\\.js|test/f254\\-output\\-commit\\-redis\\-race\\.test\\.js|test/issue1371\\-redis\\-convergence\\.test\\.js|test/plugin\\-messaging\\-redis\\-event\\-fencing\\.test\\.js|test/plugin\\-messaging\\-redis\\-snapshot\\.test\\.js|test/plugin\\-messaging\\-redis\\-stores\\.test\\.js|test/redis\\-action\\-successor\\-lease\\-store\\.test\\.js|test/redis\\-action\\-successor\\-task\\-lifecycle\\.test\\.js|test/redis\\-backlog\\-store\\.test\\.js|test/redis\\-community\\-bootstrap\\.test\\.js|test/redis\\-community\\-event\\-log\\.test\\.js|test/redis\\-community\\-pr\\-lifecycle\\.test\\.js|test/redis\\-community\\-projector\\.test\\.js|test/redis\\-concierge\\-config\\-store\\.test\\.js|test/redis\\-connector\\-binding\\-store\\.test\\.js|test/redis\\-f168\\-phase\\-b\\-awaiting\\-external\\.test\\.js|test/redis\\-grounding\\-sample\\-store\\.test\\.js|test/redis\\-invocation\\-record\\-store\\.test\\.js|test/redis\\-label\\-store\\.test\\.js|test/redis\\-limb\\-pairing\\-persistence\\.test\\.js|test/redis\\-message\\-delivery\\-atomicity\\.test\\.js|test/redis\\-message\\-delivery\\-contracts\\.test\\.js|test/redis\\-message\\-store\\.test\\.js|test/redis\\-pr\\-tracking\\-store\\.test\\.js|test/redis\\-proposal\\-store\\-finalize\\.test\\.js|test/redis\\-proposal\\-withdraw\\.test\\.js|test/redis\\-read\\-state\\-store\\.test\\.js|test/redis\\-repo\\-comment\\-cursor\\.test\\.js|test/redis\\-runtime\\-interaction\\-store\\.test\\.js|test/redis\\-runtime\\-session\\-store\\.test\\.js|test/redis\\-session\\-chain\\-store\\.test\\.js|test/redis\\-session\\-handoff\\-disposition\\.test\\.js|test/redis\\-session\\-handoff\\-proposal\\-store\\.test\\.js|test/redis\\-summary\\-store\\.test\\.js|test/redis\\-task\\-progress\\-store\\.test\\.js|test/redis\\-task\\-store\\.test\\.js|test/redis\\-test\\-db\\-namespace\\.test\\.js|test/redis\\-thread\\-store\\.test\\.js|test/redis\\-tip\\-telemetry\\-sink\\.test\\.js|test/redis\\-turn\\-execution\\-store\\.test\\.js|test/redis\\-unread\\-summary\\-visibility\\-cursor\\.test\\.js|test/signal\\-intake/redis\\-signal\\-intake\\.test\\.js|test/stores/redis\\-frustration\\-issue\\-store\\-window\\.test\\.js)$',
   '^test/redis-restore-script\\.test\\.js$',
   'workflow-sop-store',
-  '^(?:test/memory/asr\\-defer\\-receipt\\-lineage\\.test\\.js|test/memory/asr\\-write\\-opportunity\\-delivery\\-store\\.test\\.js|test/memory/asr\\-write\\-opportunity\\-terminal\\-ledger\\.test\\.js)$',
   'shared-state-wiring\\.test',
-  'write-vignette-publication-hook\\.test',
   'signal-fetcher-launchd',
   'reflection-capsule-m3',
   'root-md-slim\\.test',
@@ -25,6 +27,7 @@ const RECONCILED_EXCLUSIONS = [
   'f188-harness-consistency\\.test',
   'f236-cc-anchor-hook\\.test',
   'harness-eval/merge-gate-provenance-contract\\.test',
+  '^test/f306-native-home-provider-hooks\\.test\\.js$',
 ];
 
 async function listTestFiles(rootDir, relDir = '') {
@@ -64,7 +67,7 @@ test('registry retains only audited exclusions and drops re-admitted cases', asy
   assert.equal(
     redisEntry.audit.matchedFileCount,
     redisEntry.auditHistory[0].matchedFileCount - redisEntry.inventoryRevision.removedFiles.length,
-    'home intake retires the same two recorded source suites without adding an exclusion',
+    'the revised source audit removes only the recorded retired inventory',
   );
   assert.equal(
     redisEntry.publicAudit.matchedFileCount,
@@ -96,6 +99,9 @@ test('registry retains only audited exclusions and drops re-admitted cases', asy
     'f203-phase-i-opencode-l0',
     'github-schedule-factories',
     'f306-native-home-provider-hooks',
+    'memory-redis-resource-contracts',
+    'write-vignette-publication-hook',
+    'f332-private-w2-source-replay',
   ]) {
     assert.equal(
       registry.entries.some((entry) => entry.id === id),
@@ -133,6 +139,18 @@ test('resolver excludes source-only cc anchor hook coverage from the public gate
   assert.ok(!resolved.selectedFiles.includes('test/f236-cc-anchor-hook.test.js'));
 });
 
+test('portable Matter and preparation contracts remain public after the Host pilot retires', async () => {
+  const { resolvePublicTestFiles } = await import(resolverModuleUrl);
+  const resolved = await resolvePublicTestFiles({ packageRoot, configPath: registryPath });
+  for (const portable of [
+    'test/domains/plugin/memory-owner-route-proxy.test.js',
+    'test/work-preparation-journey.test.js',
+  ]) {
+    assert.ok(resolved.selectedFiles.includes(portable), `${portable} must remain in the public plan`);
+    assert.ok(!resolved.excludedFiles.includes(portable));
+  }
+});
+
 test('resource-only SOP coverage stays excluded while portable Codex contracts are re-admitted', async () => {
   const { resolvePublicTestFiles } = await import(resolverModuleUrl);
   const resolved = await resolvePublicTestFiles({ packageRoot, configPath: registryPath });
@@ -149,7 +167,10 @@ test('resource-only SOP coverage stays excluded while portable Codex contracts a
   assert.ok(resolved.excludedFiles.includes('test/workflow-sop-store.test.js'));
   assert.ok(!resolved.selectedFiles.includes('test/workflow-sop-store.test.js'));
 
-  for (const portableContract of ['test/codex-agent-service.test.js', 'test/codex-agent-service-l0.test.js']) {
+  for (const portableContract of [
+    'test/domains/plugin/plugin-agent-codex-app-server-transport.test.js',
+    'test/domains/plugin/declared-codex-app-server.test.js',
+  ]) {
     assert.ok(resolved.selectedFiles.includes(portableContract), `${portableContract} must stay re-admitted`);
     assert.ok(!resolved.excludedFiles.includes(portableContract), `${portableContract} must not be source-only`);
   }
@@ -169,35 +190,13 @@ test('resolver re-admits the exported Claude hooks and F296 composition coverage
   assert.ok(resolved.selectedFiles.includes('test/f296-b3b3-provider-boundary-integration.test.js'));
 });
 
-test('resolver excludes the home-only tracked post-checkout hook contract from the public gate', async () => {
-  const { resolvePublicTestFiles } = await import(resolverModuleUrl);
-  const resolved = await resolvePublicTestFiles({ packageRoot, configPath: registryPath });
-  const sourceOnlyTest = 'test/write-vignette-publication-hook.test.js';
-  assert.ok(resolved.excludedFiles.includes(sourceOnlyTest));
-  assert.ok(!resolved.selectedFiles.includes(sourceOnlyTest));
-});
-
 test('independent runtime fixtures stay in the native public selection', async () => {
   const { resolvePublicTestFiles } = await import(resolverModuleUrl);
   const resolved = await resolvePublicTestFiles({ packageRoot, configPath: registryPath });
   for (const file of [
-    'test/memory/f209-recall-fixtures.test.js',
-    'test/memory/taste-index-authority.test.js',
-    'test/capability-evolution-evaluation-owner-join.test.js',
-    'test/harness-eval/f311-capability-evolution-wakeup.test.js',
-    'test/harness-eval/f311-e0-eval-repair-owner-provider.test.js',
+    'test/domains/plugin/memory-recall-plugin-page.test.js',
+    'test/domains/plugin/taste-proposal-plugin-projection.test.js',
     'test/memory-cue-invocation-read.test.js',
-    'test/harness-eval/eval-hub-lifecycle-summary-route.test.js',
-    'test/harness-eval/eval-hub-read-model-f248-phase-b2.test.js',
-    'test/harness-eval/eval-hub-read-model.test.js',
-    'test/harness-eval/eval-hub-route.test.js',
-    'test/capability-evolution-exploration-archive-projection.test.js',
-    'test/capability-evolution-exploration-football.test.js',
-    'test/capability-evolution-exploration-integrity.test.js',
-    'test/capability-evolution-exploration-record-failures.test.js',
-    'test/harness-eval/capability-evolution-measurement-binding-resolver.test.js',
-    'test/pack-demo-integration.test.js',
-    'test/pack-integration.test.js',
   ]) {
     assert.ok(resolved.selectedFiles.includes(file), `${file} must stay selected`);
     assert.ok(!resolved.excludedFiles.includes(file), `${file} must not retain a private-fixture exclusion`);
@@ -208,14 +207,11 @@ test('resolver keeps self-contained public evidence contracts selected', async (
   const { resolvePublicTestFiles } = await import(resolverModuleUrl);
   const resolved = await resolvePublicTestFiles({ packageRoot, configPath: registryPath });
   for (const file of [
-    'test/f254-freshness-replay-provider.test.js',
-    'test/f254-provider-native-freshness.test.js',
+    'test/agent-session-contract/plugin-agent-adapter-v2-input.test.js',
     'test/capabilities-route.test.js',
     'test/embed-runtime-policy.test.js',
     'test/f254-freshness-instruction-surface.test.js',
-    'test/harness-eval/design-gate-episode-source-provider.test.js',
-    'test/harness-eval/eval-capability-tips-enable-gate.test.js',
-    'test/harness-eval/measurement-bundle-census.test.js',
+    'test/domains/plugin/evidence-search-provider.test.js',
     'test/system-prompt-builder.test.js',
   ]) {
     assert.ok(resolved.selectedFiles.includes(file), `${file} should remain a public behavior contract`);
@@ -230,9 +226,9 @@ test('focused public selection accepts only explicit files from the live selecte
   assert.deepEqual(
     selectFocusedPublicTestFiles(
       resolved,
-      'test/capabilities-route.test.js,test/harness-eval/eval-capability-tips-enable-gate.test.js',
+      'test/capabilities-route.test.js,test/domains/plugin/evidence-search-provider.test.js',
     ),
-    ['test/capabilities-route.test.js', 'test/harness-eval/eval-capability-tips-enable-gate.test.js'],
+    ['test/capabilities-route.test.js', 'test/domains/plugin/evidence-search-provider.test.js'],
   );
   assert.throws(
     () => selectFocusedPublicTestFiles(resolved, 'test/workflow-sop-store.test.js'),
@@ -314,7 +310,7 @@ test('portable synthetic memory regressions stay in the public selection', async
   const { resolvePublicTestFiles } = await import(resolverModuleUrl);
   const resolved = await resolvePublicTestFiles({ packageRoot, configPath: registryPath });
   for (const file of [
-    'test/entity-upsert-mention-scope.test.js',
+    'test/domains/plugin/entity-owner-action-proxy.test.js',
     'test/startup-recall-races.test.js',
     'test/startup-thread-index.test.js',
     'test/thread-index-startup.test.js',
@@ -333,32 +329,34 @@ test('Alpha browser home integrations are classified precisely while portable sc
   assert.deepEqual(entry.matchedFiles, ['test/alpha-browser-template-source.test.js']);
   assert.ok(resolved.excludedFiles.includes('test/alpha-browser-template-source.test.js'));
   assert.ok(resolved.selectedFiles.includes('test/alpha-browser-template.test.js'));
+  assert.ok(resolved.excludedFiles.includes('test/alpha-managed-scheduler-integration.test.js'));
+  for (const file of ['test/managed-job-status-contention.test.js', 'test/hold-ball-status-contention.test.js']) {
+    assert.ok(resolved.selectedFiles.includes(file), `${file} must retain its portable contention regressions`);
+    assert.ok(!resolved.excludedFiles.includes(file));
+  }
 });
 
-// Each file ran in the unmodified canonical public candidate; do not silently re-exclude it.
-test('canonical fixture conversions stay selected by the native public manifest', async () => {
-  const { resolvePublicTestFiles } = await import(resolverModuleUrl);
-  const selection = await resolvePublicTestFiles({ packageRoot, configPath: registryPath });
+test('remember persistence retains an exact isolated-Redis inventory', async () => {
+  const { loadPublicTestExclusions, publicTestExclusionMatchHash, resolvePublicTestFiles } = await import(
+    resolverModuleUrl
+  );
+  const registry = await loadPublicTestExclusions({ configPath: registryPath });
+  const entry = registry.entries.find((row) => row.id === 'owner-memory-redis-resource-contracts');
+  assert.ok(entry, 'Redis persistence consumers must be explicitly accounted for');
+  const expected = ['test/remember-group-retry.test.js', 'test/remember-original-entrypoints.test.js'];
+  const allFiles = await listTestFiles(resolve(packageRoot, 'test'));
+  assert.deepEqual(
+    allFiles.filter((file) => new RegExp(entry.match).test(file)),
+    expected,
+  );
+  assert.equal(entry.audit.status, 'resource_contract');
+  assert.equal(entry.audit.matchedFilesHash, publicTestExclusionMatchHash(expected));
+  const resolved = await resolvePublicTestFiles({ packageRoot, configPath: registryPath });
+  assert(expected.every((file) => resolved.excludedFiles.includes(file)));
   for (const file of [
-    'test/harness-eval/capability-evolution-measurement-issuer-security.test.js',
-    'test/harness-eval/capability-evolution-measurement-issuer.test.js',
-    'test/harness-eval/capability-evolution-measurement-source-store.test.js',
-    'test/harness-eval/measurement-decision-proof-resolver.test.js',
-    'test/harness-eval/measurement-decision-proof.test.js',
-    'test/harness-eval/publish-verdict-capability-wakeup-owner-scope.test.js',
-    'test/harness-eval/publish-verdict-capability-wakeup.test.js',
-    'test/harness-eval/publish-verdict-freshness.test.js',
-    'test/harness-eval/publish-verdict-friction.test.js',
-    'test/harness-eval/publish-verdict-measurement-validity-gate.test.js',
-    'test/harness-eval/publish-verdict-memory.test.js',
-    'test/harness-eval/publish-verdict-pipeline.test.js',
-    'test/harness-eval/publish-verdict-task-outcome-writeback-guard.test.js',
-    'test/harness-eval/publish-verdict-task-outcome.test.js',
-    'test/memory/cat-cafe-scanner-recall.test.js',
-    'test/memory/entity-seeds.test.js',
-    'test/memory/f287-billing-only-journey.test.js',
-  ]) {
-    assert.ok(selection.selectedFiles.includes(file), `${file} must remain selected`);
-    assert.ok(!selection.excludedFiles.includes(file));
-  }
+    'test/callback-remember-routes.test.js',
+    'test/domains/plugin/people-owner-plugin-routes.test.js',
+    'test/domains/plugin/people-callback-read-proxy.test.js',
+  ])
+    assert(resolved.selectedFiles.includes(file), `${file} remains a portable public contract`);
 });

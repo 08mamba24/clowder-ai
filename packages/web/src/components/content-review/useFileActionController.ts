@@ -14,7 +14,16 @@ import {
 import type { FileActionsProps } from './file-actions-contract';
 import { useFileMenuHover } from './useFileMenuHover';
 
-type FileNotice = 'failed' | 'copiedFrame' | 'copiedImage' | 'copiedPath' | 'copiedLink' | 'copiedContent';
+type FileNotice =
+  | 'noDefaultApplication'
+  | 'fileMissing'
+  | 'fileDenied'
+  | 'failed'
+  | 'copiedFrame'
+  | 'copiedImage'
+  | 'copiedPath'
+  | 'copiedLink'
+  | 'copiedContent';
 
 /** File operation state and lifetime; every entry renders these same operations. */
 export function useFileActionController({
@@ -23,6 +32,7 @@ export function useFileActionController({
   mime,
   src: providedSrc,
   mediaType,
+  pixelRegion,
   root,
   contextRef,
   target,
@@ -37,11 +47,13 @@ export function useFileActionController({
   const t = useShellCopy(artworkActionsCopy);
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null);
   const [info, setInfo] = useState<ContentFileInfo | null>(null);
+  const [infoError, setInfoError] = useState(false);
   const [notice, setNotice] = useState<FileNotice | null>(null);
   const menu = useRef<HTMLDivElement>(null),
     trigger = useRef<HTMLButtonElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>();
   const generation = useRef(0);
+  const infoRequest = useRef(0);
   const initialFocus = useRef<HTMLElement | null>(null);
   const focusOnOpen = useRef(true);
   useLayoutEffect(() => {
@@ -69,6 +81,7 @@ export function useFileActionController({
     generation.current++;
     setPosition(null);
     setInfo(null);
+    setInfoError(false);
     return () => {
       generation.current++;
       clearTimeout(timer.current);
@@ -92,8 +105,15 @@ export function useFileActionController({
     try {
       const result = await action();
       if (scope === generation.current && (message || result)) feedback(message ?? result!);
-    } catch {
-      if (scope === generation.current) feedback('failed');
+    } catch (error) {
+      if (scope !== generation.current) return;
+      if (error instanceof Error && error.message === 'default_application_unavailable') {
+        setInfo((file) => (file?.canOpenWith ? { ...file, noDefaultApplication: true } : file));
+        feedback('noDefaultApplication');
+      } else {
+        const code = error instanceof Error ? error.message : '';
+        feedback(code === 'not_found' ? 'fileMissing' : code === 'access_denied' ? 'fileDenied' : 'failed');
+      }
     }
   };
   const copyPixels = () =>
@@ -102,7 +122,7 @@ export function useFileActionController({
         const element = root?.current?.querySelector('img,video') ?? (!isVideo ? new Image() : null);
         if (!(element instanceof HTMLImageElement || element instanceof HTMLVideoElement) || !src)
           throw new Error('media_unavailable');
-        await copyArtworkPixels(element, src);
+        await copyArtworkPixels(element, src, pixelRegion);
       },
       isVideo ? 'copiedFrame' : 'copiedImage',
     );
@@ -114,25 +134,24 @@ export function useFileActionController({
     });
   const refreshInfo = () => {
     const scope = generation.current;
+    const request = ++infoRequest.current;
+    setInfo(null);
+    setInfoError(false);
     return contentFileInfo(source)
       .then((value) => {
-        if (scope === generation.current) setInfo(value);
+        if (scope === generation.current && request === infoRequest.current) setInfo(value);
       })
       .catch(() => {
-        if (scope === generation.current) feedback('failed');
+        if (scope === generation.current && request === infoRequest.current) setInfoError(true);
       });
   };
   useEffect(() => {
-    if (appearance === 'classic' && visible && link) void refreshInfo();
+    if (appearance === 'preview-fallback' && visible && link) void refreshInfo();
   }, [appearance, visible, link]);
   const openMenu = (x: number, y: number, focus = true) => {
     initialFocus.current = null;
     focusOnOpen.current = focus;
-    setInfo(null);
-    setPosition({
-      x: Math.max(8, Math.min(x, window.innerWidth - 308)),
-      y: Math.max(8, Math.min(y, window.innerHeight - 550)),
-    });
+    setPosition({ x, y });
     void refreshInfo();
   };
   useFileMenuHover(
@@ -205,7 +224,7 @@ export function useFileActionController({
     }
   }, [position, info]);
   useEffect(() => {
-    if (!position) return;
+    if (!position && !notice) return;
     const outside = (event: PointerEvent) => {
       if (
         event.target instanceof Node &&
@@ -214,9 +233,22 @@ export function useFileActionController({
       )
         setPosition(null);
     };
+    const selecting = (event: Event) => {
+      if (event.target instanceof Node && menu.current?.contains(event.target)) return;
+      if (event.type === 'selectstart' || window.getSelection()?.toString()) {
+        if (!focusOnOpen.current) setPosition(null);
+        setNotice(null);
+      }
+    };
     document.addEventListener('pointerdown', outside);
-    return () => document.removeEventListener('pointerdown', outside);
-  }, [position]);
+    document.addEventListener('selectstart', selecting);
+    document.addEventListener('selectionchange', selecting);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('selectstart', selecting);
+      document.removeEventListener('selectionchange', selecting);
+    };
+  }, [position, notice]);
   const canCopyContent = text !== undefined || ['markdown', 'html', 'jsx', 'text'].includes(kind);
   const copyContent = () => perform(() => copyContentText(source, text), 'copiedContent');
   return {
@@ -227,6 +259,8 @@ export function useFileActionController({
     position,
     setPosition,
     info,
+    infoError,
+    refreshInfo,
     notice,
     menu,
     trigger,

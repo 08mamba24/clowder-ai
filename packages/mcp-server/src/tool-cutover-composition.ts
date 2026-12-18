@@ -8,6 +8,24 @@ type CompositionInput = {
   protectedTargetSha?: string;
 };
 
+type CutoverResource = AtomicCutoverManifest['resource'];
+
+function resourceFamilies(resource: CutoverResource): readonly string[] {
+  return resource.kind === 'family' ? [resource.resourceFamily] : resource.resourceFamilies;
+}
+
+function sameResource(left: CutoverResource, right: CutoverResource): boolean {
+  if (left.kind === 'family') return right.kind === 'family' && left.resourceFamily === right.resourceFamily;
+  return (
+    right.kind === 'tightly-coupled-group' &&
+    left.groupName === right.groupName &&
+    left.evidenceRef === right.evidenceRef &&
+    left.resourceFamilies.length === right.resourceFamilies.length &&
+    left.resourceFamilies.every((family) => right.resourceFamilies.includes(family)) &&
+    right.resourceFamilies.every((family) => left.resourceFamilies.includes(family))
+  );
+}
+
 function hasFamilyDelta(input: CompositionInput, family: string): boolean {
   const before = new Map(
     input.before.filter((entry) => entry.resourceFamily === family).map((entry) => [entry.name, entry]),
@@ -41,12 +59,16 @@ function validComposition(value: unknown): value is NonNullable<AtomicCutoverMan
   );
 }
 
-function historicalMatches(input: CompositionInput, digest: string, manifestIndex: number, family: string): number[] {
+function historicalMatches(
+  input: CompositionInput,
+  digest: string,
+  manifestIndex: number,
+  resource: CutoverResource,
+): number[] {
   return input.manifests.flatMap((historical, index) =>
     index !== manifestIndex &&
     historical.composition === undefined &&
-    historical.resource.kind === 'family' &&
-    historical.resource.resourceFamily === family &&
+    sameResource(historical.resource, resource) &&
     digestGovernanceValue(historical) === digest
       ? [index]
       : [],
@@ -57,11 +79,11 @@ function resolveHistoricalIndexes(
   input: CompositionInput,
   composition: NonNullable<AtomicCutoverManifest['composition']>,
   manifestIndex: number,
-  family: string,
+  resource: CutoverResource,
 ): number[] | undefined {
   const historicalIndexes: number[] = [];
   for (const digest of composition.historicalManifestDigests) {
-    const matches = historicalMatches(input, digest, manifestIndex, family);
+    const matches = historicalMatches(input, digest, manifestIndex, resource);
     const [historicalIndex] = matches;
     if (matches.length !== 1 || historicalIndex === undefined) return undefined;
     historicalIndexes.push(historicalIndex);
@@ -78,8 +100,8 @@ export function resolveCutoverCompositions(input: CompositionInput): {
   input.manifests.forEach((manifest, manifestIndex) => {
     if (manifest.composition === undefined) return;
     const invalid = (message: string) => findings.push({ code: 'invalid-cutover-composition', manifestIndex, message });
-    if (!validComposition(manifest.composition) || manifest.resource.kind !== 'family') {
-      invalid('Cutover composition requires a closed exact-target contract for one resource family');
+    if (!validComposition(manifest.composition)) {
+      invalid('Cutover composition requires a closed exact-target contract');
       return;
     }
     const composition = manifest.composition;
@@ -87,14 +109,13 @@ export function resolveCutoverCompositions(input: CompositionInput): {
       invalid('Cutover composition rollback revision must equal its exact protected target');
       return;
     }
-    const family = manifest.resource.resourceFamily;
-    const historicalIndexes = resolveHistoricalIndexes(input, composition, manifestIndex, family);
+    const historicalIndexes = resolveHistoricalIndexes(input, composition, manifestIndex, manifest.resource);
     if (!historicalIndexes) {
-      invalid('Cutover composition must identify one unchanged historical manifest of the same family per digest');
+      invalid('Cutover composition must identify one unchanged historical manifest of the same resource per digest');
       return;
     }
     // A landed aggregate remains evidence, but cannot keep authorizing future transitions.
-    if (!hasFamilyDelta(input, family)) return;
+    if (!resourceFamilies(manifest.resource).some((family) => hasFamilyDelta(input, family))) return;
     if (!input.protectedTargetSha || composition.protectedTargetSha !== input.protectedTargetSha) {
       invalid('Active cutover composition does not match the exact protected target');
       return;

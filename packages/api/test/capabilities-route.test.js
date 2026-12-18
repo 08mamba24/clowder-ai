@@ -1,4 +1,5 @@
 // @ts-check
+import { useCapabilityWriterFixture } from './helpers/capability-writer-fixture.js';
 /**
  * Capabilities Route Tests — F041 统一能力看板 API
  *
@@ -9,7 +10,7 @@ import './helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { chmod, lstat, mkdir, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -17,9 +18,11 @@ import { fileURLToPath } from 'node:url';
 import { readAuditLog } from '../dist/config/capabilities/capability-audit.js';
 import {
   readCapabilitiesConfig,
+  resolveServersForCat,
   writeCapabilitiesConfig,
 } from '../dist/config/capabilities/capability-orchestrator.js';
 import { writeMountRules } from '../dist/config/mount/mount-rules-store.js';
+import { persistentOwnerFixture } from './helpers/persistent-capability-owner-fixture.js';
 
 const providerDirectory = (provider) => (provider === 'kimi' ? '.kimi-code' : `.${provider}`);
 
@@ -721,7 +724,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.close();
   });
 
-  it('returns CapabilityBoardResponse with items and catFamilies', async () => {
+  it('returns CapabilityBoardResponse with items and catFamilies', async (t) => {
+    useCapabilityWriterFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
@@ -946,7 +950,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     }
   });
 
-  it('includes Kimi mount state for cat-cafe skills in the board payload', async () => {
+  it('includes Kimi mount state for cat-cafe skills in the board payload', async (t) => {
+    useCapabilityWriterFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
@@ -977,8 +982,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     const Fastify = (await import('fastify')).default;
 
     const mainDir = await makeTmpDir('dir-symlink-main');
-    const projectDir = join('/tmp', `cap-route-test-dir-symlink-${Date.now()}`);
-    const homeDir = join('/tmp', `cap-route-test-home-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-dir-symlink-${Date.now()}`);
+    const homeDir = join(tmpdir(), `cap-route-test-home-${Date.now()}`);
     const sourceSkillsDir = join(findRepoRoot(), 'cat-cafe-skills');
     const prevHome = process.env.HOME;
 
@@ -1036,12 +1041,13 @@ describe('GET /api/capabilities (Fastify)', () => {
     }
   });
 
-  it('uses project mount rules for capability skill health', async () => {
+  it('uses project mount rules for capability skill health', async (t) => {
+    await persistentOwnerFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
-    const projectDir = join('/tmp', `cap-route-test-mount-rules-${Date.now()}`);
-    const homeDir = join('/tmp', `cap-route-test-mount-rules-home-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-mount-rules-${Date.now()}`);
+    const homeDir = join(tmpdir(), `cap-route-test-mount-rules-home-${Date.now()}`);
     const sourceSkillsDir = join(findRepoRoot(), 'cat-cafe-skills');
     const customClaudeRoot = join(projectDir, '.project-claude', 'skills');
     const prevHome = process.env.HOME;
@@ -1101,8 +1107,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
-    const projectDir = join('/tmp', `cap-route-test-mountpaths-health-${Date.now()}`);
-    const homeDir = join('/tmp', `cap-route-test-mountpaths-health-home-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-mountpaths-health-${Date.now()}`);
+    const homeDir = join(tmpdir(), `cap-route-test-mountpaths-health-home-${Date.now()}`);
     const sourceSkillsDir = join(findRepoRoot(), 'cat-cafe-skills');
     const prevHome = process.env.HOME;
     const sourceSkillNames = [];
@@ -1180,7 +1186,7 @@ describe('GET /api/capabilities (Fastify)', () => {
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
-    const rawProjectDir = join('/tmp', `cap-route-test-plugin-source-${Date.now()}`);
+    const rawProjectDir = join(tmpdir(), `cap-route-test-plugin-source-${Date.now()}`);
     await mkdir(rawProjectDir, { recursive: true });
     const projectDir = await realpath(rawProjectDir);
     const pluginId = 'test-project-local-source-plugin';
@@ -1244,8 +1250,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
-    const projectDir = join('/tmp', `cap-route-test-mountpaths-stale-enabled-${Date.now()}`);
-    const homeDir = join('/tmp', `cap-route-test-mountpaths-stale-enabled-home-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-mountpaths-stale-enabled-${Date.now()}`);
+    const homeDir = join(tmpdir(), `cap-route-test-mountpaths-stale-enabled-home-${Date.now()}`);
     const sourceSkillsDir = join(findRepoRoot(), 'cat-cafe-skills');
     const prevHome = process.env.HOME;
     const sourceSkillNames = [];
@@ -1311,8 +1317,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
-    const projectDir = join('/tmp', `cap-route-test-custom-health-${Date.now()}`);
-    const homeDir = join('/tmp', `cap-route-test-custom-health-home-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-custom-health-${Date.now()}`);
+    const homeDir = join(tmpdir(), `cap-route-test-custom-health-home-${Date.now()}`);
     const sourceSkillsDir = join(findRepoRoot(), 'cat-cafe-skills');
     const customSkillsDir = join('custom-client', 'skills');
     const customSkillsDirPath = join(projectDir, customSkillsDir);
@@ -1396,8 +1402,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
-    const projectDir = join('/tmp', `cap-route-test-disabled-skill-health-${Date.now()}`);
-    const homeDir = join('/tmp', `cap-route-test-disabled-skill-health-home-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-disabled-skill-health-${Date.now()}`);
+    const homeDir = join(tmpdir(), `cap-route-test-disabled-skill-health-home-${Date.now()}`);
     const sourceSkillsDir = join(findRepoRoot(), 'cat-cafe-skills');
     const claudeSkillsDir = join(projectDir, '.claude', 'skills');
     const prevHome = process.env.HOME;
@@ -1475,8 +1481,8 @@ describe('GET /api/capabilities (Fastify)', () => {
   it('does not downgrade cat-cafe source when codex project scan fails', async () => {
     const Fastify = (await import('fastify')).default;
 
-    const projectDir = join('/tmp', `cap-route-test-source-guard-${Date.now()}`);
-    const homeDir = join('/tmp', `cap-route-test-source-guard-home-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-source-guard-${Date.now()}`);
+    const homeDir = join(tmpdir(), `cap-route-test-source-guard-home-${Date.now()}`);
     const codexSkillsDir = join(projectDir, '.codex', 'skills');
     const prevHome = process.env.HOME;
 
@@ -1522,7 +1528,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     }
   });
 
-  it('does not treat cat-cafe-skills/refs as a skill', async () => {
+  it('does not treat cat-cafe-skills/refs as a skill', async (t) => {
+    useCapabilityWriterFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
@@ -1550,12 +1557,14 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.close();
   });
 
-  it('ignores broken project skill symlinks for deleted skills', async () => {
+  it('ignores broken project skill symlinks for deleted skills', async (t) => {
+    await persistentOwnerFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
-    // Use a dir under cwd (not /tmp/) so PROJECT_ALLOWED_ROOTS validation passes in public gate
-    const projectDir = join(process.cwd(), `.test-tmp-broken-skill-${Date.now()}`);
+    // Use an external temporary project: runtime descendants are remapped to
+    // the persistent workspace, which is a different boundary from stale links.
+    const projectDir = await makeTmpDir('broken-skill');
     const staleSkill = `ghost-skill-${Date.now()}`;
     const skillsDir = join(projectDir, '.claude', 'skills');
     const brokenLink = join(skillsDir, staleSkill);
@@ -1585,7 +1594,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     }
   });
 
-  it('accepts ?projectPath query param for multi-project support', async () => {
+  it('accepts ?projectPath query param for multi-project support', async (t) => {
+    await persistentOwnerFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
@@ -1594,7 +1604,7 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.ready();
 
     // Create a temp directory under /tmp (must be within allowed roots)
-    const projectDir = join('/tmp', `cap-route-test-multi-project-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-multi-project-${Date.now()}`);
     await mkdir(projectDir, { recursive: true });
 
     const res = await app.inject({
@@ -1613,7 +1623,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.close();
   });
 
-  it('keeps global capability writes persistent and rejects governance under Clowder AI descendants', async () => {
+  it('keeps global capability writes persistent and rejects governance under Clowder AI descendants', async (t) => {
+    await persistentOwnerFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
     const previousRuntimeRoot = process.env.CAT_CAFE_RUNTIME_ROOT;
@@ -1756,12 +1767,100 @@ describe('GET /api/capabilities (Fastify)', () => {
     }
   });
 
-  it('discovers antigravity MCP from homedir instead of a stale project-local file', async () => {
+  it('bootstraps a Claude tool even when the project disables its Codex namesake', async (t) => {
+    await persistentOwnerFixture(t);
+    const project = await makeTmpDir('mcp-fresh-source-switch');
+    const previousProfile = process.env.USERPROFILE;
+    if (process.platform === 'win32') process.env.USERPROFILE = process.env.HOME;
+    t.after(async () => {
+      if (process.platform === 'win32') {
+        if (previousProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = previousProfile;
+      }
+      await rm(project, { recursive: true, force: true });
+    });
+    await mkdir(join(project, '.codex'));
+    await mkdir(join(homedir(), '.claude'));
+    await writeFile(
+      join(project, '.codex', 'config.toml'),
+      '[mcp_servers.shared]\ncommand = "node"\nargs = ["codex.js"]\nenabled = false\n',
+    );
+    await writeFile(
+      join(homedir(), '.claude', 'mcp.json'),
+      JSON.stringify({ mcpServers: { shared: { command: 'node', args: ['claude.js'] } } }),
+    );
+    const Fastify = (await import('fastify')).default;
+    const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
+    const app = Fastify();
+    t.after(() => app.close());
+    await app.register(capabilitiesRoutes);
+    const response = await app.inject({
+      method: 'GET',
+      url: `/api/capabilities?projectPath=${encodeURIComponent(project)}`,
+      headers: AUTH_HEADERS,
+    });
+    assert.equal(response.statusCode, 200, response.payload);
+    const config = await readCapabilitiesConfig(project);
+    assert.ok(config);
+    assert.equal(config.capabilities.find(({ id }) => id === 'shared')?.globalEnabled, true);
+    const claude = resolveServersForCat(config, 'opus').find(({ name }) => name === 'shared');
+    assert.equal(claude?.enabled, true);
+    assert.deepEqual(claude?.args, ['claude.js']);
+    const codex = resolveServersForCat(config, 'codex').find(({ name }) => name === 'shared');
+    assert.equal(codex?.enabled, false);
+    assert.deepEqual(codex?.args, ['codex.js']);
+  });
+
+  it('prefers an enabled project declaration when automatic discovery upgrades a legacy version', async (t) => {
+    await persistentOwnerFixture(t);
+    const project = await makeTmpDir('mcp-discovery-project-priority');
+    // persistentOwnerFixture owns HOME; Node uses USERPROFILE on Windows.
+    const previousProfile = process.env.USERPROFILE;
+    if (process.platform === 'win32') process.env.USERPROFILE = process.env.HOME;
+    t.after(async () => {
+      if (process.platform === 'win32') {
+        if (previousProfile === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = previousProfile;
+      }
+      await rm(project, { recursive: true, force: true });
+    });
+    await mkdir(join(project, '.codex'));
+    await mkdir(join(homedir(), '.codex'));
+    await writeFile(
+      join(project, '.codex', 'config.toml'),
+      '[mcp_servers.shared]\ncommand = "node"\nargs = ["project.js"]\n',
+    );
+    await writeFile(
+      join(homedir(), '.codex', 'config.toml'),
+      '[mcp_servers.shared]\ncommand = "node"\nargs = ["home.js"]\nenabled = false\n',
+    );
+    await writeCapabilitiesConfig(project, { version: 2, discoveryVersion: 1, capabilities: [] });
+
+    const Fastify = (await import('fastify')).default;
+    const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
+    const app = Fastify();
+    t.after(() => app.close());
+    await app.register(capabilitiesRoutes);
+    const result = await app.inject({
+      method: 'GET',
+      url: `/api/capabilities?projectPath=${encodeURIComponent(project)}`,
+      headers: AUTH_HEADERS,
+    });
+    assert.equal(result.statusCode, 200, result.payload);
+    const config = await readCapabilitiesConfig(project);
+    assert.equal(config?.discoveryVersion, 2);
+    const source = config?.capabilities.find(({ id }) => id === 'shared')?.sourceVariants?.[0];
+    assert.equal(source?.enabled, true);
+    assert.deepEqual(source.mcpServer.args, ['project.js']);
+  });
+
+  it('discovers antigravity MCP from homedir instead of a stale project-local file', async (t) => {
+    await persistentOwnerFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
-    const projectDir = join('/tmp', `cap-route-test-antigravity-home-${Date.now()}`);
-    const homeDir = join('/tmp', `cap-route-test-antigravity-home-root-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-antigravity-home-${Date.now()}`);
+    const homeDir = join(tmpdir(), `cap-route-test-antigravity-home-root-${Date.now()}`);
     const prevHome = process.env.HOME;
     await mkdir(join(projectDir, '.gemini', 'antigravity'), { recursive: true });
     await mkdir(join(homeDir, '.gemini', 'antigravity'), { recursive: true });
@@ -1810,12 +1909,13 @@ describe('GET /api/capabilities (Fastify)', () => {
     }
   });
 
-  it('realigns stale managed cat-cafe MCP paths to the stable main repo root on GET', async () => {
+  it('realigns stale managed cat-cafe MCP paths to the stable main repo root on GET', async (t) => {
+    await persistentOwnerFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
     const { resolveMainRepoPath } = await import('../dist/utils/skill-mount.js');
 
-    const projectDir = join('/tmp', `cap-route-test-stale-cat-cafe-path-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-stale-cat-cafe-path-${Date.now()}`);
     await mkdir(projectDir, { recursive: true });
     await writeCapabilitiesConfig(projectDir, {
       version: 1,
@@ -1863,7 +1963,8 @@ describe('GET /api/capabilities (Fastify)', () => {
     }
   });
 
-  it('does not use project-local manifests to prune installed plugin skills', async () => {
+  it('does not use project-local manifests to prune installed plugin skills', async (t) => {
+    await persistentOwnerFixture(t);
     const Fastify = (await import('fastify')).default;
     const { capabilitiesRoutes } = await import('../dist/routes/capabilities.js');
 
@@ -2239,7 +2340,7 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.register(capabilitiesRoutes);
     await app.ready();
 
-    const projectDir = join('/tmp', `cap-route-test-probe-connected-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-probe-connected-${Date.now()}`);
     await mkdir(projectDir, { recursive: true });
     const probeCode = inlineProbeServerCode(process.cwd());
 
@@ -2289,7 +2390,7 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.register(capabilitiesRoutes);
     await app.ready();
 
-    const projectDir = join('/tmp', `cap-route-test-probe-override-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-probe-override-${Date.now()}`);
     await mkdir(projectDir, { recursive: true });
     const probeCode = inlineProbeServerCode(process.cwd());
 
@@ -2340,7 +2441,7 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.register(capabilitiesRoutes);
     await app.ready();
 
-    const projectDir = join('/tmp', `cap-route-test-probe-env-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-probe-env-${Date.now()}`);
     await mkdir(projectDir, { recursive: true });
     const probeCode = inlineProbeServerCode(process.cwd());
 
@@ -2390,7 +2491,7 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.register(capabilitiesRoutes);
     await app.ready();
 
-    const projectDir = join('/tmp', `cap-route-test-probe-off-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-probe-off-${Date.now()}`);
     await mkdir(projectDir, { recursive: true });
     await writeCapabilitiesConfig(projectDir, {
       version: 1,
@@ -2436,7 +2537,7 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.register(capabilitiesRoutes);
     await app.ready();
 
-    const projectDir = join('/tmp', `cap-route-test-project-override-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-route-test-project-override-${Date.now()}`);
     const prevOwner = process.env.DEFAULT_OWNER_USER_ID;
     process.env.DEFAULT_OWNER_USER_ID = 'you';
     await mkdir(projectDir, { recursive: true });
@@ -2501,7 +2602,7 @@ describe('GET /api/capabilities (Fastify)', () => {
     await app.register(capabilitiesRoutes);
     await app.ready();
 
-    const projectDir = join('/tmp', `cap-kimi-project-meta-${Date.now()}`);
+    const projectDir = join(tmpdir(), `cap-kimi-project-meta-${Date.now()}`);
     const kimiSkillsDir = join(projectDir, '.kimi-code', 'skills');
     await mkdir(join(kimiSkillsDir, 'test-skill'), { recursive: true });
 

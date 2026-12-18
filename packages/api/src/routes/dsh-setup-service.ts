@@ -2,9 +2,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveInvokeCapabilityRoot } from '../config/capabilities/invoke-capability-root.js';
-import { AcpClient } from '../domains/cats/services/agents/providers/acp/AcpClient.js';
-import { buildDshPatch, canonicalDshConfig, composeDshProviderSource, inspectDshConfig } from './dsh-setup-config.js';
-import { type DshSetupLaunch, dshSetupBootstrap, dumpDshConfig } from './dsh-setup-launch.js';
+import type { RunDshConnectionDiagnostic } from './agent-adapters/dsh-connection-diagnostic.js';
+import { type prepareDshDesktopSetup, readDshDesktopSetup } from './dsh-desktop-setup.js';
+import {
+  buildDshPatch,
+  canonicalDshConfig,
+  composeDshProviderSource,
+  dshSetupCredentialName,
+  inspectDshConfig,
+} from './dsh-setup-config.js';
+import { type DshSetupLaunch, dumpDshConfig } from './dsh-setup-launch.js';
 import { resolveDshHome } from './native-dsh-home.js';
 
 export function dshSourceProfiles(configuredHome?: string): string[] {
@@ -105,41 +112,36 @@ export async function prepareDshSetup(
     throw Error('dsh_setup_not_applied');
   return { id, path, patchHash: digest(patch), launch: prepared, provider, model };
 }
-export type PreparedDshSetup = Awaited<ReturnType<typeof prepareDshSetup>>;
+export type PreparedDshSetup = Awaited<ReturnType<typeof prepareDshSetup | typeof prepareDshDesktopSetup>>;
 
-export async function testDshSetup(prepared: PreparedDshSetup): Promise<{ sessionId: string }> {
-  if (digest(readFileSync(prepared.path, 'utf8')) !== prepared.patchHash) throw Error('dsh_setup_changed');
-  // Exactly the same bootstrap authority and cwd checks used by normal ACP calls.
-  const target = dshSetupBootstrap(prepared.launch);
-  const client = new AcpClient({
-    command: target.command,
-    args: target.args,
-    cwd: target.verifyCwd(),
-    ...(process.platform === 'win32' ? { verifyBootstrapCwd: target.verifyCwd } : {}),
-    permissionHandler: (_request, respond) => respond({ cancelled: true }),
-  });
-  try {
-    await client.initialize();
-    const session = await client.newSession(target.cwd, []);
-    const result = await client.promptCollect(
-      session.sessionId,
-      'Connection test. Reply only DSH_CONNECTION_OK. Do not use tools or access files.',
-      { timeoutMs: 60_000 },
-    );
-    const text = result.events
-      .flatMap(({ update }) => {
-        const content = update.content;
-        return update.sessionUpdate === 'agent_message_chunk' &&
-          content &&
-          !Array.isArray(content) &&
-          content.type === 'text'
-          ? [content.text]
-          : [];
-      })
-      .join('');
-    if (result.stopReason !== 'end_turn' || !text.includes('DSH_CONNECTION_OK')) throw Error('dsh_setup_test_failed');
-    return { sessionId: session.sessionId };
-  } finally {
-    await client.close();
+export async function testDshSetup(
+  prepared: PreparedDshSetup,
+  preferences: { model?: string; effort?: string },
+  run: RunDshConnectionDiagnostic,
+  signal: AbortSignal,
+  assertCurrent: () => Promise<void>,
+) {
+  const patch = readFileSync(prepared.path, 'utf8');
+  if (digest(patch) !== prepared.patchHash) throw Error('dsh_setup_changed');
+  if ('desktop' in prepared) {
+    const current = await readDshDesktopSetup(prepared.desktop);
+    const route = current.state.providers.find((item) => item.id === prepared.provider);
+    if (!route || route.credential === 'missing') throw Error('dsh_setup_credential_missing');
+    const selected = JSON.stringify([prepared.provider, prepared.model]);
+    if (preferences.model && preferences.model !== selected && preferences.model !== prepared.model)
+      throw Error('dsh_setup_changed');
+    preferences = { ...preferences, model: selected };
   }
+  const result = await run({
+    launch: prepared.launch,
+    workspace: prepared.launch.cwd,
+    preferences,
+    credentialEnvName: 'desktop' in prepared ? undefined : dshSetupCredentialName(patch, prepared.provider),
+    servers: [],
+    check: 'setup',
+    signal,
+    assertCurrent,
+  });
+  if (result.outcome !== 'passed') throw Error(result.reasonCode);
+  return { sessionId: result.sessionId };
 }

@@ -50,6 +50,29 @@ function fixture() {
 }
 
 describe('F286 exact-target aggregate cutover composition', () => {
+  it('composes only the same documented tightly coupled group', () => {
+    const input = fixture();
+    const resource = {
+      kind: 'tightly-coupled-group',
+      groupName: 'fixture-group',
+      resourceFamilies: ['subject', 'linked'],
+      evidenceRef: 'file:docs/fixture.md',
+    } as const;
+    const historical = { ...input.historical, resource };
+    const aggregate = {
+      ...input.aggregate,
+      resource,
+      composition: { protectedTargetSha, historicalManifestDigests: [digestGovernanceValue(historical)] },
+    };
+    assert.deepEqual(validateAtomicCutovers({ ...input, manifests: [historical, aggregate] }).findings, []);
+    const otherGroup = { ...aggregate, resource: { ...resource, resourceFamilies: ['subject', 'unrelated'] } as const };
+    assert.ok(
+      validateAtomicCutovers({ ...input, manifests: [historical, otherGroup] }).findings.some(
+        ({ code }) => code === 'invalid-cutover-composition',
+      ),
+    );
+  });
+
   it('accepts a complete aggregate while retaining the unchanged three-name historical sunset', () => {
     const input = fixture();
     const unchangedHistorical = JSON.stringify(input.historical);

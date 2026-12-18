@@ -4,9 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { memoryDescriptor } from '@clowder-ai/plugin-memory-contract';
 import { readCapabilitiesConfig } from '../dist/config/capabilities/capability-orchestrator.js';
 import { BundledPluginRuntimeCarrier } from '../dist/domains/plugin/builtin-runtime/carriers/bundled-runtime-carrier.js';
 import { PluginRuntimeCarrierRouter } from '../dist/domains/plugin/carrier/runtime-carrier.js';
+import {
+  MEMORY_HOST_REQUIRED_OPERATIONS,
+  MemoryPluginHost,
+} from '../dist/domains/plugin/host-surface/memory/memory-plugin-host.js';
+import { snapshotInventoryFixture } from './helpers/snapshot-inventory-fixture.js';
 
 /**
  * F202 Train C1 — clause 1 / 2 / 6 of the terminal acceptance contract
@@ -54,7 +60,7 @@ function inventoryOf(...manifests) {
     updatedAt: 0,
   }));
   const live = new Map(instances.map((instance) => [instance.pluginInstanceId, instance]));
-  return {
+  return snapshotInventoryFixture({
     snapshot: async () => ({ packages, instances: [...live.values()] }),
     transaction: async (apply) =>
       apply({
@@ -63,7 +69,7 @@ function inventoryOf(...manifests) {
           put: (record) => live.set(record.pluginInstanceId, record),
         },
       }),
-  };
+  });
 }
 
 function recordingCarrier(name, claims, calls) {
@@ -134,6 +140,55 @@ test('media revocation hook settles before carrier stop and fences a failed stop
     false,
     'stop cannot finish before revoke is durable',
   );
+});
+
+test('memory recall compatibility starts only after the old carrier actually closes', async () => {
+  const memoryProvider = new MemoryPluginHost();
+  const instanceId = 'instance-0';
+  const inventory = inventoryOf(manifest({ pluginId: 'official.memory' }));
+  await memoryProvider.admit(
+    {
+      instance: { pluginInstanceId: instanceId },
+      packageRecord: {
+        pluginId: 'official.memory',
+        provenance: { kind: 'catalog', catalogId: 'official.memory', packageName: '@clowder-ai/memory-plugin' },
+      },
+    },
+    {
+      exposes: async () => true,
+      attempt: async () => ({
+        status: 'returned',
+        value: { ...memoryDescriptor(), operations: [...MEMORY_HOST_REQUIRED_OPERATIONS, 'index.threads.recall'] },
+      }),
+    },
+  );
+  memoryProvider.markReady(instanceId);
+  const router = new PluginRuntimeCarrierRouter(inventory, undefined, { memoryProvider }, async (id) => {
+    memoryProvider.deactivate(id);
+  });
+  const entered = Promise.withResolvers();
+  const close = Promise.withResolvers();
+  let fail = true;
+  router.register({
+    ...recordingCarrier('memory-fixture', () => true, []),
+    async stop() {
+      if (!fail) return;
+      entered.resolve();
+      await close.promise;
+      throw new Error('write queue did not close');
+    },
+  });
+  const stopping = router.stop(instanceId);
+  const refused = assert.rejects(stopping, /write queue did not close/);
+  await entered.promise;
+  const readyWhileClosing = memoryProvider.isReady();
+  close.resolve();
+  await refused;
+  assert.equal(readyWhileClosing, false);
+  assert.equal(memoryProvider.isReady(), false);
+  fail = false;
+  await router.stop(instanceId);
+  assert.equal(memoryProvider.isReady(), false);
 });
 
 test('declared skills activate independently of the selected runtime carrier', async (t) => {
@@ -261,4 +316,37 @@ test('a bundled runtime claims the package it declares — the router never name
 
   await carrier.start('instance-0');
   assert.deepEqual(started, ['instance-0']);
+});
+
+test('runtime readiness is announced only after a successful uncanceled carrier start', async () => {
+  for (const outcome of ['ready', 'failed', 'stopped']) {
+    const reached = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const ready = [];
+    const router = new PluginRuntimeCarrierRouter(
+      inventoryOf(manifest()),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (instanceId) => ready.push(instanceId),
+    );
+    router.register({
+      ...recordingCarrier('fixture', () => true, []),
+      async start() {
+        reached.resolve();
+        await released.promise;
+        if (outcome === 'failed') throw new Error('start_failed');
+      },
+    });
+    const starting = router.start('instance-0');
+    await reached.promise;
+    assert.deepEqual(ready, [], 'registration during start is not runtime-ready');
+    if (outcome === 'stopped') await router.stop('instance-0');
+    released.resolve();
+    if (outcome === 'failed') await assert.rejects(starting, /start_failed/);
+    else if (outcome === 'stopped') await assert.rejects(starting, /activation changed/i);
+    else await starting;
+    assert.deepEqual(ready, outcome === 'ready' ? ['instance-0'] : []);
+  }
 });

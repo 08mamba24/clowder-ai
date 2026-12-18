@@ -16,13 +16,13 @@
  */
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import { createRebuildFixtureService } from './helpers/acp-rebuild-fixture.js';
 import { runRoute } from './helpers/cold-rebuild-bootstrap-degradation-fixture.js';
 import { canonicalTestMessageInput } from './helpers/message-from-fixtures.js';
 
 const { MessageStore } = await import('../dist/domains/cats/services/stores/ports/MessageStore.js');
 const { DeliveryCursorStore } = await import('../dist/domains/cats/services/stores/ports/DeliveryCursorStore.js');
 const { REBUILD_CONTEXT_MAX_TOTAL_TOKENS } = await import('../dist/domains/cats/services/context/ContextAssembler.js');
-const { AcpAgentService } = await import('../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js');
 const { buildIncrementalRebuildReplay, INCREMENTAL_REBUILD_REPLAY_SCAN_LIMIT } = await import(
   '../dist/domains/cats/services/agents/routing/incremental-rebuild-replay.js'
 );
@@ -123,23 +123,15 @@ function realAcpCarrierWithoutResume(catId) {
     async *promptStream(sessionId, input) {
       prompted.push(input.prompt ?? input);
       yield { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '蓝莓' } } };
+      return 'end_turn';
     },
   };
-  const service = new AcpAgentService({
-    catId,
-    pool: {
-      async acquire(poolKey) {
-        return { client, poolKey, release() {} };
-      },
-      sealSession(_poolKey, sessionId) {
-        sealed.push(sessionId);
-      },
+  const service = createRebuildFixtureService(catId, client, (requestedId) => ({
+    resumeAvailable: true,
+    sealRequestedSession() {
+      sealed.push(requestedId);
     },
-    poolKey: { projectPath: '/tmp', providerProfile: 'native' },
-    projectRoot: '/tmp',
-    providerName: 'dsh',
-    modelName: '',
-  });
+  }));
   return { service, prompted, sealed };
 }
 

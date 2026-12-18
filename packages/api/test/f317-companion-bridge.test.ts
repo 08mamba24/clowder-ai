@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { CONCIERGE_CONFIG_DEFAULTS, catRegistry, createCompanionIdentitySnapshot } from '@cat-cafe/shared';
+import { catRegistry, createCompanionIdentitySnapshot } from '@cat-cafe/shared';
 import { validateCompanionReply as validateCompanionReplyBeta20 } from '@clowder-ai/plugin-contract-beta20';
 import { validateCompanionReply } from '@clowder-ai/plugin-contract-beta21';
 import cookie from '@fastify/cookie';
@@ -23,6 +23,10 @@ import {
 import { sessionAuthPlugin, sessionRoute } from '../src/infrastructure/session-auth.js';
 import { conciergeRoutes } from '../src/routes/concierge.js';
 import { requirePluginOwnerLocalAccess } from '../src/routes/plugin-access-guards.js';
+import {
+  companionConfigurationFixture,
+  fixtureSupportsLiveCarrier,
+} from './helpers/companion-configuration-fixture.js';
 
 const { toPublishedWindowReply } = createRequire(import.meta.url)('../../../desktop/plugin-window/window.cjs');
 
@@ -47,15 +51,13 @@ async function fixture() {
   await app.register(sessionAuthPlugin);
   await app.register(sessionRoute, { ownerUserId: 'bridge-owner' });
   const config = new MemoryConciergeConfigStore();
-  await config.put('bridge-owner', {
-    ...CONCIERGE_CONFIG_DEFAULTS,
-    dutyCatProfileId: 'opus',
-    displayName: 'My familiar companion',
-  });
+  const companion = companionConfigurationFixture({ dutyCatProfileId: 'opus', displayName: 'My familiar companion' });
   const messages = new MessageStore();
-  const threads = new ConciergeThreadService({ threadStore: new ThreadStore(), conciergeConfigStore: config });
+  const threads = new ConciergeThreadService({ threadStore: new ThreadStore(), companionSettings: companion.read });
   await app.register(conciergeRoutes, {
+    supportsLiveCarrier: fixtureSupportsLiveCarrier,
     conciergeConfigStore: config,
+    companionSettings: companion.read,
     conciergeThreadService: threads,
     conciergeRelayStore: new MemoryConciergeRelayStore(),
     conciergeConfirmationStore: new MemoryConciergeConfirmationStore(),
@@ -148,6 +150,7 @@ async function fixture() {
         sourceMessageId: 'source-1',
         scene: '一起看设计稿',
         quote: '保留一点呼吸感',
+        resolvedQuotes: '',
         takeaway: '重要的是留白',
         tags: '["留白"]',
         dimension: 'visual-quality',
@@ -219,7 +222,7 @@ async function fixture() {
       return true;
     },
   };
-  const bridge = new CompanionHostBridge(options);
+  const bridge = new CompanionHostBridge({ ...options, supportsLiveCarrier: fixtureSupportsLiveCarrier });
   const bridges = [bridge];
   const cleanup = async () => {
     try {
@@ -241,7 +244,7 @@ async function fixture() {
     opened,
     cleanup,
     reopen: () => {
-      const next = new CompanionHostBridge(options);
+      const next = new CompanionHostBridge({ ...options, supportsLiveCarrier: fixtureSupportsLiveCarrier });
       bridges.push(next);
       return next;
     },
@@ -276,6 +279,7 @@ test('private text timing binds the Host call and cannot cross a stop during lea
   let authPause: Promise<void> | undefined;
   let entered: (() => void) | undefined;
   const bridge = new CompanionHostBridge({
+    supportsLiveCarrier: fixtureSupportsLiveCarrier,
     ...f.options,
     assertCurrent: async () => {
       await f.options.assertCurrent();
@@ -382,7 +386,11 @@ test('idle typing uses the existing owner conversation and duty cat without prep
 test('beta.21 history exposes only author-matched saved identity while beta.20 remains strict', async (t) => {
   const f = await fixture();
   t.after(f.cleanup);
-  const bridge = new CompanionHostBridge({ ...f.options, publicCompanionV2: true });
+  const bridge = new CompanionHostBridge({
+    supportsLiveCarrier: fixtureSupportsLiveCarrier,
+    ...f.options,
+    publicCompanionV2: true,
+  });
   t.after(() => bridge.close());
 
   const history = await bridge.request({ kind: 'conversation.read' });
@@ -514,6 +522,7 @@ test('F221 private trial expires and simultaneous confirmations consume one nonc
           sourceMessageId: 'source',
           scene: '场景',
           quote: '原话',
+          resolvedQuotes: '',
           takeaway: '',
           tags: '[]',
           dimension: 'visual-quality',

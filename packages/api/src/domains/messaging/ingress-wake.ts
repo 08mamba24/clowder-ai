@@ -1,6 +1,17 @@
-import { type CatId, type ConnectorSource, getConnectorDefinition, type MessageContent } from '@cat-cafe/shared';
+import {
+  type CatId,
+  type ConnectorSource,
+  getConnectorDefinition,
+  type MessageContent,
+  type RichMessageExtra,
+} from '@cat-cafe/shared';
+import { emitStoredMessageUpdated } from '../cats/services/agents/invocation/lifecycle-message-update.js';
+import type { IMessageStore } from '../cats/services/stores/ports/MessageStore.js';
 import { MessagingError } from './contract/host-types.js';
 import type { MessagingLedger } from './ledger.js';
+import { settlePublishedTargetResponse } from './target-response/state.js';
+
+export type PluginMessageWake = 'auto' | { readonly catId: string; readonly exact?: true };
 
 /**
  * The Host collaborators an authenticated ingress needs. Offered at the `createMessagingDomain`
@@ -51,8 +62,12 @@ export function broadcastIngress(
     readonly messageId: string;
     readonly instanceId: string;
     readonly content: string;
+    readonly extra?: { readonly targetResponseResult: import('@cat-cafe/shared').TargetResponseResult };
+    readonly replyTo?: string;
+    readonly contentBlocks?: readonly MessageContent[];
     readonly source: ConnectorSource;
     readonly timestamp: number;
+    readonly rich?: RichMessageExtra;
   },
 ): void {
   deps.socketManager?.broadcastToRoom(`thread:${input.threadId}`, 'connector_message', {
@@ -62,7 +77,11 @@ export function broadcastIngress(
       type: 'connector' as const,
       from: { kind: 'plugin' as const, instanceId: input.instanceId },
       content: input.content,
+      ...(input.extra ? { extra: input.extra } : {}),
+      ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
+      ...(input.contentBlocks === undefined ? {} : { contentBlocks: input.contentBlocks }),
       source: input.source,
+      ...(input.rich === undefined ? {} : { extra: { rich: input.rich } }),
       timestamp: input.timestamp,
     },
   });
@@ -72,7 +91,8 @@ export function broadcastIngress(
 export interface ResolvedIngress {
   readonly deps: MessagingIngressWakeDeps;
   readonly source: ConnectorSource;
-  readonly wake?: 'auto' | { readonly catId: string };
+  readonly wake?: PluginMessageWake;
+  readonly assertAdmissionCurrent?: () => Promise<void>;
 }
 
 /**
@@ -91,13 +111,33 @@ export async function deliverIngressEffectsOnce(
     userId: string;
     messageId: string;
     content: string;
+    replyTo?: string;
     contentBlocks?: readonly MessageContent[];
     sender?: { readonly id: string; readonly name?: string };
     timestamp: number;
+    /** The stored message's `extra.rich`, as the store read returns it. */
+    rich?: RichMessageExtra;
     ingress: ResolvedIngress;
+    messageStore?: IMessageStore;
   },
 ): Promise<void> {
   const { ingress } = input;
+  let resultMetadata: import('@cat-cafe/shared').TargetResponseResult | undefined;
+  if (input.messageStore) {
+    const stored = await input.messageStore.getById(input.messageId);
+    resultMetadata = stored?.extra?.targetResponseResult;
+    const carrier = stored ? await settlePublishedTargetResponse(input.messageStore, stored) : undefined;
+    if (carrier)
+      emitStoredMessageUpdated(
+        {
+          emitToUser(_owner, event, data) {
+            ingress.deps.socketManager?.broadcastToRoom(`thread:${input.threadId}`, event, data);
+          },
+        },
+        input.userId,
+        carrier,
+      );
+  }
   const receipt = { messageId: input.messageId };
   const { instanceId, idempotencyKey } = input;
 
@@ -112,8 +152,12 @@ export async function deliverIngressEffectsOnce(
         messageId: input.messageId,
         instanceId: input.instanceId,
         content: input.content,
+        ...(resultMetadata ? { extra: { targetResponseResult: resultMetadata } } : {}),
+        ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
+        ...(input.contentBlocks === undefined ? {} : { contentBlocks: input.contentBlocks }),
         source: ingress.source,
         timestamp: input.timestamp,
+        ...(input.rich === undefined ? {} : { rich: input.rich }),
       });
     }
   }
@@ -129,6 +173,7 @@ export async function deliverIngressEffectsOnce(
     throw new MessagingError('RETRYABLE_INFLIGHT', 'ingress wake is owned by a concurrent attempt — retry');
 
   try {
+    await ingress.assertAdmissionCurrent?.();
     const outcome = await ingress.deps.invokeTrigger.trigger(
       input.threadId,
       ingress.wake === 'auto' ? undefined : (ingress.wake.catId as CatId),
@@ -136,7 +181,7 @@ export async function deliverIngressEffectsOnce(
       input.content,
       input.messageId,
       input.contentBlocks,
-      undefined,
+      ingress.wake !== 'auto' && ingress.wake.exact === true ? { exactTarget: true } : undefined,
       input.sender,
     );
     if (outcome === 'full') {

@@ -123,8 +123,8 @@ describe('Dual-path validation: AssembleBridge + HookPipeline', () => {
     // S4: Collaboration format (callable mentions)
     assert.ok(output.includes('@codex'), 'Output should include callable mention from S4');
 
-    // Event count: all 22 session-init hooks should produce events
-    assert.equal(result.events.length, 22, `Expected 22 session events, got ${result.events.length}`);
+    // Event count: all 17 session-init hooks should produce events
+    assert.equal(result.events.length, 17, `Expected 17 session events, got ${result.events.length}`);
   });
 
   it('per-turn pipeline output from bridge input contains expected segments', () => {
@@ -182,14 +182,15 @@ describe('Dual-path validation: AssembleBridge + HookPipeline', () => {
       assert.ok(firedIds.includes(id), `${id} should fire`);
     }
 
-    // D20 automatic Signal article injection is retired; keep all 23 active hooks.
-    assert.equal(result.events.length, 23, `Expected 23 per-turn events, got ${result.events.length}`);
+    assert.equal(result.events.length, 21, `Expected 21 per-turn events, got ${result.events.length}`);
     assert.ok(
       result.events.some((event) => event.hookId === 'D21'),
       'D21 session mailbox remains registered',
     );
-    assert.ok(!result.events.some((event) => event.hookId === 'D20'), 'Retired article hook is absent from trace');
-    assert.ok(!result.patches.some((patch) => patch.hookId === 'D20'), 'Retired article hook produces no prompt patch');
+    for (const id of ['D12', 'D20']) {
+      assert.ok(!result.events.some((event) => event.hookId === id), `${id} retired hook is absent from trace`);
+      assert.ok(!result.patches.some((patch) => patch.hookId === id), `${id} retired hook produces no prompt patch`);
+    }
   });
 
   it('combined pipeline output is substantial (AC-P2-14)', () => {
@@ -215,7 +216,7 @@ describe('Dual-path validation: AssembleBridge + HookPipeline', () => {
     const tr = pipeline.executeStage('per-turn', { ...input, mode: 'serial', chainIndex: 1, chainTotal: 2 });
     const all = [...sr.events, ...tr.events];
 
-    assert.ok(all.length >= 40, `Expected ≥40 events, got ${all.length}`);
+    assert.equal(all.length, hookRegistry.getAllHooks().length);
     for (const event of all) {
       assert.ok(event.hookId, 'hookId required');
       assert.ok(event.stage, 'stage required');

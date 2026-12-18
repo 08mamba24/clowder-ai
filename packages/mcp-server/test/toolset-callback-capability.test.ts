@@ -52,6 +52,7 @@ describe('callback capability projection', () => {
     const surface = names(buildMemoryTools(READONLY_WITHOUT_CALLBACK));
     const withheldTools = [
       'cat_cafe_get_recall_metrics',
+      'cat_cafe_find_memory',
       'cat_cafe_read_meeting_artifact', // mcp-cutover-negative-reference: absence
     ];
     for (const withheld of withheldTools) {
@@ -62,7 +63,6 @@ describe('callback capability projection', () => {
       'cat_cafe_list_external_runtime_sessions',
       'cat_cafe_read_external_runtime_session',
       'cat_cafe_list_session_chain',
-      'cat_cafe_graph_resolve',
     ]) {
       assert.ok(surface.includes(kept), `${kept} has a local-process path and must stay advertised`);
     }

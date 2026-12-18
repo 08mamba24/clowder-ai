@@ -30,7 +30,7 @@ const HELPER_CAT_EMPTY_UI_WINDOW_TOKENS: Record<string, number> = {
   minimax: 400_000,
 };
 
-export type ContextCapacitySource = 'reported' | 'manual' | 'catalog' | 'unresolved';
+export type ContextCapacitySource = 'reported' | 'observed' | 'manual' | 'catalog' | 'unresolved';
 
 export interface ResolvedContextCapacity {
   /** Effective context window tokens (total capacity). */

@@ -14,9 +14,16 @@ import {
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { debuglog } from 'node:util';
+import { debuglog, isDeepStrictEqual } from 'node:util';
 import { macProcessEnvironmentCommand } from '#process-environment-snapshot';
-import { CLI_PROCESS_OWNER_ENV } from './cli-process-environment.js';
+import { persistCliExecutionStopEvidence } from './cli-execution-stop-evidence.js';
+import { CLI_PROCESS_OWNER_ENV, processTableEnvironment } from './cli-process-environment.js';
+import {
+  isCLocaleProcessStart,
+  legacyProcessStartOf,
+  withLegacyProcessStarts,
+  withLegacyProcessStartsSync,
+} from './cli-process-legacy-start.js';
 
 export { CLI_PROCESS_OWNER_ENV } from './cli-process-environment.js';
 export const CLI_EXECUTION_ID_ENV = 'CAT_CAFE_EXECUTION_ID';
@@ -35,6 +42,9 @@ export interface UnixProcessIdentity {
   pgid: number;
   startedAt: string;
 }
+
+/** Anything carrying a recorded process start; only `startedAt` decides identity. */
+export type ProcessStartIdentity = Pick<UnixProcessIdentity, 'startedAt'> & Partial<UnixProcessIdentity>;
 
 export interface UnixProcessSnapshotEntry extends UnixProcessIdentity {
   commandAndEnvironment?: string;
@@ -73,7 +83,9 @@ export interface CliExecutionOwnerSnapshot {
 export interface CliExecutionOwnerTermination {
   matched: number;
   signaled: number;
+  /** Complete control-plane access is distinct from confirmed process retirement. */
   complete: boolean;
+  stopped: boolean;
 }
 
 export interface CliExecutionOwnerService {
@@ -152,6 +164,10 @@ function attachLinuxProcEnvironment(entry: UnixProcessSnapshotEntry, includeEnvi
   const environment = readLinuxProcEnvironmentSync(entry.pid);
   if (environment === undefined) delete entry.commandAndEnvironment;
   else entry.commandAndEnvironment = environment;
+}
+
+function parseLegacyStartLine(line: string): UnixProcessSnapshotEntry | null {
+  return parseSnapshotLine(line, false);
 }
 
 function parseSnapshotLine(line: string, includeEnvironment: boolean): UnixProcessSnapshotEntry | null {
@@ -362,9 +378,8 @@ export function readUnixProcessSnapshotSync(
       : { file: '/bin/ps', args: buildUnixProcessSnapshotArgs(options.includeEnvironment === true, pids) };
   if (options.includeEnvironment) processDebug('ownership-process-table-scan');
   const result = spawnSync(command.file, command.args, {
-    // Pin language, but retain TZ: persisted lstart identities use local wall time.
-    env: { ...process.env, LANG: 'C', LC_ALL: 'C' },
     encoding: 'utf8',
+    env: processTableEnvironment(),
     timeout: CLI_PROCESS_SNAPSHOT_TIMEOUT_MS,
     maxBuffer: options.includeEnvironment ? 32 * 1024 * 1024 : 4 * 1024 * 1024,
   });
@@ -391,7 +406,7 @@ export function readUnixProcessSnapshotSync(
     attachLinuxProcEnvironment(entry, options.includeEnvironment === true);
     snapshot.set(entry.pid, entry);
   }
-  return snapshot;
+  return withLegacyProcessStartsSync(snapshot, options.includeEnvironment === true, pids, parseLegacyStartLine);
 }
 
 /** Non-blocking process-table read for request paths. Reapers keep the sync form. */
@@ -415,8 +430,8 @@ export function readUnixProcessSnapshot(
       command.file,
       command.args,
       {
-        env: { ...process.env, LANG: 'C', LC_ALL: 'C' },
         encoding: 'utf8',
+        env: processTableEnvironment(),
         timeout: CLI_PROCESS_SNAPSHOT_TIMEOUT_MS,
         maxBuffer: options.includeEnvironment ? 32 * 1024 * 1024 : 4 * 1024 * 1024,
       },
@@ -446,41 +461,22 @@ export function readUnixProcessSnapshot(
           }
           snapshot.set(entry.pid, entry);
         }
-        resolveSnapshot(snapshot);
+        resolveSnapshot(
+          await withLegacyProcessStarts(snapshot, options.includeEnvironment === true, pids, parseLegacyStartLine),
+        );
       },
     );
   });
 }
 
-const PS_WEEKDAYS: Record<string, string> = {
-  日: 'Sun',
-  一: 'Mon',
-  二: 'Tue',
-  三: 'Wed',
-  四: 'Thu',
-  五: 'Fri',
-  六: 'Sat',
-};
-const PS_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-function normalizeLegacyProcessStart(startedAt: string): string {
-  // zh_CN BSD ps emits four date fields. The former five-field parser also
-  // persisted the first command token; remove it only for that known format.
-  const match = /^([日一二三四五六])\s+(\d{1,2})月\/(\d{1,2})\s+(\d{2}:\d{2}:\d{2})\s+(\d{4})(?:\s+\S+)?$/u.exec(
-    startedAt,
-  );
-  if (!match) return startedAt;
-  const month = PS_MONTHS[Number(match[2]) - 1];
-  const day = Number(match[3]);
-  if (!month || day < 1 || day > 31) return startedAt;
-  return `${PS_WEEKDAYS[match[1]]} ${month} ${day} ${match[4]} ${match[5]}`;
-}
-
-export function sameUnixProcess(expected: UnixProcessIdentity, actual: UnixProcessIdentity | undefined): boolean {
-  return (
-    actual !== undefined &&
-    normalizeLegacyProcessStart(actual.startedAt) === normalizeLegacyProcessStart(expected.startedAt)
-  );
+/**
+ * Exact PID/start identity. A start recorded before the #2025 locale fix is compared only with the same
+ * process read the way that build read it, so the format change alone never makes a live owner look gone.
+ */
+export function sameUnixProcess(expected: ProcessStartIdentity, actual: ProcessStartIdentity | undefined): boolean {
+  if (!actual) return false;
+  if (actual.startedAt === expected.startedAt) return true;
+  return !isCLocaleProcessStart(expected.startedAt) && legacyProcessStartOf(actual) === expected.startedAt;
 }
 
 function containsOwnerToken(text: string | undefined, ownerId: string): boolean {
@@ -685,12 +681,44 @@ export function createCliExecutionOwnerService(
     async terminateExact(execution) {
       const { records, complete } = readRecoverableRecords();
       const snapshot = await ownerIdentitySnapshot(records, processSnapshotReader);
-      if (!snapshot) return { matched: 0, signaled: 0, complete: false };
+      if (!snapshot) return { matched: 0, signaled: 0, complete: false, stopped: false };
       // An unreadable manifest may belong to the same execution scope. Do not
       // perform a partial destructive cancel while exact ownership is unknown.
-      if (!complete) return { matched: 0, signaled: 0, complete: false };
+      if (!complete) return { matched: 0, signaled: 0, complete: false, stopped: false };
       const result = terminateCliExecutionOwner(execution, records, snapshot, options.kill ?? process.kill);
-      return { matched: result.matched, signaled: result.signaled, complete: result.failed === 0 };
+      const originalScope = records.filter(
+        ({ manifest }) => manifest.execution && sameCliExecutionScope(manifest.execution, execution),
+      );
+      const after = readRecoverableRecords();
+      const scope = [
+        ...originalScope,
+        ...after.records.filter(
+          ({ manifest }) => manifest.execution && sameCliExecutionScope(manifest.execution, execution),
+        ),
+      ];
+      // Retain original birth identities even if a manifest disappeared after
+      // signaling, and veto a new live child in this same execution scope.
+      const identities = scope.flatMap(({ manifest }) =>
+        manifest.root ? [manifest.supervisor, manifest.root] : [manifest.supervisor],
+      );
+      const observed = await processSnapshotReader({ pids: [...new Set(identities.map(({ pid }) => pid))] });
+      const current = readRecoverableRecords();
+      const sameScopeObserved = current.records
+        .filter(({ manifest }) => manifest.execution && sameCliExecutionScope(manifest.execution, execution))
+        .every(({ manifest }) => scope.some((record) => isDeepStrictEqual(record.manifest, manifest)));
+      return {
+        matched: result.matched,
+        signaled: result.signaled,
+        complete: result.failed === 0,
+        stopped:
+          result.failed === 0 &&
+          after.complete &&
+          current.complete &&
+          sameScopeObserved &&
+          originalScope.length > 0 &&
+          observed !== null &&
+          identities.every((identity) => !sameUnixProcess(identity, observed.get(identity.pid))),
+      };
     },
   };
 }
@@ -756,6 +784,8 @@ export function quarantineInvalidCliProcessOwnerManifests(
 }
 
 export function completeCliProcessOwnerCleanup(record: CliProcessOwnerRecord): void {
+  // Preserve exact stopped-tree proof before removing its only durable ownership join.
+  persistCliExecutionStopEvidence(record);
   if (record.manifest.socketDirectory) {
     if (!isValidatedCodexSocketDirectory(record.manifest.socketDirectory)) {
       throw new Error('refusing unsafe socket directory cleanup');

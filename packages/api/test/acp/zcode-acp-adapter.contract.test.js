@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { AVAILABLE_MODELS, ZCODE_PROTOCOL } from './helpers/zcode-0.16.3-fixtures.mjs';
-import { assistantText, startAdapter } from './helpers/zcode-acp-test-harness.mjs';
+import { assistantText, fakeBin, startAdapter } from './helpers/zcode-acp-test-harness.mjs';
 
 const {
   diagnoseZcodeSpawnReady,
@@ -793,9 +793,60 @@ describe('ZCode ACP adapter native tool updates', () => {
 });
 
 describe('ZCode native tool events through the routing/storage pipeline', () => {
+  it('calls the app-server through the configured Host member and retires its carrier after each turn', async (t) => {
+    const { createConfiguredAcpMember } = await import(
+      '../../dist/domains/cats/services/agents/session-contract/configured-acp-member.js'
+    );
+    const dir = mkdtempSync(join(tmpdir(), 'zcode-host-member-'));
+    const isolatedHome = join(dir, 'home');
+    const environment = {
+      CAT_CAFE_ZCODE_BIN: fakeBin,
+      CAT_CAFE_ZCODE_HOME: isolatedHome,
+      ANTHROPIC_API_KEY: 'fixture-provider-key',
+    };
+    const previous = Object.fromEntries(Object.keys(environment).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, environment);
+    let member;
+    t.after(async () => {
+      await member?.stop();
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const model = 'GLM-5.2';
+    member = createConfiguredAcpMember({
+      config: { id: 'zcode-host-fixture', clientId: 'acp', defaultModel: model, mcpSupport: false },
+      acpConfig: { command: 'zcode', startupArgs: [], supportsMultiplexing: true, pool: { maxLiveProcesses: 1 } },
+      projectRoot: dir,
+      model,
+    });
+    for (const invocationId of ['first', 'second']) {
+      const messages = [];
+      for await (const message of member.service.invoke('Reply PONG', { invocationId, workingDirectory: dir })) {
+        messages.push(message);
+      }
+      assert.deepEqual(
+        messages.filter(({ type }) => type === 'error'),
+        [],
+      );
+      assert.equal(
+        messages
+          .filter(({ type }) => type === 'text')
+          .map(({ content }) => content)
+          .join(''),
+        'PONG',
+      );
+      assert.equal(member.getMetrics().liveProcessCount, 0);
+    }
+    assert.equal(member.getMetrics().coldStartCount, 2);
+    assert.ok(existsSync(join(isolatedHome, '.zcode', 'cli', 'sessions.json')));
+  });
+
   it('keeps paired tool_use/tool_result with full input and a restorable output layout', async () => {
     const { createAcpSessionState, transformAcpEvent } = await import(
-      '../../dist/domains/cats/services/agents/providers/acp/acp-event-transformer.js'
+      '../../dist/domains/cats/services/agents/session-contract/acp-event-projection.js'
     );
     const { createRoutingMessageTransform, toStoredToolEvent } = await import(
       '../../dist/domains/cats/services/agents/routing/route-helpers.js'

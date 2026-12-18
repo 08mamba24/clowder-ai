@@ -3,8 +3,28 @@ import assert from 'node:assert/strict';
 import { readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { configuredAcpMemberForAdmission } from './helpers/configured-acp-member.js';
 import { assertInheritedHostAuthorityCleared, directMcpContract } from './helpers/direct-mcp-contract.js';
 import { capabilityFile, fixture, managed, memberIds, providers, putConfig } from './helpers/invoke-mcp-workspace.js';
+
+test('ACP capture preserves explicit project authorization before any provider lease', async (t) => {
+  const f = fixture(t);
+  putConfig(f.main, [managed({ globalEnabled: false, blockedCats: [] })]);
+  putConfig(f.project, [managed({ globalEnabled: false, blockedCats: [] })]);
+  const service = configuredAcpMemberForAdmission(t, {
+    projectRoot: f.runtime,
+    config: { id: 'codex', clientId: 'acp', defaultModel: 'fixture', configurationSource: 'native_tool' },
+    model: '',
+    acpConfig: { mcpWhitelist: ['cat-cafe-collab'] },
+  }).service;
+  const capture = async (workingDirectory) =>
+    (await service.captureInvocationOptions({ workingDirectory })).frozenAcpMcpServers.map((server) => server.name);
+  assert.deepEqual(await capture(f.main), []);
+  assert.deepEqual(await capture(f.project), ['cat-cafe-collab']);
+  putConfig(f.project, [managed({ globalEnabled: false, blockedCats: ['codex'] })]);
+  assert.deepEqual(await capture(f.project), []);
+});
 
 function transport(provider, server, _name) {
   // Codex's fixture already checks the relay in upstreamMcpServersFromArgs.
@@ -20,14 +40,14 @@ function transport(provider, server, _name) {
 }
 
 for (const [provider, invoke] of Object.entries(providers)) {
-  test(`${provider}: default Alpha capabilities come from workspace; binaries remain in Alpha`, async (t) => {
+  test(`${provider}: Alpha capabilities come from workspace; binaries use the API-imported package`, async (t) => {
     const f = fixture(t);
     const before = f.sentinelPaths.map((p) => readFileSync(p));
     const mcp = await invoke(f);
     assert.deepEqual(Object.keys(mcp), ['cat-cafe-collab']);
     const collab = transport(provider, mcp['cat-cafe-collab'], 'cat-cafe-collab');
     assert.equal(collab.command, process.execPath);
-    assert.deepEqual(collab.args, [join(f.dist, 'collab.js')]);
+    assert.deepEqual(collab.args, [fileURLToPath(import.meta.resolve('@cat-cafe/mcp-server/dist/collab.js'))]);
     const workspace = provider === 'opencode' ? f.main : process.env.ALLOWED_WORKSPACE_DIRS?.trim() || f.main;
     assert.equal(collab.env.ALLOWED_WORKSPACE_DIRS, workspace);
     assert.deepEqual(
@@ -46,7 +66,7 @@ for (const [provider, invoke] of Object.entries(providers)) {
   test(`${provider}: aliases of the default workspace cannot change global authorization into project authorization`, async (t) => {
     const f = fixture(t);
     const alias = join(f.dir, 'workspace-alias');
-    symlinkSync(f.main, alias, 'dir');
+    symlinkSync(f.main, alias, process.platform === 'win32' ? 'junction' : 'dir');
     putConfig(f.main, [managed({ globalEnabled: false, blockedCats: [] })]);
     assert.deepEqual(Object.keys(await invoke(f, alias)), []);
     assert.deepEqual(Object.keys(await invoke(f, `${f.main}/.`)), []);
@@ -106,3 +126,17 @@ for (const [provider, invoke] of Object.entries(providers)) {
     }
   });
 }
+
+test('Codex in the default workspace uses the existing global MCP policy with a separate execution directory', async (t) => {
+  const { captureNativeMemberMcp } = await import('../dist/config/capabilities/agent-mcp/resolved-member-mcp.js');
+  const f = fixture(t);
+  putConfig(f.main, [managed({ globalEnabled: false })]);
+  putConfig(f.project, [managed()]);
+  const implicit = await captureNativeMemberMcp('codex', f.project, true);
+  const explicit = await captureNativeMemberMcp('codex', f.project);
+  const collabEnabled = (plan) => plan.servers.some((server) => server.name === 'cat-cafe-collab' && server.enabled);
+  assert.equal(collabEnabled(implicit), false);
+  assert.equal(collabEnabled(explicit), true);
+  assert.equal(implicit.globalPolicy, true);
+  assert.equal(implicit.allowedWorkspaceDirs, explicit.allowedWorkspaceDirs);
+});

@@ -1,3 +1,4 @@
+import type { AgentRoleWrite } from './agent-adapters/member-role-routes.js';
 /**
  * Accounts API Routes — F136 Phase 4d → clowder-ai#340 renamed
  *
@@ -11,25 +12,38 @@ import type { AccountConfig } from '@cat-cafe/shared';
 import type { FastifyPluginAsync } from 'fastify';
 import { resolveAccountStoreRoot } from '../config/account-store-root.js';
 import { inspectAccountCatalog, readAccountStoreSnapshot } from '../config/account-store-snapshot.js';
+import { prepareAgyAccount } from '../config/agy-account.js';
+import type { AgyKeychainIdentityInspector } from '../config/agy-quota-identity.js';
 import { resolveCatCatalogPath } from '../config/cat-catalog-store.js';
 import { loadCatConfig, toAllCatConfigs } from '../config/cat-config-loader.js';
 import { deleteCatalogAccount, writeCatalogAccount } from '../config/catalog-accounts.js';
 import type { CodexLoginDriver } from '../config/codex-login-driver.js';
-
 import { CodexLoginManager } from '../config/codex-login-manager.js';
 import { describeCodexManagedLayout, prepareCodexManagedLayout } from '../config/codex-managed-layout.js';
 import { configEventBus, createChangeSetId } from '../config/config-event-bus.js';
 import { deleteCredential, hasCredential, writeCredential } from '../config/credentials.js';
+import {
+  configuredKimiManagedOAuthHome,
+  prepareKimiManagedOAuthHome,
+} from '../config/native-accounts/kimi-managed-oauth.js';
+import type { AgentQuotaAccess } from '../domains/plugin/declared/agent-adapter/agent-adapter-access.js';
 import { resolveActiveProjectRoot } from '../utils/active-project-root.js';
 import { isPathUnderRoots, pathsEqual } from '../utils/project-path.js';
 import { resolveUserId } from '../utils/request-identity.js';
+import { registerAgyQuotaRoutes } from './accounts-agy-quota.js';
+import { registerClaudeQuotaRoutes } from './accounts-claude-quota.js';
 import { registerCodexBindingRoutes } from './accounts-codex-binding.js';
 import { registerCodexLoginRoutes } from './accounts-codex-login.js';
 import { registerCodexQuotaRoutes } from './accounts-codex-quota.js';
+import {
+  type KimiAccountQuotaDispatch,
+  type KimiAccountQuotaSampler,
+  registerKimiQuotaRoutes,
+} from './accounts-kimi-quota.js';
 import { inspectNativeAccountDefaults } from './accounts-native-view.js';
 import { resolveAccountProjectRoot } from './accounts-project-root.js';
 import { createBodySchema, deleteBodySchema, listAccountsQuerySchema, updateBodySchema } from './accounts-schemas.js';
-import { accountToView, deriveAccountId } from './accounts-view.js';
+import { accountToViewAsync, deriveAccountId } from './accounts-view.js';
 
 /**
  * Map a delete-audit catalog coordinate back to the runtime checkout (P1).
@@ -100,13 +114,24 @@ function findBoundCatIds(catalogRoot: string, accountRef: string): string[] | Er
 }
 
 export const accountsRoutes: FastifyPluginAsync<{
+  agentRoleWrite?: AgentRoleWrite;
   loginDriver?: CodexLoginDriver;
   quotaFetcher?: typeof fetch;
+  kimiQuotaSampler?: KimiAccountQuotaSampler;
+  kimiQuotaDispatch?: KimiAccountQuotaDispatch;
+  agentQuotaAccess?: AgentQuotaAccess;
+  agyKeychainIdentityInspector?: AgyKeychainIdentityInspector;
 }> = async (app, options) => {
   const loginManager = new CodexLoginManager(options.loginDriver);
+  const viewOptions = options.agyKeychainIdentityInspector
+    ? { agyKeychainIdentityInspector: options.agyKeychainIdentityInspector }
+    : undefined;
   registerCodexLoginRoutes(app, loginManager);
-  registerCodexBindingRoutes(app);
-  registerCodexQuotaRoutes(app, options.quotaFetcher);
+  registerCodexBindingRoutes(app, options.agentRoleWrite);
+  registerCodexQuotaRoutes(app, options.quotaFetcher, undefined, options.agentQuotaAccess);
+  registerClaudeQuotaRoutes(app, options.agentQuotaAccess);
+  registerKimiQuotaRoutes(app, options.kimiQuotaSampler, options.kimiQuotaDispatch);
+  registerAgyQuotaRoutes(app, options.agyKeychainIdentityInspector, options.agentQuotaAccess);
   app.addHook('onClose', async () => {
     await loginManager.close();
   });
@@ -130,19 +155,23 @@ export const accountsRoutes: FastifyPluginAsync<{
 
     try {
       const snapshot = inspectAccountCatalog(projectRoot);
-      const providers = Object.entries(snapshot.entries).map(([id, entry]) =>
-        accountToView(
-          id,
-          entry.account.codex ? loginManager.read(projectRoot, id) : entry.account,
-          entry.credential !== undefined,
-          projectRoot,
-        ),
+      const viewTasks: Array<ReturnType<typeof accountToViewAsync>> = Object.entries(snapshot.entries).map(
+        ([id, entry]) =>
+          accountToViewAsync(
+            id,
+            entry.account.codex ? loginManager.read(projectRoot, id) : entry.account,
+            entry.credential !== undefined,
+            projectRoot,
+            false,
+            viewOptions,
+          ),
       );
       const nativeDefaults = inspectNativeAccountDefaults(projectRoot, parsed.data.includeAgyNativeDefault === '1');
       for (const [id, account] of nativeDefaults.defaults) {
         if (!snapshot.entries[id] && !snapshot.unavailableAccounts.some((row) => row.accountRef === id))
-          providers.push(accountToView(id, account, false, projectRoot));
+          viewTasks.push(accountToViewAsync(id, account, false, projectRoot, true, viewOptions));
       }
+      const providers = await Promise.all(viewTasks);
       return {
         projectPath: projectRoot,
         providers,
@@ -187,23 +216,38 @@ export const accountsRoutes: FastifyPluginAsync<{
         ...(body.envVars && Object.keys(body.envVars).length > 0 ? { envVars: body.envVars } : {}),
       };
       const managedClaude = body.claudeToken !== undefined;
+      const managedAgy = body.agyOAuth === true;
       if (managedClaude) account = { ...account, claude: { kind: 'long_lived_token' } };
+      const googleCloud = body.googleCloudProjectId !== undefined;
+      if (body.googleCloudProjectId)
+        account = { ...account, googleCloud: { credential: 'local_adc', projectId: body.googleCloudProjectId } };
       const managed = account.authType === 'oauth' && account.clientId === 'openai';
-      const profileId = managedClaude
-        ? `claude-${randomUUID()}`
-        : managed
-          ? `codex-${randomUUID()}`
-          : deriveAccountId(
-              body.displayName ?? body.name ?? body.provider ?? 'custom',
-              new Set(readAccountStoreSnapshot(projectRoot).refs),
-              account.authType === 'api_key',
-            );
+      // Generated IDs never collide with the well-known IDs that native CLI logins resolve by.
+      const profileId = managedAgy
+        ? `agy-${randomUUID()}`
+        : body.kimiOAuth
+          ? `kimi-${randomUUID()}`
+          : managedClaude
+            ? `claude-${randomUUID()}`
+            : googleCloud
+              ? `google-cloud-${randomUUID()}`
+              : managed
+                ? `codex-${randomUUID()}`
+                : deriveAccountId(
+                    body.displayName ?? body.name ?? body.provider ?? 'custom',
+                    new Set(readAccountStoreSnapshot(projectRoot).refs),
+                    account.authType === 'api_key',
+                  );
       if (managed)
         account = {
           ...account,
           displayName: account.displayName || 'Codex 账号',
           codex: describeCodexManagedLayout(projectRoot, profileId),
         };
+      if (managedAgy) account = { ...account, agy: prepareAgyAccount(projectRoot, profileId) };
+      if (body.kimiOAuth) {
+        account = { ...account, envVars: { KIMI_CODE_HOME: prepareKimiManagedOAuthHome(projectRoot, profileId) } };
+      }
       writeCatalogAccount(projectRoot, profileId, account);
       if (account.codex) {
         account = { ...account, codex: prepareCodexManagedLayout(account.codex, projectRoot) };
@@ -220,7 +264,7 @@ export const accountsRoutes: FastifyPluginAsync<{
       });
       return {
         projectPath: projectRoot,
-        profile: accountToView(profileId, account, !!body.apiKey, projectRoot),
+        profile: await accountToViewAsync(profileId, account, !!body.apiKey, projectRoot, false, viewOptions),
       };
     } catch (err) {
       reply.status(400);
@@ -271,11 +315,37 @@ export const accountsRoutes: FastifyPluginAsync<{
           'envVars' in parsed.data)
       )
         throw new Error('claude_token_account_fields_owned');
+      if (
+        existing.googleCloud &&
+        ((parsed.data.authType && parsed.data.authType !== 'oauth') ||
+          (parsed.data.clientId && parsed.data.clientId !== 'google') ||
+          'apiKey' in parsed.data ||
+          'baseUrl' in parsed.data ||
+          'envVars' in parsed.data)
+      )
+        throw new Error('google_cloud_account_fields_owned');
       if (parsed.data.claudeToken && !existing.claude) throw new Error('claude_token_account_required');
+      if (
+        existing.agy &&
+        ((parsed.data.authType && parsed.data.authType !== 'oauth') ||
+          (parsed.data.clientId && parsed.data.clientId !== 'google') ||
+          ['apiKey', 'baseUrl', 'envVars', 'claudeToken'].some((key) => key in parsed.data))
+      )
+        throw new Error('agy_account_fields_owned');
+      if (
+        existing.clientId === 'kimi' &&
+        configuredKimiManagedOAuthHome(projectRoot, { ...existing, id: params.profileId, client: 'kimi' }) &&
+        ((parsed.data.authType && parsed.data.authType !== 'oauth') ||
+          (parsed.data.clientId && parsed.data.clientId !== 'kimi') ||
+          ['apiKey', 'baseUrl', 'envVars'].some((key) => key in parsed.data))
+      )
+        throw new Error('kimi_managed_account_fields_owned');
       // clowder-ai#340: protocol not persisted — derived at runtime from well-known account IDs.
       const account: AccountConfig = {
         ...(existing.claude ? { claude: existing.claude } : {}),
+        ...(existing.agy ? { agy: existing.agy } : {}),
         ...(existing.codex ? { codex: existing.codex } : {}),
+        ...(existing.googleCloud ? { googleCloud: existing.googleCloud } : {}),
         ...(existing.quota ? { quota: existing.quota } : {}),
         authType: (parsed.data.authType as 'oauth' | 'api_key') ?? existing.authType,
         ...(parsed.data.clientId
@@ -332,7 +402,14 @@ export const accountsRoutes: FastifyPluginAsync<{
       });
       return {
         projectPath: projectRoot,
-        profile: accountToView(params.profileId, account, hasCredential(params.profileId, projectRoot), projectRoot),
+        profile: await accountToViewAsync(
+          params.profileId,
+          account,
+          hasCredential(params.profileId, projectRoot),
+          projectRoot,
+          false,
+          viewOptions,
+        ),
       };
     } catch (err) {
       reply.status(400);

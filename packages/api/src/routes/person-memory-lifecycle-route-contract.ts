@@ -9,14 +9,15 @@ import {
 } from '@cat-cafe/shared';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { PersonMemoryTelemetryOutcome } from '../domains/memory/people/person-memory-telemetry.js';
 import { requireCallbackAuth } from './callback-auth-prehandler.js';
 
-export const recallSchema = z.object({ alias: z.string().trim().min(1).max(160) }).strict();
+const readRequestId = z.string().trim().min(1).max(200).optional();
+export const recallSchema = z.object({ alias: z.string().trim().min(1).max(160), readRequestId }).strict();
 export const proposalStatusParamsSchema = z.object({ proposalId: captureCandidateIdSchema }).strict();
 export const drillSchema = z
   .object({
     personId: personIdSchema,
+    readRequestId,
     item: z
       .object({
         kind: z.enum(['claim', 'relationship', 'event']),
@@ -72,17 +73,6 @@ export const redactSchema = z
 
 export function invalid(reply: FastifyReply, error: z.ZodError): void {
   reply.status(400).send({ error: 'invalid_request', details: error.issues });
-}
-
-export function resultOutcome(result: { status?: string; outcome?: string }): PersonMemoryTelemetryOutcome {
-  const outcome = result.outcome ?? result.status;
-  if (outcome === 'applied' || outcome === 'resolved' || outcome === 'ok' || outcome === 'purged') return 'success';
-  if (outcome === 'replayed' || outcome === 'already_absent') return 'replayed';
-  if (outcome === 'not_available') return 'not_available';
-  if (outcome === 'conflict' || outcome === 'person_bound') return 'conflict';
-  if (outcome === 'ambiguous') return 'ambiguous';
-  if (outcome === 'budget_exceeded') return 'budget_exceeded';
-  return 'error';
 }
 
 export function exactSource(

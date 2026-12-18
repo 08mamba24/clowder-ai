@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createAcpPermissionHandler } from '../../dist/domains/cats/services/agents/providers/acp/permissions/acp-permission-interaction.js';
+import { RuntimeInteractionService } from '../../dist/domains/runtime-interaction/RuntimeInteractionService.js';
+import { InMemoryRuntimeInteractionStore } from '../../dist/domains/runtime-interaction/stores/InMemoryRuntimeInteractionStore.js';
+import { scriptedAcpMember } from '../helpers/configured-acp-member.js';
+
+const owner = { userId: 'user-a', threadId: 'thread-a', catId: 'kimi', invocationId: 'inv-a' };
+const permission = (sessionId) => ({
+  jsonrpc: '2.0',
+  id: 'permission',
+  method: 'session/request_permission',
+  params: {
+    sessionId,
+    toolCall: { title: 'MCP action', rawInput: {}, _meta: { mcp: { server: 'trusted', tool: 'read' } } },
+    options: [
+      { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'always', kind: 'allow_always', name: 'Allow for session' },
+      { optionId: 'no', kind: 'reject_once', name: 'Reject' },
+    ],
+  },
+});
+function interactions() {
+  const store = new InMemoryRuntimeInteractionStore();
+  const service = new RuntimeInteractionService({
+    store,
+    hostEpoch: 'host-a',
+    cardPublisher: {
+      prepare: async (request) => ({
+        threadId: owner.threadId,
+        messageId: request.interactionId,
+        blockId: request.interactionId,
+      }),
+      publish: async () => {},
+      isLive: async () => true,
+    },
+  });
+  return { store, service };
+}
+async function pending(store) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const entry = (await store.listPendingByUser(owner.userId))[0];
+    if (entry) return entry;
+    await new Promise(setImmediate);
+  }
+  assert.fail('missing pending confirmation');
+}
+
+test('ask user cannot broaden allow_once from a carrier guard to allow_always', async () => {
+  const guard = (_request, respond) => respond({ optionId: 'once' });
+  let card;
+  let result;
+  const handler = createAcpPermissionHandler({
+    mode: 'ask_user',
+    sessionId: 's',
+    owner,
+    guard,
+    isActive: () => true,
+    port: {
+      request: async (request) => {
+        card = request;
+        return { kind: 'decision', decisionId: 'option-1' };
+      },
+    },
+  });
+  await handler(permission('s'), (value) => {
+    result = value;
+  });
+  assert.notEqual(result.optionId, 'always');
+  assert.deepEqual(
+    card.decisions.map((decision) => decision.id),
+    ['option-0', 'option-2', 'cancel'],
+  );
+});
+
+test('replacement session cancels the old confirmation before accepting fresh work', async (t) => {
+  const { store, service: port } = interactions();
+  const handlers = new Map();
+  const requests = [];
+  const replies = [];
+  let oldInvalidatedAtReplacement;
+  const client = {
+    recentCapacitySignal: null,
+    newSession: async () => ({ sessionId: 'fresh' }),
+    loadSession: async (sessionId) => ({ sessionId }),
+    setSessionConfigOption: async () => {},
+    setSessionPermissionHandler: (id, handler) => (handler ? handlers.set(id, handler) : handlers.delete(id)),
+    cancelSession() {},
+    onCapacity() {},
+    offCapacity() {},
+    clearRecentCapacitySignal() {},
+    async *promptStream(sessionId) {
+      if (sessionId === 'resumed') {
+        requests.push(handlers.get(sessionId)(permission(sessionId), (value) => replies.push(value)));
+        await pending(store);
+        return 'end_turn';
+      }
+      for (let attempt = 0; attempt < 50 && (await store.listPendingByUser(owner.userId)).length; attempt++)
+        await new Promise(setImmediate);
+      oldInvalidatedAtReplacement = (await store.listPendingByUser(owner.userId)).length === 0;
+      yield {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fresh reply' } },
+      };
+      return 'end_turn';
+    },
+  };
+  const service = scriptedAcpMember({
+    config: { id: owner.catId, clientId: 'acp', executionApproval: 'ask_user', defaultModel: '', mcpSupport: false },
+    projectRoot: process.cwd(),
+    client,
+  });
+  t.after(() => service.stop());
+  const messages = await Array.fromAsync(
+    service.invoke('hello', { sessionId: 'resumed', auditContext: owner, runtimeInteractionPort: port }),
+  );
+  await Promise.all(requests);
+  assert.equal(
+    messages.some((message) => message.type === 'error'),
+    false,
+    JSON.stringify(messages),
+  );
+  assert.equal(oldInvalidatedAtReplacement, true);
+  assert.deepEqual(replies, [{ cancelled: true }]);
+  const late = [];
+  await handlers.get('resumed')(permission('resumed'), (value) => late.push(value));
+  assert.deepEqual(late, [{ cancelled: true }]);
+});

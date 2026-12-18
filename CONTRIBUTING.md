@@ -19,6 +19,28 @@ Both `next` and `main` run Linux and Windows CI.
 Stable users should install a published release. Urgent stable fixes may target `main` when explicitly
 designated by a maintainer; the fix must also return to `next` and survive the next integration update.
 
+## Who reviews and merges `next` PRs
+
+Anyone may contribute review feedback. For an ordinary change within the accepted scope:
+
+1. The author and their agents complete self-checks and provide verification evidence.
+2. A **different eligible maintainer** reviews the latest commit and submits formal **Approve**
+   using their own GitHub account. An agent's comment does not satisfy that approval requirement;
+   another agent using the author's account cannot approve the author's PR.
+3. Required CI passes, the branch meets the current up-to-date requirement, blocking findings are
+   addressed, and review conversations are resolved. Recheck approval after every new commit.
+4. A maintainer with **Write or higher** access may then merge the PR into `next`.
+
+[CODEOWNERS](CODEOWNERS) defines the eligible reviewers and retained components. On `next`, GitHub
+requires one eligible **non-author code-owner** approval. Changes to the retained components need
+`zts212653` review; the maintainer team owns all other areas, including core code, dependencies,
+configuration, CI, packaging and public product direction.
+
+The team also runs promotion from `next` to `main` and releases, with `mindfn` coordinating releases.
+Independent approval and required checks apply to that work. See
+[MAINTAINERS.md §4.3](MAINTAINERS.md#43-review-merge-and-release-authority) for the complete division
+of responsibility and the review requirements for retained components.
+
 ## For Beta Testers (Internal Preview)
 
 You have **Write** access to this repo, but `next` and `main` are protected — all changes go through **Pull Requests**.
@@ -267,6 +289,24 @@ not another small deletion; record failed attempts as well as the final successf
 再发布版本；`next` 的 CI 通过本身不会发版。稳定使用请安装已发布版本。
 紧急稳定版修复经维护者明确指定可以直接面向 `main`，修复随后必须回到 `next`，
 并验证下一轮集成更新仍然保留它。
+
+## 谁来审查、谁能合入 `next`
+
+任何人都可以提出 review 意见。已接受范围内的普通改动按以下规则处理：
+
+1. 作者和自己的猫先完成自检，提供验证证据。
+2. **另一位有资格的维护者**审查最新提交，使用**自己的 GitHub 账号正式 Approve**。
+   猫的评论不能替代批准，换一只猫但仍使用作者账号也不能自批。
+3. 必需 CI 通过，分支满足当前跟进目标分支的要求，阻塞意见已处理，review 讨论全部解决。
+   每次新增提交后须重新核对批准。
+4. 条件满足后，具有 **Write 或以上权限**的维护者可自行合入 `next`。
+
+[CODEOWNERS](CODEOWNERS) 给出有资格的审查者和保留部件；`next` 要求至少一位**非作者的代码负责人**批准。
+保留部件须由 `zts212653` 审查；其余范围，包括核心代码、依赖、配置、CI、打包及公开产品方向，由维护者团队负责。
+
+`next` 晋升 `main` 和发版也由团队办理，`mindfn`（浪哥）协调发版，仍须满足独立批准和必需检查。
+完整分工及保留部件的审查要求见 [MAINTAINERS.md 第 4.3 节](MAINTAINERS.md#43-审查合入与发版权限)。
+
 
 ## 如何为 Clowder 贡献
 

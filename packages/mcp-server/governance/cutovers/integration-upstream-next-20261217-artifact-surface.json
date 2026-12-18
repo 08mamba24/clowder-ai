@@ -1,0 +1,62 @@
+{
+  "resource": {
+    "kind": "family",
+    "resourceFamily": "artifact-surface"
+  },
+  "retiredNames": [],
+  "canonicalNames": [
+    "cat_cafe_bring_to_desk",
+    "cat_cafe_offer_suggestion",
+    "cat_cafe_post_action_receipt",
+    "cat_cafe_suggestion_facts"
+  ],
+  "expectedProfiles": {
+    "cat_cafe_bring_to_desk": ["full"],
+    "cat_cafe_offer_suggestion": ["full"],
+    "cat_cafe_post_action_receipt": ["full"],
+    "cat_cafe_suggestion_facts": ["full"]
+  },
+  "rollbackRevision": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+  "composition": {
+    "protectedTargetSha": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+    "historicalManifestDigests": ["sha256:cba951a1af1102d28f47c7e4bcad21b935787d503851605c08ffab125b4a6271"]
+  },
+  "layers": {
+    "mcp-definition": {
+      "status": "covered",
+      "consumers": ["packages/mcp-server/src/canonical-server-tools.ts"]
+    },
+    "runtime-catalog-profile": {
+      "status": "covered",
+      "consumers": [
+        "packages/mcp-server/governance/mcp-surface-baseline.json",
+        "packages/mcp-server/src/server-toolsets.ts"
+      ]
+    },
+    "prompt-l0": {
+      "status": "covered",
+      "consumers": ["assets/prompt-templates/l5-mcp-tools-index.md"]
+    },
+    "skill-convention": {
+      "status": "covered",
+      "consumers": ["cat-cafe-skills/refs/mcp-callbacks.md", "docs/features/F202-plugin-framework.md"]
+    },
+    "fixture-test": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/test/system-prompt-builder.test.js",
+        "packages/mcp-server/test/f202-native-tracking-ownership.test.js",
+        "packages/mcp-server/test/tool-registration.test.js"
+      ]
+    },
+    "eval": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": []
+    },
+    "observability": {
+      "status": "covered",
+      "consumers": ["packages/api/src/domains/plugin/runtime-composition.ts"]
+    }
+  }
+}

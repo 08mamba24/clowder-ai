@@ -1,4 +1,5 @@
-import { isTaskHandoffSource } from '../domains/ball-custody/OrdinaryTaskHandoffContract.js';
+import { isTaskHandoffSource, OrdinaryTaskHandoffError } from '../domains/ball-custody/OrdinaryTaskHandoffContract.js';
+import type { OrdinaryTaskHandoffService } from '../domains/ball-custody/OrdinaryTaskHandoffService.js';
 /**
  * Queue Management API Routes (F39)
  *
@@ -16,13 +17,14 @@ import { isTaskHandoffSource } from '../domains/ball-custody/OrdinaryTaskHandoff
  */
 
 import { randomUUID } from 'node:crypto';
-import type { CatId, FreshnessCarrierCapability } from '@cat-cafe/shared';
+import { type CatId, createCatId, type FreshnessCarrierCapability } from '@cat-cafe/shared';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
   type AgentSessionMutexLike,
   agentSessionMutex,
 } from '../domains/cats/services/agents/invocation/AgentSessionMutex.js';
+import { ActiveExecutionReadRepair } from '../domains/cats/services/agents/invocation/active-execution-read-repair.js';
 import {
   type ActiveInvocationProjection,
   type InvocationTrackerLike,
@@ -31,6 +33,7 @@ import {
 } from '../domains/cats/services/agents/invocation/active-execution-service.js';
 import {
   type InvocationQueue,
+  isQueueMessageSelectionEligible,
   isSystemPinnedQueueEntry,
   type QueueEntry,
   queueEntryMessageIds,
@@ -44,14 +47,24 @@ import {
 } from '../domains/cats/services/agents/invocation/lifecycle-append-projection.js';
 import { emitLifecycleMessageUpdated } from '../domains/cats/services/agents/invocation/lifecycle-message-update.js';
 import type { NativeControlReceiptPort } from '../domains/cats/services/agents/invocation/NativeControlReceipt.js';
+import { capturePendingPrivateTargets } from '../domains/cats/services/agents/invocation/PendingPrivateInputStop.js';
 import type { QueueProcessor } from '../domains/cats/services/agents/invocation/QueueProcessor.js';
 import { queueEntryId } from '../domains/cats/services/agents/invocation/queue-ledger/QueueLedger.js';
 import { settleResponseFromDraft } from '../domains/cats/services/agents/invocation/response-draft-settlement.js';
+import { responseProducers } from '../domains/cats/services/agents/invocation/response-producer-registry.js';
+import { pendingWindowsJobLink } from '../domains/cats/services/agents/invocation/WindowsJobStopRecovery.js';
 import type { IDraftStore } from '../domains/cats/services/stores/ports/DraftStore.js';
-import type { IInvocationRecordStore } from '../domains/cats/services/stores/ports/InvocationRecordStore.js';
+import type {
+  IInvocationRecordStore,
+  InvocationRecord,
+} from '../domains/cats/services/stores/ports/InvocationRecordStore.js';
 import { type IMessageStore, isTimelinePublished } from '../domains/cats/services/stores/ports/MessageStore.js';
 import type { IThreadStore, Thread } from '../domains/cats/services/stores/ports/ThreadStore.js';
-import type { ITurnExecutionStore } from '../domains/cats/services/stores/ports/TurnExecutionStore.js';
+import {
+  hasUnconfirmedProviderTeardown,
+  type ITurnExecutionStore,
+  type TurnExecutionRecord,
+} from '../domains/cats/services/stores/ports/TurnExecutionStore.js';
 import type { DynamicTaskStore } from '../infrastructure/scheduler/DynamicTaskStore.js';
 import { buildCancelMessages, type SocketManager } from '../infrastructure/websocket/index.js';
 import type { CliExecutionOwnerService, LiveCliExecutionOwner } from '../utils/cli-process-ownership.js';
@@ -62,6 +75,7 @@ import {
   projectPublicQueueEntry,
 } from '../utils/queue-enrichment.js';
 import { resolveUserId } from '../utils/request-identity.js';
+import { requestWindowsProviderFinalizationStop } from '../utils/windows-provider-host.js';
 import { type LiveExecutionCandidate, registerActiveExecutionRoutes } from './active-execution-routes.js';
 import { commitRecoveredFailedResponse } from './callback-a2a-trigger.js';
 import { getMultiMentionOrchestrator } from './callback-multi-mention-routes.js';
@@ -69,6 +83,7 @@ import { registerCollectiveReplyRecovery } from './collective-reply-recovery.js'
 import { resolveQueueAuthorIntentByCatId } from './message-disposition-admission.js';
 import { nativeControlReceiptHooks, nativeQueueControlCommand } from './native-control-receipts.js';
 import { registerQueueRoutingRecovery } from './queue-routing-recovery.js';
+import { closeExecutionChildTurns, type ExecutionTurnClosureDeps, STOP_RESPONSE_REASON } from './queue-turn-closure.js';
 import { admitThreadParticipants } from './thread-participant-admission.js';
 
 interface ManagedCommandWakeRecoveryLike {
@@ -85,6 +100,7 @@ export interface QueueRoutesOptions {
   threadStore: IThreadStore;
   invocationQueue: InvocationQueue;
   queueProcessor: QueueProcessor;
+  ordinaryTaskHandoffs?: Pick<OrdinaryTaskHandoffService, 'describeQueuedWait' | 'recheckQueuedHandoff'>;
   invocationTracker: InvocationTrackerLike;
   /** Exact concrete provider carrier used by active-turn delivery surfaces. */
   resolveCarrierCapability?: (catId: CatId) => FreshnessCarrierCapability | undefined;
@@ -103,8 +119,14 @@ export interface QueueRoutesOptions {
   /** Durable child turns: the KD-21 ledger, and a running child standing in for an owner no snapshot can verify. */
   turnExecutionStore?: Pick<
     ITurnExecutionStore,
-    'get' | 'listByParent' | 'transitionTerminal' | 'clearResponsePending'
-  >;
+    | 'get'
+    | 'listByParent'
+    | 'transitionTerminal'
+    | 'clearResponsePending'
+    | 'listResponsePending'
+    | 'recordUserStopRequested'
+  > &
+    Partial<Pick<ITurnExecutionStore, 'listRunningByUser'>>;
   /** Existing managed-wake receipt owner; late-bound after delivery composition. */
   getManagedCommandWakeRecovery?: () => ManagedCommandWakeRecoveryLike | undefined;
   /** F295: existing durable task truth used only to project active managed commands. */
@@ -118,6 +140,25 @@ export interface QueueRoutesOptions {
   };
   /** Durable OS owner truth used when the in-memory tracker handle is gone. */
   cliExecutionOwnerService?: CliExecutionOwnerService;
+  /**
+   * F048 Phase C: false while startup recovery is still settling the executions the previous
+   * process left. Those belong to startup recovery, which ends them as `process_restart` and wakes
+   * the interrupted cats. A Hub read in that window must not end them first as an owner loss.
+   */
+  isStartupRecoveryComplete?: () => boolean;
+  /**
+   * #1838: Stop of one execution whose provider started and whose stop is unconfirmed. It ends the
+   * execution only with an exact stop proof (the Windows API job it belonged to verifiably closed);
+   * otherwise it names why it could not, and the execution keeps its occupancy.
+   */
+  stopUnconfirmedProvider?: (
+    record: TurnExecutionRecord,
+  ) => Promise<{ stopped: true; record: TurnExecutionRecord } | { stopped: false; reason: string }>;
+  /**
+   * #1838: the first of these executions that a Windows host job or its exact controller API still
+   * owns. No uncontrollable failure may be written over a live owner; an unknown is not one.
+   */
+  findWindowsLiveOwner?: (records: readonly TurnExecutionRecord[]) => Promise<{ invocationId: string } | undefined>;
 }
 
 function liveExecutionCandidateKey(candidate: Pick<LiveExecutionCandidate, 'catId' | 'executionId'>): string {
@@ -186,9 +227,13 @@ function projectCanonicalLiveCandidate(
   fallbackUserId: string,
   candidate: ActiveInvocationProjection,
   tracker: InvocationTrackerLike,
+  queueProcessor: QueueRoutesOptions['queueProcessor'],
 ): LiveExecutionCandidate {
   const ownerUserId = tracker.getUserId(threadId, candidate.catId) ?? fallbackUserId;
   const trackerExecutionId = tracker.getExecutionId?.(threadId, candidate.catId);
+  const tracked = candidate.executionId && trackerExecutionId === candidate.executionId;
+  const preparing =
+    tracked && queueProcessor.isPreparingExecution?.(threadId, candidate.catId, ownerUserId, trackerExecutionId);
   const append = projectLifecycleAppendCapability({
     threadId,
     userId: fallbackUserId,
@@ -200,7 +245,8 @@ function projectCanonicalLiveCandidate(
     ...candidate,
     ...(candidate.turnInvocationId ? { invocationId: candidate.turnInvocationId } : {}),
     ownerUserId,
-    controlSource: candidate.executionId && trackerExecutionId === candidate.executionId ? 'tracker' : 'unavailable',
+    controlSource: tracked ? 'tracker' : 'unavailable',
+    ...(preparing ? { preparing: true } : {}),
     ...(append.available ? { inputCapabilities: { append: append.capability } } : {}),
   };
 }
@@ -226,7 +272,13 @@ async function resolveLiveExecutionCandidates(
   );
   const byExecution = new Map<string, LiveExecutionCandidate>();
   for (const candidate of canonical) {
-    const projected = projectCanonicalLiveCandidate(threadId, userId, candidate, opts.invocationTracker);
+    const projected = projectCanonicalLiveCandidate(
+      threadId,
+      userId,
+      candidate,
+      opts.invocationTracker,
+      opts.queueProcessor,
+    );
     byExecution.set(liveExecutionCandidateKey(projected), projected);
   }
   for (const owner of processOwnerSnapshot.owners) {
@@ -250,37 +302,6 @@ async function resolveLiveExecutionCandidates(
     );
   }
   return [...byExecution.values()];
-}
-
-async function terminalizeTrackerlessTurn(input: {
-  turnExecutionStore: Pick<ITurnExecutionStore, 'transitionTerminal'> | undefined;
-  invocationId: string;
-  threadId: string;
-  catId: string;
-  executionId: string;
-  request: FastifyRequest;
-}): Promise<void> {
-  try {
-    await input.turnExecutionStore?.transitionTerminal(input.invocationId, {
-      status: 'canceled',
-      endedAt: Date.now(),
-      terminalReason: 'user_cancel',
-    });
-  } catch (err) {
-    // The provider iterator normally performs the same idempotent transition
-    // when SIGTERM unwinds it. Keep the process cancellation successful, but
-    // retain a loud recovery signal if durable terminalization is unavailable.
-    input.request.log.error(
-      {
-        err,
-        threadId: input.threadId,
-        catId: input.catId,
-        executionId: input.executionId,
-        invocationId: input.invocationId,
-      },
-      'tracker-less process canceled but child terminalization failed',
-    );
-  }
 }
 
 async function retireWithdrawnManagedWake(opts: QueueRoutesOptions, entry: QueueEntry): Promise<void> {
@@ -431,6 +452,82 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       queueProcessor.releaseSlot(threadId, catId);
     }
   };
+  // Durable repair may await while another invocation owns this cat's local
+  // settlement. Never retire that producer's locks or reservation for an older run.
+  const hasReplacementProducer = (threadId: string, catId: string, executionId: string): boolean =>
+    queueProcessor.hasProcessingSlotReservation(threadId, catId) &&
+    !queueProcessor.hasProcessingSlotReservation(threadId, catId, executionId);
+  /**
+   * Whether this run may still produce its R for one cat by evidence the routes' own R claims
+   * (`ResponseProducerRegistry`, read by the closure first) do not cover. A stop then writes neither
+   * the run's turns nor R. A source that cannot answer counts as a yes:
+   * - an active tracker slot of this exact run: its route is running;
+   * - a live CLI owner of this exact run, thread, owner and cat in a complete owner snapshot, unless
+   *   the caller terminated that owner itself and holds the stop proof.
+   * A canceled tombstone or a Queue reservation is not asked: either can outlive the route (the
+   * tombstone until the slot is reused, the reservation while teardown is unconfirmed) or be gone
+   * before it (Steer and per-cat cancel release the reservation early). The registry is exact.
+   */
+  const runMayStillProduce = async (
+    run: { threadId: string; userId: string; catId: string; executionId: string; request: FastifyRequest },
+    proof: { ownerStopped?: boolean } = {},
+  ): Promise<boolean> => {
+    const { threadId, userId, catId, executionId } = run;
+    if (invocationTracker.getExecutionId?.(threadId, catId) === executionId) return true;
+    if (proof.ownerStopped) return false;
+    const owners = await processOwnerSnapshotForRequest(run.request, opts.cliExecutionOwnerService);
+    return (
+      !owners.complete ||
+      owners.owners.some(
+        (owner) =>
+          owner.executionId === executionId &&
+          owner.threadId === threadId &&
+          owner.userId === userId &&
+          owner.catId === catId,
+      )
+    );
+  };
+  const turnClosureDeps: ExecutionTurnClosureDeps = {
+    ...(messageStore ? { messageStore } : {}),
+    ...(opts.draftStore ? { draftStore: opts.draftStore } : {}),
+    ...(opts.turnExecutionStore ? { turnExecutionStore: opts.turnExecutionStore } : {}),
+    ...(opts.invocationRecordStore ? { invocationRecordStore: opts.invocationRecordStore } : {}),
+    commitFailedResponse: (response, patch) =>
+      commitRecoveredFailedResponse(
+        { socketManager, ...(messageStore ? { messageStore } : {}), invocationQueue, queueProcessor, log: app.log },
+        response,
+        patch,
+      ),
+    emit: (userId, message) => emitLifecycleMessageUpdated(socketManager, userId, message),
+  };
+  // The parent run ends only once no sibling cat of it is still active (tracker or
+  // process owner), behind a running fence; `fence_lost` means another writer ended it.
+  const terminalizeParentUnlessSiblingActive = async (
+    input: { threadId: string; userId: string; catId: string; executionId: string; request: FastifyRequest },
+    record: InvocationRecord | null,
+    terminal: { status: 'failed' | 'canceled'; error?: string },
+  ): Promise<'terminalized' | 'skipped' | 'fence_lost'> => {
+    const siblingCatIds = (record?.targetCats ?? []).filter((catId) => catId !== input.catId);
+    const ownerSnapshot = await processOwnerSnapshotForRequest(input.request, opts.cliExecutionOwnerService);
+    const siblingStillActive = siblingCatIds.some(
+      (catId) =>
+        invocationTracker.has(input.threadId, catId) ||
+        ownerSnapshot.owners.some(
+          (owner) =>
+            owner.executionId === input.executionId &&
+            owner.threadId === input.threadId &&
+            owner.userId === input.userId &&
+            owner.catId === catId,
+        ),
+    );
+    if (!opts.invocationRecordStore || record?.status !== 'running' || siblingStillActive) return 'skipped';
+    const updated = await opts.invocationRecordStore.update(input.executionId, {
+      status: terminal.status,
+      ...(terminal.error ? { error: terminal.error } : {}),
+      expectedStatus: 'running',
+    });
+    return updated ? 'terminalized' : 'fence_lost';
+  };
 
   const preemptSteerTarget = async (
     threadId: string,
@@ -444,6 +541,10 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       if (activeUserId && activeUserId !== userId) {
         return { ok: false, status: 409, error: '当前有其他用户的调用在执行，无法立即执行', code: 'INVOCATION_ACTIVE' };
       }
+      const previousExecutionId = invocationTracker.getExecutionId?.(threadId, steerCatId);
+      const waitForProducer =
+        previousExecutionId !== undefined &&
+        queueProcessor.hasProcessingSlotReservation(threadId, steerCatId, previousExecutionId);
       const cancelResult = invocationTracker.cancel(threadId, steerCatId, userId, 'preempted');
       releaseAgentSessionLocks(
         { threadId, userId, catId: steerCatId },
@@ -461,6 +562,9 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       if (!cancelResult.cancelled && invocationTracker.has(threadId, steerCatId)) {
         return { ok: false, status: 409, error: '当前调用无法取消，无法立即执行', code: 'INVOCATION_CANCEL_FAILED' };
       }
+      // The old Queue producer releases its own reservation after teardown and
+      // drains the saved replacement. Other owners keep the existing path.
+      if (waitForProducer) return { ok: true, deferred: true };
       queueProcessor.releaseSlot(threadId, steerCatId);
       return { ok: true, deferred: false };
     }
@@ -495,21 +599,26 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     return { ok: true, deferred: false };
   };
 
-  const failUncontrollableInvocation = async (input: {
-    threadId: string;
-    userId: string;
-    catId: string;
-    executionId: string;
-    invocationId?: string;
-    request: FastifyRequest;
-    reason?: ExecutionFailureReason;
-  }): Promise<{ reconciled: boolean }> => {
+  const failUncontrollableInvocation = async (
+    input: {
+      threadId: string;
+      userId: string;
+      catId: string;
+      executionId: string;
+      invocationId?: string;
+      request: FastifyRequest;
+      reason?: ExecutionFailureReason;
+    },
+    retirePending = snapshotPendingPrivateStop(input.threadId, input.userId, [input.catId]),
+  ): Promise<{
+    reconciled: boolean;
+    controlPlaneUnavailable?: boolean;
+    error?: string;
+    code?: 'PROVIDER_LIVE_OWNER';
+  }> => {
     if (!messageStore || !opts.invocationRecordStore) {
       throw new Error('durable execution failure stores are unavailable');
     }
-    const hasReplacementProducer = () =>
-      queueProcessor.hasProcessingSlotReservation(input.threadId, input.catId) &&
-      !queueProcessor.hasProcessingSlotReservation(input.threadId, input.catId, input.executionId);
     const failedAt = Date.now();
     const failureReason = input.reason ?? 'control_plane_unavailable';
     const childExecutions = opts.turnExecutionStore
@@ -517,59 +626,39 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
           (child) => child.threadId === input.threadId && child.userId === input.userId && child.catId === input.catId,
         )
       : [];
-    const childInvocationIds = [
-      ...new Set([
-        ...(input.invocationId ? [input.invocationId] : []),
-        ...childExecutions.map((child) => child.invocationId),
-      ]),
-    ];
+    // #1838: an owner the CLI snapshot cannot list may still be a live Windows host or its API. Its
+    // execution is not lost: nothing is written, and the caller reports the exact owner.
+    const liveOwner = await opts.findWindowsLiveOwner?.(childExecutions);
+    if (liveOwner)
+      return {
+        reconciled: false,
+        // The existing refusal contract: the Stop routes answer 503 with this exact reason.
+        controlPlaneUnavailable: true,
+        error: `原执行仍有存活的 owner，保留执行占用（invocationId=${liveOwner.invocationId}）`,
+        code: 'PROVIDER_LIVE_OWNER',
+      };
     // KD-21: the turn ends first, which enters it in the response-pending ledger atomically; its R
     // settles next, so a settlement that fails here is retried by the next startup.
-    for (const invocationId of childInvocationIds) {
-      await opts.turnExecutionStore?.transitionTerminal(invocationId, {
-        status: 'failed',
-        endedAt: failedAt,
-        terminalReason: failureReason,
-      });
-    }
-    let responseTerminalized = false;
-    for (const invocationId of childInvocationIds) {
-      // KD-21: the failed R carries what the turn had streamed, then the draft goes.
-      const settlement = await settleResponseFromDraft(
-        {
-          messageStore,
-          ...(opts.draftStore ? { draftStore: opts.draftStore } : {}),
-          ...(opts.turnExecutionStore ? { turnStore: opts.turnExecutionStore } : {}),
-          ...(opts.invocationRecordStore ? { invocationRecords: opts.invocationRecordStore } : {}),
-          commitFailedResponse: (response, patch) =>
-            commitRecoveredFailedResponse(
-              {
-                socketManager,
-                messageStore,
-                invocationQueue,
-                queueProcessor,
-                log: app.log,
-              },
-              response,
-              patch,
-            ),
-          emit: (userId, message) => emitLifecycleMessageUpdated(socketManager, userId, message),
-        },
-        {
-          userId: input.userId,
-          threadId: input.threadId,
-          invocationId,
-          status: 'failed',
-          reason: failureReason,
-          endedAt: failedAt,
-          explanation: executionFailureExplanation(failureReason),
-        },
-      );
-      if (settlement.kind !== 'no_response') responseTerminalized = true;
+    const { responseTerminalized, deferredToProducer } = await closeExecutionChildTurns(turnClosureDeps, {
+      threadId: input.threadId,
+      userId: input.userId,
+      catId: input.catId,
+      executionId: input.executionId,
+      ...(input.invocationId ? { invocationId: input.invocationId } : {}),
+      status: 'failed',
+      reason: failureReason,
+      endedAt: failedAt,
+      explanation: executionFailureExplanation(failureReason),
+    });
+    if (deferredToProducer) {
+      // A route of this process still commits this run's R and ends its turns and parent itself;
+      // failing any of them here would race it. Only the user's Stop of pending notices is kept.
+      await retirePending();
+      return { reconciled: false };
     }
 
     const inflight = invocationQueue.findProcessingByCat(input.threadId, input.catId);
-    if (!responseTerminalized && inflight && !hasReplacementProducer()) {
+    if (!responseTerminalized && inflight && !hasReplacementProducer(input.threadId, input.catId, input.executionId)) {
       if (queueEntryOwnerId(inflight) !== input.userId) throw new Error('pre-start execution owner changed');
       const outcome = await queueProcessor.failPrestartProcessingGroup(
         input.threadId,
@@ -581,31 +670,14 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     }
 
     const record = await opts.invocationRecordStore.get(input.executionId);
-    const siblingCatIds = (record?.targetCats ?? []).filter((catId) => catId !== input.catId);
-    const ownerSnapshot = await processOwnerSnapshotForRequest(input.request, opts.cliExecutionOwnerService);
-    const siblingStillActive = siblingCatIds.some(
-      (catId) =>
-        invocationTracker.has(input.threadId, catId) ||
-        ownerSnapshot.owners.some(
-          (owner) =>
-            owner.executionId === input.executionId &&
-            owner.threadId === input.threadId &&
-            owner.userId === input.userId &&
-            owner.catId === catId,
-        ),
-    );
-    if (record?.status === 'running' && !siblingStillActive) {
-      const updated = await opts.invocationRecordStore.update(input.executionId, {
-        status: 'failed',
-        error: failureReason,
-        expectedStatus: 'running',
-      });
-      if (!updated) throw new Error('control-plane failure parent terminalization lost its running fence');
-    }
+    const parent = await terminalizeParentUnlessSiblingActive(input, record, {
+      status: 'failed',
+      error: failureReason,
+    });
+    if (parent === 'fence_lost') throw new Error('control-plane failure parent terminalization lost its running fence');
 
-    // Durable repair may await while another invocation owns this cat's local
-    // settlement. Never retire that producer's locks or reservation for this orphan.
-    if (!hasReplacementProducer()) {
+    await retirePending();
+    if (!hasReplacementProducer(input.threadId, input.catId, input.executionId)) {
       releaseAgentSessionLocks(
         { threadId: input.threadId, userId: input.userId, catId: input.catId },
         input.request,
@@ -615,14 +687,74 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         queueProcessor.releaseSlot(input.threadId, input.catId);
       }
     }
-    for (const message of buildCancelMessages({
-      cancelled: true,
-      catIds: [input.catId],
-      executionIds: [input.executionId],
-    })) {
-      socketManager.broadcastAgentMessage(message, input.threadId);
-    }
+    // Durable repair owns this failed Host terminal. It does not claim that
+    // an unavailable native control plane confirmed successful cancellation.
+    socketManager.broadcastAgentMessage(
+      {
+        type: 'done',
+        catId: createCatId(input.catId),
+        invocationId: input.executionId,
+        ...(input.invocationId ? { turnInvocationId: input.invocationId } : {}),
+        errorCode: failureReason,
+        isFinal: true,
+        timestamp: Date.now(),
+      },
+      input.threadId,
+    );
     return { reconciled: true };
+  };
+
+  // Tracker-owned executions capture their Stop synchronously from the abort
+  // signal. These controls also cover process-only and already-orphaned owners.
+  const snapshotPendingPrivateStop = (threadId: string, userId: string, catIds?: readonly string[]) => {
+    const pending = capturePendingPrivateTargets(invocationQueue.list(threadId, userId), catIds);
+    return async () => {
+      try {
+        for (const [catId, entryIds] of pending)
+          await queueProcessor.retirePendingPrivateInputs(threadId, userId, catId, entryIds);
+      } catch (cause) {
+        throw Object.assign(new Error('后台通知的停止状态未能保存，请重试停止', { cause }), {
+          statusCode: 503,
+          code: 'PRIVATE_STOP_RETIREMENT_FAILED',
+        });
+      }
+    };
+  };
+
+  /**
+   * terminateExact proved every provider tree of this (run, cat) gone, so its child turns end
+   * with that proof and their R settle as canceled — unless a route of this process still claims
+   * R (`ResponseProducerRegistry`). A tracker Stop or a Steer leaves that route finishing while its
+   * tree exits, so a second Stop can resolve to the process owner and land here; the route still
+   * commits R and ends its parent, so only the stopped turn's proof is recorded.
+   * A turn terminal that cannot be written throws; an R that cannot settle is left for a recovery
+   * retry, since the stop itself is complete.
+   */
+  const closeStoppedProcessTurns = async (
+    owner: { executionId: string; invocationId: string; threadId: string; catId: string; userId: string },
+    request: FastifyRequest,
+  ): Promise<void> => {
+    const stoppedAt = Date.now();
+    const record = (await opts.invocationRecordStore?.get(owner.executionId)) ?? null;
+    const closure = await closeExecutionChildTurns(turnClosureDeps, {
+      ...owner,
+      status: 'canceled',
+      reason: STOP_RESPONSE_REASON.userStop,
+      endedAt: stoppedAt,
+      providerTeardownAt: stoppedAt,
+      producerMayRemain: () => runMayStillProduce({ ...owner, request }, { ownerStopped: true }),
+      onSettlementError: (invocationId, err) =>
+        request.log.error({ err, ...owner, invocationId }, 'stopped turn response left for recovery retry'),
+    });
+    if (closure.deferredToProducer) return;
+    const stranded = closure.unknownInvocationIds.filter((id) => closure.unsettledInvocationIds.includes(id));
+    if (stranded.length > 0) {
+      // No turn record holds these turns' R pending, so no recovery pass would retry it. The run stays
+      // unfinished rather than looking closed over a processing R.
+      request.log.warn({ ...owner, unknownInvocationIds: stranded }, 'stopped turn R left processing; run unfinished');
+      return;
+    }
+    await terminalizeParentUnlessSiblingActive({ ...owner, request }, record, { status: 'canceled' });
   };
 
   const cancelProcessOwnedInvocation = async (input: {
@@ -633,7 +765,13 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     invocationId: string;
     ownerUserId?: string;
     request: FastifyRequest;
-  }): Promise<{ cancelled: boolean; reconciled?: boolean; controlPlaneUnavailable?: boolean }> => {
+  }): Promise<{
+    cancelled: boolean;
+    reconciled?: boolean;
+    controlPlaneUnavailable?: boolean;
+    error?: string;
+    code?: string;
+  }> => {
     const executionOwner = {
       executionId: input.executionId,
       invocationId: input.invocationId,
@@ -641,48 +779,58 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       catId: input.catId,
       userId: input.ownerUserId ?? input.userId,
     };
+    const retirePending = snapshotPendingPrivateStop(input.threadId, executionOwner.userId, [input.catId]);
     let processResult = await opts.cliExecutionOwnerService?.terminateExact(executionOwner);
     for (
       let attempt = 1;
-      processResult && !processResult.complete && attempt < CONTROL_PLANE_RETRY_ATTEMPTS;
+      processResult && (!processResult.complete || !processResult.stopped) && attempt < CONTROL_PLANE_RETRY_ATTEMPTS;
       attempt += 1
     ) {
       await waitForControlPlaneRetry();
       processResult = await opts.cliExecutionOwnerService?.terminateExact(executionOwner);
     }
-    if (!processResult?.complete) {
+    if (!processResult?.complete || !processResult.stopped) {
       try {
-        await failUncontrollableInvocation({ ...input, invocationId: input.invocationId });
+        const failed = await failUncontrollableInvocation({ ...input, invocationId: input.invocationId });
+        if (!failed.reconciled) return { cancelled: false, ...failed };
         return { cancelled: false, reconciled: true };
       } catch (err) {
         input.request.log.error({ err, ...executionOwner }, 'failed to persist control-plane failure terminal');
         return { cancelled: false, controlPlaneUnavailable: true };
       }
     }
+    await retirePending();
     // The request already resolved this exact live owner. A zero-signal result
     // means it exited in the snapshot-to-signal race; cancellation is
     // idempotently complete and its durable child truth still needs closing.
-    await terminalizeTrackerlessTurn({
-      turnExecutionStore: opts.turnExecutionStore,
-      invocationId: input.invocationId,
-      threadId: input.threadId,
-      catId: input.catId,
-      executionId: input.executionId,
-      request: input.request,
-    });
-    releaseAgentSessionLocks(
-      { threadId: input.threadId, userId: input.ownerUserId ?? input.userId, catId: input.catId },
-      input.request,
-      'cancel',
-      [input.executionId],
-    );
-    for (const message of buildCancelMessages({
-      cancelled: true,
-      catIds: [input.catId],
-      executionIds: [input.executionId],
-    })) {
-      socketManager.broadcastAgentMessage(message, input.threadId);
+    try {
+      await closeStoppedProcessTurns(executionOwner, input.request);
+    } catch (err) {
+      input.request.log.error({ err, ...executionOwner }, 'controlled stop proof could not be committed');
+      return { cancelled: false, controlPlaneUnavailable: true };
     }
+    if (!hasReplacementProducer(input.threadId, input.catId, input.executionId)) {
+      releaseAgentSessionLocks(
+        { threadId: input.threadId, userId: executionOwner.userId, catId: input.catId },
+        input.request,
+        'cancel',
+        [input.executionId],
+      );
+    }
+    // terminateExact completed and durable child terminalization succeeded;
+    // no live provider remains to publish this exact execution's terminal.
+    socketManager.broadcastAgentMessage(
+      {
+        type: 'done',
+        catId: createCatId(input.catId),
+        invocationId: input.executionId,
+        turnInvocationId: input.invocationId,
+        errorCode: 'cancelled',
+        isFinal: true,
+        timestamp: Date.now(),
+      },
+      input.threadId,
+    );
     return { cancelled: true };
   };
 
@@ -708,6 +856,212 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     return { cancelled: cancelResult.cancelled };
   };
 
+  /**
+   * #1838: a member whose provider started and whose stop is unconfirmed ends only with an exact stop
+   * proof. Every such child of this execution is stopped through that proof; the first one that cannot
+   * be names the reason, and the caller then keeps the execution and its occupancy. A child that
+   * already ended but whose reply is still owed settles here too, so a retry of the same Stop closes
+   * that reply instead of reporting a success it did not reach. Null means nothing is left.
+   */
+  const refuseUnconfirmedProviderStop = async (input: {
+    threadId: string;
+    userId: string;
+    catId: string;
+    executionId: string;
+    request: FastifyRequest;
+    publishResponse?: boolean;
+  }): Promise<{
+    error: string;
+    code: 'PROVIDER_TEARDOWN_UNCONFIRMED' | 'EXECUTION_RESPONSE_SETTLEMENT_FAILED';
+  } | null> => {
+    const inScope = (child: TurnExecutionRecord) =>
+      child.parentInvocationId === input.executionId &&
+      child.threadId === input.threadId &&
+      child.userId === input.userId &&
+      child.catId === input.catId;
+    const children = ((await opts.turnExecutionStore?.listByParent(input.executionId)) ?? []).filter(inScope);
+    const owed = ((await opts.turnExecutionStore?.listResponsePending?.()) ?? []).filter(inScope);
+    // A terminal child can still have a live route committing R. Its mutex and Queue occupancy
+    // belong to that producer too; check the pending ledger even if the parent index lost it.
+    if ([...children, ...owed].some((child) => responseProducers.has(child.invocationId))) {
+      return { error: '原执行仍有路由在写入，保留执行占用', code: 'PROVIDER_TEARDOWN_UNCONFIRMED' };
+    }
+    const responsePending = new Map(owed.map((child) => [child.invocationId, child]));
+    const unconfirmed = children.filter((child) => child.status === 'running' && hasUnconfirmedProviderTeardown(child));
+    for (const child of unconfirmed) {
+      let stop: Awaited<ReturnType<NonNullable<QueueRoutesOptions['stopUnconfirmedProvider']>>>;
+      try {
+        stop = opts.stopUnconfirmedProvider
+          ? await opts.stopUnconfirmedProvider(child)
+          : { stopped: false, reason: 'no_stop_proof' };
+      } catch (err) {
+        input.request.log.error({ err, invocationId: child.invocationId }, 'stop proof could not be committed');
+        stop = { stopped: false, reason: 'stop_proof_unavailable' };
+      }
+      if (stop.stopped) {
+        responsePending.set(stop.record.invocationId, stop.record);
+        continue;
+      }
+      // Without a stop proof, only positive proof of a live owner keeps the execution: a host job
+      // still present or its exact controller alive, or this exact child in the CLI owner snapshot.
+      const snapshot = await retryProcessOwnerSnapshot(input.request, opts.cliExecutionOwnerService);
+      const liveOwner =
+        snapshot.owners.some((owner) => owner.invocationId === child.invocationId) ||
+        (await opts.findWindowsLiveOwner?.([child])) !== undefined;
+      if (liveOwner)
+        return { error: `原执行停止尚未确认，保留执行占用（${stop.reason}）`, code: 'PROVIDER_TEARDOWN_UNCONFIRMED' };
+      // #1849: an unknown or unlinked one is canceled through its owner path; its physical exit stays
+      // unknown, so no teardown is written. Its R settles from the ledger below.
+      const ended = await opts.turnExecutionStore?.transitionTerminal(child.invocationId, {
+        status: 'canceled',
+        endedAt: Date.now(),
+        terminalReason: 'user_cancel',
+      });
+      if (!ended?.record || ended.record.status === 'running')
+        return { error: '原执行终态未能写入，请重试', code: 'EXECUTION_RESPONSE_SETTLEMENT_FAILED' };
+      responsePending.set(ended.record.invocationId, ended.record);
+    }
+    // The KD-21 ledger is the authority on which R is still owed: it holds every ended child of this
+    // execution whose reply never committed, whether the proof above just ended it or an earlier
+    // attempt failed after ending it. Settling from there makes the retry complete the same reply.
+    // Only a canceled turn is a Stop's to settle, and it settles as canceled. A turn of the same
+    // execution that ended any other way keeps its own outcome and its own settlement.
+    // The successful terminal transitions above atomically add their returned records to KD-21.
+    // Combine those with the initial ledger snapshot without another global census per child.
+    for (const child of [...responsePending.values()].filter((record) => record.status === 'canceled')) {
+      try {
+        await settleStoppedChildResponse(child, input);
+      } catch (err) {
+        input.request.log.error(
+          { err, invocationId: child.invocationId },
+          'stopped execution response could not be settled',
+        );
+        return {
+          error: `原执行已停止，但原回复未能结算，请重试（${String(err)}）`,
+          code: 'EXECUTION_RESPONSE_SETTLEMENT_FAILED',
+        };
+      }
+    }
+    return null;
+  };
+
+  /**
+   * #1838: the exact (parent, cat) scopes a Stop entry must reach although the parent record no longer
+   * runs. An older cancel/reset could end the parent and leave a started child running with its stop
+   * unconfirmed; admission reads children by user and still refuses its role. A Stop that then ended
+   * such a child but could not commit its reply leaves it only on the KD-21 ledger, so a retry finds it
+   * there. Only canceled turns qualify: a turn that finished on its own keeps its own settlement.
+   */
+  const endedParentStopScopes = async (threadId: string, userId: string) => {
+    const runningParents = new Set(
+      ((await opts.invocationRecordStore?.listRunningByThread(threadId, userId)) ?? []).map((record) => record.id),
+    );
+    const running = (await opts.turnExecutionStore?.listRunningByUser?.(userId)) ?? [];
+    const owed = (await opts.turnExecutionStore?.listResponsePending?.()) ?? [];
+    const scopes = [
+      ...running.filter((child) => child.status === 'running' && hasUnconfirmedProviderTeardown(child)),
+      ...owed.filter((child) => child.status === 'canceled'),
+    ].flatMap((child) => {
+      const executionId = child.parentInvocationId;
+      return executionId && !runningParents.has(executionId) && child.threadId === threadId && child.userId === userId
+        ? [{ executionId, catId: child.catId as string }]
+        : [];
+    });
+    return [...new Map(scopes.map((scope) => [`${scope.executionId}\u0000${scope.catId}`, scope])).values()];
+  };
+
+  /**
+   * KD-21: the child's terminal transition already ended its turn, so R settles from what it
+   * streamed, keeping the live body and clearing the draft and its pending ledger entry.
+   */
+  const settleStoppedChildResponse = async (
+    child: TurnExecutionRecord,
+    input: { threadId: string; userId: string; request: FastifyRequest; publishResponse?: boolean },
+  ): Promise<void> => {
+    if (!messageStore || !opts.turnExecutionStore || responseProducers.has(child.invocationId)) return;
+    await settleResponseFromDraft(
+      {
+        messageStore,
+        ...(opts.draftStore ? { draftStore: opts.draftStore } : {}),
+        turnStore: opts.turnExecutionStore,
+        ...(opts.invocationRecordStore ? { invocationRecords: opts.invocationRecordStore } : {}),
+        commitFailedResponse: (response, patch) =>
+          commitRecoveredFailedResponse(
+            { socketManager, messageStore, invocationQueue, queueProcessor, log: input.request.log },
+            response,
+            patch,
+          ),
+        // Running-parent callers publish through the existing child-turn closure below. Only an
+        // already-ended parent has no later closure, so that caller publishes this settlement.
+        ...(input.publishResponse
+          ? { emit: (userId, message) => emitLifecycleMessageUpdated(socketManager, userId, message) }
+          : {}),
+      },
+      {
+        userId: input.userId,
+        threadId: input.threadId,
+        invocationId: child.invocationId,
+        status: 'canceled',
+        reason: child.terminalReason ?? 'user_cancel',
+        endedAt: child.endedAt ?? Date.now(),
+      },
+    );
+  };
+
+  /**
+   * A Queue route claims its reply before launching the provider and drops the claim when it
+   * returns. The exact reservation can remain because that provider's Windows Job is still
+   * unverified. Stop can end this abandoned logical turn, leaving the Job and slot protected.
+   */
+  const cancelAbandonedWindowsTurns = async (input: {
+    threadId: string;
+    userId: string;
+    catId: string;
+    executionId: string;
+    invocationId?: string;
+    request: FastifyRequest;
+    reason: string;
+  }): Promise<boolean> => {
+    const turns = opts.turnExecutionStore;
+    if (
+      !turns ||
+      !queueProcessor.listAbandonedProviderTeardowns?.(input.threadId, input.userId).includes(input.executionId)
+    )
+      return false;
+    const children = input.invocationId
+      ? [await turns.get(input.invocationId)]
+      : await turns.listByParent(input.executionId);
+    let canceled = false;
+    for (const child of children) {
+      if (
+        !child ||
+        child.status !== 'running' ||
+        child.parentInvocationId !== input.executionId ||
+        child.userId !== input.userId ||
+        child.threadId !== input.threadId ||
+        child.catId !== input.catId ||
+        responseProducers.has(child.invocationId)
+      )
+        continue;
+      const pendingJob = await pendingWindowsJobLink(child);
+      if (pendingJob === 'unknown') throw new Error('windows_abandoned_turn_job_link_unknown');
+      // A confirmed Job can still have a running child while its terminal write is in flight.
+      const hasRecordedStop = child.providerStartedAt !== undefined && child.providerTeardownAt !== undefined;
+      if (pendingJob === 'none' && !hasRecordedStop) continue;
+      const ended = await turns.transitionTerminal(child.invocationId, {
+        status: 'canceled',
+        endedAt: Date.now(),
+        terminalReason: input.reason,
+      });
+      if (!ended.record || ended.record.status === 'running')
+        throw new Error('windows_abandoned_turn_stop_not_committed');
+      if (ended.record.status !== 'canceled') continue;
+      await settleStoppedChildResponse(ended.record, { ...input, publishResponse: true });
+      canceled = true;
+    }
+    return canceled;
+  };
+
   const reconcileInactiveLiveInvocation = async (input: {
     threadId: string;
     userId: string;
@@ -730,6 +1084,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       };
     }
 
+    const retirePending = snapshotPendingPrivateStop(input.threadId, input.userId, [input.catId]);
     const processSnapshot = await retryProcessOwnerSnapshot(input.request, opts.cliExecutionOwnerService);
     if (!processSnapshot.complete) {
       try {
@@ -761,8 +1116,15 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         reconciled: result.cancelled || result.reconciled === true,
         ...(processOwner.executionId !== input.executionId ? { replacement: true } : {}),
         ...(result.controlPlaneUnavailable ? { controlPlaneUnavailable: true } : {}),
+        ...(result.error ? { error: result.error } : {}),
+        ...(result.code ? { code: result.code } : {}),
       };
     }
+
+    // An empty owner snapshot cannot certify a dispatched child whose exact
+    // teardown has never been recorded (including unsupported Windows owners).
+    const refusal = await refuseUnconfirmedProviderStop(input);
+    if (refusal) return { reconciled: false, controlPlaneUnavailable: true, ...refusal };
 
     const inflight = invocationQueue.findProcessingByCat(input.threadId, input.catId);
     if (inflight && queueEntryOwnerId(inflight) !== input.userId) {
@@ -773,6 +1135,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         code: 'EXECUTION_OWNER_CHANGED',
       };
     }
+    await retirePending();
     if (inflight) {
       const retirement = await queueProcessor.retirePrestartProcessingGroup(input.threadId, input.catId, input.userId);
       if (retirement === 'terminalization_failed') {
@@ -803,6 +1166,32 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         ...(replacementExecutionId !== input.executionId ? { replacement: true } : {}),
       };
     }
+
+    // The run is gone from the tracker and the owner snapshot, so its turns end here, canceled
+    // with R settled, before the parent record — unless a route still claims its R. A closure that
+    // cannot be written is left for a recovery retry rather than turning a reconciled Stop into an
+    // error.
+    const closure = await closeExecutionChildTurns(turnClosureDeps, {
+      threadId: input.threadId,
+      userId: input.userId,
+      catId: input.catId,
+      executionId: input.executionId,
+      status: 'canceled',
+      reason: STOP_RESPONSE_REASON.userStop,
+      endedAt: Date.now(),
+      producerMayRemain: () => runMayStillProduce(input),
+      onSettlementError: (invocationId, err) =>
+        input.request.log.error(
+          { err, threadId: input.threadId, catId: input.catId, executionId: input.executionId, invocationId },
+          'reconciled turn response left for recovery retry',
+        ),
+    }).catch((err: unknown) => {
+      input.request.log.error(
+        { err, threadId: input.threadId, catId: input.catId, executionId: input.executionId },
+        'reconciled turns left for recovery retry',
+      );
+      return null;
+    });
 
     let canceledRecord = false;
     if (opts.invocationRecordStore) {
@@ -841,17 +1230,21 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     // The socket projection is only a legacy witness. Once every authoritative
     // source says the exact run is gone, publish convergence even when there was
     // no remaining local artifact to remove.
-    for (const message of buildCancelMessages({
-      cancelled: true,
-      catIds: [input.catId],
-      executionIds: [input.executionId],
-    })) {
-      socketManager.broadcastAgentMessage(message, input.threadId);
-    }
+    socketManager.broadcastAgentMessage(
+      {
+        type: 'done',
+        catId: createCatId(input.catId),
+        invocationId: input.executionId,
+        isFinal: true,
+        timestamp: Date.now(),
+      },
+      input.threadId,
+    );
     return {
       reconciled: Boolean(
         inflight ||
           canceledRecord ||
+          (closure && closure.closedInvocationIds.length > 0) ||
           lockRelease.releasedHolders > 0 ||
           lockRelease.rejectedWaiters > 0 ||
           canReleaseSlot,
@@ -859,6 +1252,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     };
   };
 
+  const activeReadRepair = new ActiveExecutionReadRepair();
   const resolveAndRepairLiveExecutions = async (
     threadId: string,
     userId: string,
@@ -867,23 +1261,36 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     const candidates = await resolveLiveExecutionCandidates(threadId, userId, request, opts);
     // Without an owner service nobody can tell whether a process owns a running record: the
     // classifier then lists it as unverified, and repairing it here would erase that.
-    if (!opts.invocationRecordStore || !opts.cliExecutionOwnerService) return candidates;
+    const invocationRecords = opts.invocationRecordStore;
+    if (!invocationRecords || !opts.cliExecutionOwnerService) return candidates;
+    // 11-10 boot 84: the Hub reconnected within a second of listen, this repair ended three
+    // restart-interrupted executions as owner loss 16s before startup recovery reached them, and
+    // no cat was woken. Until recovery finishes, a running record is listed, never repaired.
+    if (opts.isStartupRecoveryComplete?.() === false) return candidates;
     const processSnapshot = await processOwnerSnapshotForRequest(request, opts.cliExecutionOwnerService);
-    if (!processSnapshot.complete) return candidates;
+    if (!processSnapshot.complete) {
+      activeReadRepair.forgetThread(threadId, userId);
+      return candidates;
+    }
     const ownerExecutionTargets = new Set(
       processSnapshot.owners
         .filter((owner) => owner.threadId === threadId && owner.userId === userId)
         .map((owner) => `${owner.executionId}\u0000${owner.catId}`),
     );
     const repairedExecutionIds = new Set<string>();
-    const runningRecords = await opts.invocationRecordStore.listRunningByThread(threadId, userId);
+    const runningRecords = await invocationRecords.listRunningByThread(threadId, userId);
     for (const record of runningRecords) {
-      if (Date.now() - record.updatedAt <= DEFAULT_PRESTART_RESERVATION_TTL_MS) continue;
+      if (Date.now() - record.updatedAt <= DEFAULT_PRESTART_RESERVATION_TTL_MS) {
+        activeReadRepair.forget(record);
+        continue;
+      }
       // Provider/tracker ownership can end before Queue commits the aggregate
       // terminal (outbound delivery and cursor acknowledgement still await).
       // The exact local producer owns that whole parent, including sibling cats.
-      if (record.targetCats.some((catId) => queueProcessor.hasProcessingSlotReservation(threadId, catId, record.id)))
+      if (record.targetCats.some((catId) => queueProcessor.hasProcessingSlotReservation(threadId, catId, record.id))) {
+        activeReadRepair.forget(record);
         continue;
+      }
       const repairTargets = (record.targetCats as string[]).filter((catId) => {
         const canceled = invocationTracker.getCanceledSlotIdentity?.(threadId, catId);
         const exactCanceledOwner = canceled?.executionId === record.id && canceled.userId === userId;
@@ -893,26 +1300,41 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
           !ownerExecutionTargets.has(`${record.id}\u0000${catId}`)
         );
       });
-      if (repairTargets.length === 0) continue;
-      try {
-        for (const catId of repairTargets) {
-          await failUncontrollableInvocation({
-            threadId,
-            userId,
-            catId,
-            executionId: record.id,
-            request,
-            reason: 'execution_owner_lost',
-          });
-        }
-        const repairedRecord = await opts.invocationRecordStore.get(record.id);
-        if (repairedRecord?.status !== 'running') repairedExecutionIds.add(record.id);
-      } catch (err) {
-        request.log.error(
-          { err, threadId, userId, executionId: record.id, targetCats: repairTargets },
-          'active execution read-repair failed closed',
-        );
+      if (repairTargets.length === 0) {
+        activeReadRepair.forget(record);
+        continue;
       }
+      // Freeze exactly the backlog owned by this repair before the retry controller awaits
+      // new child evidence. Work arriving during that observation belongs to a later operation.
+      const pendingStops = repairTargets.map((catId) => ({
+        catId,
+        retirePending: snapshotPendingPrivateStop(threadId, userId, [catId]),
+      }));
+      const repaired = await activeReadRepair.run({
+        record,
+        targetCats: repairTargets,
+        owners: processSnapshot.owners,
+        readChildren: () => opts.turnExecutionStore?.listByParent(record.id) ?? [],
+        repair: async () => {
+          for (const { catId, retirePending } of pendingStops) {
+            await failUncontrollableInvocation(
+              {
+                threadId,
+                userId,
+                catId,
+                executionId: record.id,
+                request,
+                reason: 'execution_owner_lost',
+              },
+              retirePending,
+            );
+          }
+          const repairedRecord = await invocationRecords.get(record.id);
+          return repairedRecord?.status !== 'running';
+        },
+        log: request.log,
+      });
+      if (repaired) repairedExecutionIds.add(record.id);
     }
     return candidates.filter((candidate) => !candidate.executionId || !repairedExecutionIds.has(candidate.executionId));
   };
@@ -940,7 +1362,16 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     resolveLiveExecutions: resolveAndRepairLiveExecutions,
     isLiveExecutionControlPlaneComplete: async (request) =>
       (await processOwnerSnapshotForRequest(request, opts.cliExecutionOwnerService)).complete,
-    cancelExactLiveInvocation: async ({ threadId, userId, catId, executionId, candidate, request }) => {
+    cancelExactLiveInvocation: async ({
+      threadId,
+      userId,
+      catId,
+      executionId,
+      candidate,
+      providerFinalizing,
+      finalizingStopReadFailed,
+      request,
+    }) => {
       if (candidate.controlSource === 'process_owner' && opts.cliExecutionOwnerService && candidate.invocationId) {
         return cancelProcessOwnedInvocation({
           threadId,
@@ -952,13 +1383,105 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
           request,
         });
       }
+      if (finalizingStopReadFailed && !providerFinalizing) return { cancelled: false, controlPlaneUnavailable: true };
       if (candidate.controlSource === 'tracker' && invocationTracker.has(threadId, catId)) {
-        return cancelTrackedInvocation({ threadId, userId, catId, request });
+        // Settle the exact queue preparation before provider start. An active
+        // Windows finalizer still owns the turn and its durable Stop receipt.
+        if (!providerFinalizing) {
+          const preparation = queueProcessor.requestPreparationStop?.(
+            threadId,
+            catId,
+            candidate.ownerUserId ?? userId,
+            executionId,
+          );
+          if (preparation) return { cancelled: true, phase: 'preparing', entryId: preparation.entryId };
+        }
+        const turns = opts.turnExecutionStore;
+        const controller = invocationTracker.getController?.(threadId, catId);
+        const projectedChildId = candidate.activeRun?.invocationId;
+        const childId = candidate.invocationId ?? projectedChildId;
+        let abandonedSettled = false;
+        let child: TurnExecutionRecord | undefined;
+        let stopIntentPersistenceUnconfirmed = finalizingStopReadFailed === true;
+        if (turns && childId && !stopIntentPersistenceUnconfirmed) {
+          try {
+            abandonedSettled = await cancelAbandonedWindowsTurns({
+              threadId,
+              userId,
+              catId,
+              executionId,
+              invocationId: childId,
+              request,
+              reason: STOP_RESPONSE_REASON.userStop,
+            });
+          } catch (err) {
+            request.log.error({ err, executionId, invocationId: childId }, 'Windows Stop settlement failed');
+            return {
+              cancelled: false,
+              controlPlaneUnavailable: true,
+              error: '原执行终态未能写入，请重试',
+              code: 'EXECUTION_RESPONSE_SETTLEMENT_FAILED',
+            };
+          }
+          if (!abandonedSettled) {
+            try {
+              const turn = await turns.get(childId);
+              if (
+                turn?.parentInvocationId === executionId &&
+                turn.threadId === threadId &&
+                turn.userId === (providerFinalizing ? (candidate.ownerUserId ?? userId) : userId) &&
+                turn.catId === catId
+              ) {
+                // The original child can win its terminal write while the Stop is in flight.
+                if (turn.status !== 'running') return { cancelled: false };
+                child = turn;
+                // Record the request before handing it to the provider: teardown can outlive this Host.
+                if (!(await turns.recordUserStopRequested(childId, Date.now()))) return { cancelled: false };
+              }
+            } catch (err) {
+              request.log.error({ err, invocationId: childId }, 'could not confirm exact user Stop persistence');
+              stopIntentPersistenceUnconfirmed = true;
+            }
+          }
+        }
+        // The original child can be settled even if the slot changed during ledger I/O.
+        // Only the originally selected controller and child can receive the live Stop.
+        const activeChildId = invocationTracker.getActiveSlots(threadId).find((slot) => slot.catId === catId)
+          ?.activeRun?.invocationId;
+        if (
+          invocationTracker.getExecutionId?.(threadId, catId) !== executionId ||
+          invocationTracker.getController?.(threadId, catId) !== controller ||
+          (projectedChildId && activeChildId !== projectedChildId) ||
+          ((abandonedSettled || child || stopIntentPersistenceUnconfirmed) &&
+            activeChildId &&
+            activeChildId !== childId)
+        )
+          return { cancelled: abandonedSettled, reconciled: abandonedSettled };
+        const receipt = stopIntentPersistenceUnconfirmed ? { stopIntentPersistence: 'unconfirmed' as const } : {};
+        if (providerFinalizing && !abandonedSettled) {
+          const invocationId = child?.invocationId ?? (stopIntentPersistenceUnconfirmed ? childId : undefined);
+          if (!invocationId) return { cancelled: false, controlPlaneUnavailable: true };
+          // The finalizer keeps the original response and reservation until the Job exit is proven.
+          const requested = requestWindowsProviderFinalizationStop(
+            { executionId, invocationId, threadId, userId: candidate.ownerUserId ?? userId, catId },
+            stopIntentPersistenceUnconfirmed,
+          );
+          if (!requested && stopIntentPersistenceUnconfirmed)
+            return { cancelled: false, controlPlaneUnavailable: true };
+          return { cancelled: false, cancellationRequested: true, ...receipt };
+        }
+        const result = cancelTrackedInvocation({ threadId, userId, catId, request });
+        if (abandonedSettled) return { cancelled: true, reconciled: true };
+        if (!result.cancelled) return result;
+        const teardownPending = child ? hasUnconfirmedProviderTeardown(child) : stopIntentPersistenceUnconfirmed;
+        return teardownPending
+          ? { cancelled: false, cancellationRequested: true, ...receipt }
+          : { ...result, ...receipt };
       }
       const snapshot = await retryProcessOwnerSnapshot(request, opts.cliExecutionOwnerService);
       if (!snapshot.complete) {
         try {
-          await failUncontrollableInvocation({
+          const failed = await failUncontrollableInvocation({
             threadId,
             userId,
             catId,
@@ -966,6 +1489,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
             ...(candidate.invocationId ? { invocationId: candidate.invocationId } : {}),
             request,
           });
+          if (!failed.reconciled) return { cancelled: false, ...failed };
           return { cancelled: false, reconciled: true };
         } catch (err) {
           request.log.error({ err, threadId, catId, executionId }, 'failed to persist control-plane failure terminal');
@@ -990,7 +1514,11 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       return {
         cancelled: false,
         reconciled: reconciled.reconciled,
+        // The exact refusal (its code and its reason) is what the user needs to see, so it travels
+        // with controlPlaneUnavailable instead of being flattened into a generic control-plane error.
         ...(reconciled.controlPlaneUnavailable ? { controlPlaneUnavailable: true } : {}),
+        ...(reconciled.error ? { error: reconciled.error } : {}),
+        ...(reconciled.code ? { code: reconciled.code } : {}),
       };
     },
     reconcileInactiveLiveInvocation,
@@ -1034,7 +1562,14 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
           const internal = queueEntries.find((candidate) => candidate.id === entry.id);
           if (!internal || !messageStore) return entry;
           const sources = await Promise.all(queueEntryMessageIds(internal).map((id) => messageStore.getById(id)));
-          if (sources.some(isTaskHandoffSource)) return entry;
+          const taskSource = sources.find(isTaskHandoffSource);
+          if (taskSource) {
+            const wait =
+              internal.status === 'queued'
+                ? await opts.ordinaryTaskHandoffs?.describeQueuedWait(taskSource, internal.enqueuedAt)
+                : undefined;
+            return { ...entry, taskHandoff: true, ...(wait ? { taskHandoffWait: wait } : {}) };
+          }
           const projection = projectLifecycleAppendAction({
             threadId,
             userId: guard.userId,
@@ -1085,6 +1620,8 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         };
       }
       const status = result.reason === 'custody_unavailable' ? 503 : result.reason === 'provider_rejected' ? 502 : 409;
+      const code = result.reason.toUpperCase();
+      request.log.info({ threadId, entryId, code }, 'Queue append rejected');
       reply.status(status);
       return {
         error:
@@ -1095,7 +1632,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
               : result.reason === 'provider_rejected'
                 ? '这次补充未能确认送达，正在核对消息状态'
                 : '暂时无法更新消息状态，请稍后核对',
-        code: result.reason.toUpperCase(),
+        code,
         ...(result.rejectedTargetIds ? { rejectedTargetIds: result.rejectedTargetIds } : {}),
       };
     },
@@ -1163,6 +1700,19 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
               throw new Error('Scoped Queue withdrawal could not release its claim');
             return reply.code(409).send({ error: '该消息还对应其他目标，尚未撤回', code: 'ENTRY_SCOPE_CHANGED' });
           }
+          if (source.extra?.taskHandoff && !source.extra.taskHandoffWithdrawn) {
+            await messageStore?.updateExtra(source.id, {
+              taskHandoffWithdrawn: {
+                v: 1,
+                sourceMessageId: source.id,
+                taskId: source.extra.taskHandoff.taskId,
+                targetCatId: expected.data.catId,
+                operatorUserId: guard.userId,
+                reason: 'user_withdrew',
+                at: Date.now(),
+              },
+            });
+          }
         }
         const messageIds = queueEntryMessageIds(claimed);
         const remaining = invocationQueue.list(threadId, guard.userId).filter((candidate) => candidate.id !== entryId);
@@ -1228,9 +1778,8 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       if (
         !anchor ||
         anchor.status !== 'queued' ||
-        anchor.kind !== 'conversation_input' ||
-        !anchor.payload.messageId ||
-        isSystemPinnedQueueEntry(anchor)
+        !isQueueMessageSelectionEligible(anchor) ||
+        !anchor.payload.messageId
       ) {
         reply.status(409);
         return { error: '该消息当前不可 Steer', code: 'STEER_ENTRY_UNAVAILABLE' };
@@ -1365,6 +1914,29 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         return { status: preemption.status, result: { error: preemption.error, code: preemption.code } };
       }
 
+      if (preemption.deferred && (await invocationQueue.restoreClaimedEntries(threadId, [entryId]))) {
+        handedOff = true;
+        await emitQueueUpdated(
+          socketManager,
+          userId,
+          threadId,
+          invocationQueue.list(threadId, userId),
+          'steer_deferred_prior_turn',
+        );
+        // Completion can have drained while this exact source was still claimed.
+        void queueProcessor
+          .requestDrain(threadId)
+          .catch((error) =>
+            request.log.warn(
+              { err: error, threadId, entryId },
+              'Deferred Steer source saved but immediate drain failed',
+            ),
+          );
+        return {
+          status: 200,
+          result: { outcome: 'queued', targetCatId: steerCatId, effective: 'next_work', reason: 'prior_turn_stopping' },
+        };
+      }
       const result = await queueProcessor.processClaimedSteerEntries(threadId, userId, [entryId], steerCatId);
       if (!result.started) {
         await invocationQueue.restoreClaimedEntries(threadId, [entryId]);
@@ -1425,15 +1997,17 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         return { error: '该消息当前不可 Steer', code: 'STEER_ENTRY_UNAVAILABLE' };
       }
 
+      if (isTaskHandoffSource(source))
+        return reply.code(409).send({ error: '正式交接的接手成员由原授权指定', code: 'TASK_HANDOFF_TARGET_LOCKED' });
+
       const currentEntries = invocationQueue.list(threadId, guard.userId);
       const anchor = currentEntries.find((candidate) => candidate.id === entryId);
       if (
         anchor &&
         (!isPublicQueueEntry(anchor) ||
           anchor.status !== 'queued' ||
-          anchor.kind !== 'conversation_input' ||
-          anchor.payload.messageId !== sourceRecordId ||
-          isSystemPinnedQueueEntry(anchor))
+          !isQueueMessageSelectionEligible(anchor) ||
+          anchor.payload.messageId !== sourceRecordId)
       ) {
         reply.status(409);
         return { error: '该消息当前不可 Steer', code: 'STEER_ENTRY_UNAVAILABLE' };
@@ -1499,11 +2073,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         intent: anchor?.execution.intent ?? 'execute',
         autoExecute: anchor?.execution.autoExecute ?? true,
         priority: anchor?.priority ?? 'normal',
-        ...(anchor?.sourceCategory
-          ? { sourceCategory: anchor.sourceCategory }
-          : source.from?.kind === 'agent'
-            ? { sourceCategory: 'a2a' as const }
-            : {}),
+        ...(anchor?.sourceCategory ? { sourceCategory: anchor.sourceCategory } : {}),
       });
 
       let reconciled = await invocationQueue.reconcileQueuedMessageTargetsDurable(
@@ -1515,6 +2085,11 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         authorIntentByCatId,
       );
       if (reconciled.outcome === 'not_found' && addTargetIds.length > 0) {
+        // An A2A row's execution/provenance cannot be rebuilt from History alone.
+        if (source.from.kind === 'agent') {
+          reply.status(409);
+          return { error: '该消息当前不可 Steer', code: 'STEER_ENTRY_UNAVAILABLE' };
+        }
         try {
           const admitted = await invocationQueue.enqueueDurable(buildQueueInput(addTargetIds));
           if (admitted.outcome === 'full') {
@@ -1566,7 +2141,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
           userId: guard.userId,
           threadId,
           targetCats: eligibleTargets
-            .filter((target) => target.membershipAtOpen === 'admit')
+            .filter((target) => target.membershipAtOpen === 'admit' && pendingAfter.has(target.targetCatId))
             .map((target) => target.targetCatId as CatId),
           threadStore,
           socketManager,
@@ -1663,12 +2238,35 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         reply.status(409);
         return { error: '条目正在处理中，无法改派', code: 'ENTRY_PROCESSING' };
       }
-      if (isSystemPinnedQueueEntry(entry) || entry.kind !== 'conversation_input') {
+      if (!isQueueMessageSelectionEligible(entry)) {
         reply.status(409);
         return { error: '该条目不支持不中断发送', code: 'ENTRY_CONTINUE_UNAVAILABLE' };
       }
 
       const targetCatId = parsed.data.targetCatId as CatId;
+      const taskSourceId = entry.execution.a2aTriggerMessageId ?? entry.payload.messageId;
+      const taskSource = taskSourceId ? await messageStore?.getById(taskSourceId) : null;
+      if (taskSource && isTaskHandoffSource(taskSource)) {
+        if (
+          taskSource.userId !== guard.userId ||
+          taskSource.threadId !== threadId ||
+          entry.targets.length !== 1 ||
+          entry.targets[0] !== targetCatId
+        )
+          return reply.code(409).send({ error: '交接来源或接手成员已变化', code: 'ENTRY_SCOPE_CHANGED' });
+        try {
+          if (!(await opts.ordinaryTaskHandoffs?.recheckQueuedHandoff(taskSource)))
+            return reply.code(409).send({
+              error: '尚未确认原执行已退出，交接仍在队列中',
+              code: 'TASK_HANDOFF_EXIT_UNCONFIRMED',
+            });
+        } catch (error) {
+          if (!(error instanceof OrdinaryTaskHandoffError)) throw error;
+          return reply.code(409).send({ error: '交接授权已变化', code: error.code });
+        }
+        await queueProcessor.requestDrain(threadId);
+        return { outcome: 'checked' };
+      }
       const currentTargets = queueEntryTargetCats(entry);
       if (
         !guard.thread.participants.includes(targetCatId) ||
@@ -1743,6 +2341,10 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         reply.status(409);
         return { error: '系统续接条目不可手动调整位置', code: 'ENTRY_POSITION_LOCKED' };
       }
+
+      const taskSourceId = entry.execution.a2aTriggerMessageId ?? entry.payload.messageId;
+      if (taskSourceId && isTaskHandoffSource(await messageStore?.getById(taskSourceId)))
+        return reply.code(409).send({ error: '正式交接请先核对原执行是否退出', code: 'TASK_HANDOFF_RECHECK_REQUIRED' });
 
       // Steer has exactly one meaning: cancel the current target invocation and
       // immediately start this same durable queue entry. Reordering remains a
@@ -1855,8 +2457,9 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
         return { error: `Cannot reorder entry ${entryId} (not found)` };
       }
       if (entry.status !== 'queued') {
+        request.log.info({ threadId, entryId, code: 'ENTRY_PROCESSING' }, 'Queue reorder rejected');
         reply.status(409);
-        return { error: `Cannot reorder entry ${entryId} (processing)` };
+        return { error: `Cannot reorder entry ${entryId} (processing)`, code: 'ENTRY_PROCESSING' };
       }
       if (isSystemPinnedQueueEntry(entry)) {
         reply.status(409);
@@ -1866,6 +2469,10 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
 
     for (const { entryId, position } of parseResult.data.positions) {
       if (!(await invocationQueue.setPositionDurable(threadId, guard.userId, entryId, position))) {
+        request.log.info(
+          { threadId, entryId, code: 'ENTRY_PROCESSING', reason: 'state_changed' },
+          'Queue reorder rejected',
+        );
         reply.status(409);
         return { error: `Cannot reorder entry ${entryId} (state changed)`, code: 'ENTRY_PROCESSING' };
       }
@@ -1969,7 +2576,23 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       const guard = await guardThreadOwnership(request, reply, threadStore, threadId);
       if (!guard) return;
 
+      // A claimed entry that has not produced its first child is "preparing": it may own a
+      // tracker slot but no provider turn yet. Stopping it through the ordinary cancel path
+      // alone leaves its preparation running, so a preparation arriving after the Stop would
+      // start a provider the user already stopped. Abort that exact preparation first.
+      const preparationStop = queueProcessor.requestPreparationStop?.(threadId, catId, guard.userId);
+      if (preparationStop) {
+        if (invocationTracker.has(threadId, catId)) {
+          invocationTracker.cancel(threadId, catId, guard.userId, 'user_cancel');
+        }
+        for (const m of buildCancelMessages({ cancelled: true, catIds: [catId] })) {
+          socketManager.broadcastAgentMessage(m, threadId);
+        }
+        return { ok: true, cancelled: true, phase: 'preparing', entryId: preparationStop.entryId };
+      }
+
       if (!invocationTracker.has(threadId, catId)) {
+        const retirePending = snapshotPendingPrivateStop(threadId, guard.userId, [catId]);
         // F-invocation-stale-recovery: 404 short-circuit blocked orphan cleanup (Thread 1 bug).
         // When the in-memory tracker has no slot, the invocation may still have a persistent
         // running InvocationRecord (e.g., CLI exited before record was marked done, or process
@@ -1991,7 +2614,48 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
               reply.status(404);
               return { error: '该猫当前未在执行', code: 'CAT_NOT_ACTIVE' };
             }
+            // #1838: canceling the record must not strand a started provider of any member: that
+            // child would leave the live list while it still blocks its thread/role.
+            for (const memberCat of orphanRecord.targetCats as string[]) {
+              const refusal = await refuseUnconfirmedProviderStop({
+                threadId,
+                userId: guard.userId,
+                catId: memberCat,
+                executionId: orphanRecord.id,
+                request,
+              });
+              if (refusal) {
+                reply.status(503);
+                return refusal;
+              }
+            }
 
+            await snapshotPendingPrivateStop(threadId, guard.userId, orphanRecord.targetCats)();
+            // The whole record is canceled, so every cat's turns end with it: canceled, R settled,
+            // before the record — except a cat whose R a route still claims, or whose exact CLI owner
+            // is alive (this route never stops one); that producer ends them.
+            // What cannot be written is left for a recovery retry: this route exists so an
+            // orphan can always be cleared.
+            for (const orphanCat of orphanRecord.targetCats as string[]) {
+              const run = { threadId, userId: guard.userId, catId: orphanCat, executionId: orphanRecord.id, request };
+              await closeExecutionChildTurns(turnClosureDeps, {
+                ...run,
+                status: 'canceled',
+                reason: STOP_RESPONSE_REASON.userStop,
+                endedAt: Date.now(),
+                producerMayRemain: () => runMayStillProduce(run),
+                onSettlementError: (invocationId, err) =>
+                  request.log.error(
+                    { err, threadId, catId: orphanCat, executionId: orphanRecord.id, invocationId },
+                    'orphan turn response left for recovery retry',
+                  ),
+              }).catch((err: unknown) =>
+                request.log.error(
+                  { err, threadId, catId: orphanCat, executionId: orphanRecord.id },
+                  'orphan turns left for recovery retry',
+                ),
+              );
+            }
             await opts.invocationRecordStore.update(orphanRecord.id, { status: 'canceled' });
             // P2-1 + P2 (codex 第4轮 a5e8eea2): the WHOLE record is being canceled, so broadcast
             // done + release slot for EVERY targetCat — not just the requested one.
@@ -2016,11 +2680,39 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
             return { ok: true, cancelled: true };
           }
         }
+        // #1838: a started child whose parent already ended is no running record, so the branch above
+        // cannot reach it. Stop it through its exact parent before reporting the cat as inactive.
+        const endedScopes = (await endedParentStopScopes(threadId, guard.userId)).filter(
+          (scope) => scope.catId === catId,
+        );
+        for (const scope of endedScopes) {
+          const refusal = await refuseUnconfirmedProviderStop({
+            threadId,
+            userId: guard.userId,
+            ...scope,
+            request,
+            publishResponse: true,
+          });
+          if (refusal) {
+            reply.status(503);
+            return refusal;
+          }
+        }
         const lockRelease = releaseAgentSessionLocks({ threadId, userId: guard.userId, catId }, request, 'cancel');
+        if (endedScopes.length > 0) {
+          await retirePending();
+          for (const m of buildCancelMessages({ cancelled: true, catIds: [catId] })) {
+            socketManager.broadcastAgentMessage(m, threadId);
+          }
+          if (queueProcessor.canReleaseSlotForUser(threadId, catId, guard.userId))
+            queueProcessor.releaseSlot(threadId, catId);
+          return { ok: true, cancelled: true };
+        }
         if (
           (lockRelease.releasedHolders > 0 || lockRelease.rejectedWaiters > 0) &&
           queueProcessor.canReleaseSlotForUser(threadId, catId, guard.userId)
         ) {
+          await retirePending();
           for (const m of buildCancelMessages({ cancelled: true, catIds: [catId] })) {
             socketManager.broadcastAgentMessage(m, threadId);
           }
@@ -2066,6 +2758,65 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     const guard = await guardThreadOwnership(request, reply, threadStore, threadId);
     if (!guard) return;
 
+    const retirePending = snapshotPendingPrivateStop(threadId, guard.userId);
+    // #1838: a running record may still own a started provider whose stop is unconfirmed, exactly
+    // like the orphan-cancel path. Consume the same exact proof *before* mutating anything: a reset
+    // that canceled the parent but left that child running would hide it from the live list while it
+    // still blocks the next message of the same thread and role. A cat this API still controls
+    // locally is not one of those: cancelAll below aborts it through its normal path, so demanding
+    // external kernel proof there would refuse a reset the product can perform itself.
+    const preResetRunningRecords = opts.invocationRecordStore
+      ? await opts.invocationRecordStore.listRunningByThread(threadId, guard.userId)
+      : [];
+    for (const record of preResetRunningRecords) {
+      for (const memberCat of record.targetCats as string[]) {
+        if (invocationTracker.has(threadId, memberCat)) {
+          try {
+            await cancelAbandonedWindowsTurns({
+              threadId,
+              userId: guard.userId,
+              catId: memberCat,
+              executionId: record.id,
+              request,
+              reason: STOP_RESPONSE_REASON.forceReset,
+            });
+          } catch (err) {
+            request.log.error({ err, executionId: record.id }, 'Windows reset settlement failed');
+            return reply.code(503).send({
+              error: '原执行终态未能写入，请重试',
+              code: 'EXECUTION_RESPONSE_SETTLEMENT_FAILED',
+            });
+          }
+          continue;
+        }
+        const refusal = await refuseUnconfirmedProviderStop({
+          threadId,
+          userId: guard.userId,
+          catId: memberCat,
+          executionId: record.id,
+          request,
+        });
+        if (refusal) {
+          reply.status(503);
+          return refusal;
+        }
+      }
+    }
+    // A child whose parent already ended is never in the running records above, yet it still blocks.
+    for (const scope of await endedParentStopScopes(threadId, guard.userId)) {
+      if (invocationTracker.has(threadId, scope.catId)) continue;
+      const refusal = await refuseUnconfirmedProviderStop({
+        threadId,
+        userId: guard.userId,
+        ...scope,
+        request,
+        publishResponse: true,
+      });
+      if (refusal) {
+        reply.status(503);
+        return refusal;
+      }
+    }
     // 1. Abort all active InvocationTracker slots (controllers + slot deletion).
     //    This clears the primary busy source (invocationTracker.has) that hasActiveExecution checks.
     //    cancelAll aborts in-flight requests and removes active slots atomically.
@@ -2095,6 +2846,7 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
       reply.status(409);
       return { error: '启动中的队列状态已变化，请重试', code: 'PRESTART_STATE_CHANGED' };
     }
+    await retirePending();
     if (prestartRetirement.retiredCatIds.length > 0) {
       await emitQueueUpdated(
         socketManager,
@@ -2157,6 +2909,8 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
     //    Sources are guard.userId-scoped, but QueueProcessor slots are not; the final owner check
     //    below prevents a stale source from colliding with a newer foreign tracker slot.
     const slotsToRelease = new Set<string>([...cancelledCatIds, ...prestartRetirement.retiredCatIds]);
+    // The runs cancelAll just aborted still execute here; their routes commit R as canceled.
+    const abortedExecutionIds = new Set(cancelAllResult.executionIds);
     let canceledRecords = 0;
     if (opts.invocationRecordStore) {
       const runningRecords = await opts.invocationRecordStore.listRunningByThread(threadId, guard.userId);
@@ -2165,16 +2919,52 @@ export const queueRoutes: FastifyPluginAsync<QueueRoutesOptions> = async (app, o
           slotsToRelease.add(c);
           addCanceledExecution(c, record.id);
         }
+        // Every other run's turns end with its record: canceled, R settled, before the record —
+        // except a cat whose R a route still claims (cancelAll just aborted it, or it is finishing
+        // after an earlier Stop), or whose exact CLI owner is alive (force-reset never stops one).
+        // Force-reset is the last escape hatch, so what cannot be written is left for a recovery
+        // retry instead of failing the reset.
+        for (const catId of record.targetCats as string[]) {
+          const run = { threadId, userId: guard.userId, catId, executionId: record.id, request };
+          await closeExecutionChildTurns(turnClosureDeps, {
+            ...run,
+            status: 'canceled',
+            reason: STOP_RESPONSE_REASON.forceReset,
+            endedAt: Date.now(),
+            producerMayRemain: async () => abortedExecutionIds.has(record.id) || (await runMayStillProduce(run)),
+            onSettlementError: (invocationId, err) =>
+              request.log.error(
+                { err, threadId, catId, executionId: record.id, invocationId },
+                'force-reset turn response left for recovery retry',
+              ),
+          }).catch((err: unknown) =>
+            request.log.error(
+              { err, threadId, catId, executionId: record.id },
+              'force-reset turns left for recovery retry',
+            ),
+          );
+        }
         await opts.invocationRecordStore.update(record.id, { status: 'canceled' });
         canceledRecords++;
       }
     }
-    const lockRelease = releaseAgentSessionLocks(
-      { threadId, userId: guard.userId },
-      request,
-      'force-reset',
-      cancelAllResult.executionIds,
+    // A repeated reset may find no active tracker after ending the logical turn. Its exact
+    // abandoned Jobs still retain their session mutex while physical stop remains unconfirmed.
+    const abandonedExecutions = queueProcessor.listAbandonedProviderTeardowns?.(threadId, guard.userId) ?? [];
+    const awaitingJobStop = await Promise.all(
+      abandonedExecutions.map(async (executionId) => {
+        const children = (await opts.turnExecutionStore?.listByParent(executionId)) ?? [];
+        const owned = children.filter(
+          (child) =>
+            child.parentInvocationId === executionId && child.threadId === threadId && child.userId === guard.userId,
+        );
+        const pending = await Promise.all(owned.map((child) => pendingWindowsJobLink(child)));
+        return pending.some((state) => state !== 'none') ? [executionId] : [];
+      }),
     );
+    const lockRelease = releaseAgentSessionLocks({ threadId, userId: guard.userId }, request, 'force-reset', [
+      ...new Set([...cancelAllResult.executionIds, ...awaitingJobStop.flat()]),
+    ]);
     for (const catId of lockRelease.catIds ?? []) slotsToRelease.add(catId);
 
     // QueueProcessor slots are not user-scoped. Re-check ownership at the final cleanup boundary,

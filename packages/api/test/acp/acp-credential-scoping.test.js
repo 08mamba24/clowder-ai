@@ -13,7 +13,9 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -22,10 +24,13 @@ import { fileURLToPath } from 'node:url';
 const credsDir = mkdtempSync(join(tmpdir(), 'cat-cafe-acp-creds-'));
 process.env.CAT_CAFE_MCP_CREDS_DIR = credsDir;
 
-const { prepareSessionCredentialFile, bindSessionCredentialFile, refreshFrozenCredentialFile } = await import(
-  '../../dist/domains/cats/services/agents/providers/acp/acp-credential-file.js'
+const { prepareSessionCredentialFile, bindSessionCredentialFile } = await import(
+  '../../dist/config/capabilities/agent-mcp/mcp-session-credentials.js'
 );
-const { AcpAgentService } = await import('../../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js');
+const { captureSessionMcpServers } = await import(
+  '../../dist/config/capabilities/agent-mcp/acp-mcp-materialization.js'
+);
+const { scriptedAcpMember } = await import('../helpers/configured-acp-member.js');
 
 after(() => {
   delete process.env.CAT_CAFE_MCP_CREDS_DIR;
@@ -47,18 +52,18 @@ function readCreds(path) {
 }
 
 describe('prepareSessionCredentialFile (unit)', () => {
-  it('returns null when invocation credentials are missing', () => {
-    assert.equal(prepareSessionCredentialFile(undefined), null);
+  it('returns null when invocation credentials are missing', async () => {
+    assert.equal(await prepareSessionCredentialFile('acp', undefined), null);
     assert.equal(
-      prepareSessionCredentialFile({ CAT_CAFE_THREAD_ID: 't', CAT_CAFE_CAT_ID: 'c' }),
+      await prepareSessionCredentialFile('acp', { CAT_CAFE_THREAD_ID: 't', CAT_CAFE_CAT_ID: 'c' }),
       null,
       'no invocationId/token → nothing to protect',
     );
   });
 
-  it('new session gets a nonce path and does not mutate the input env', () => {
+  it('new session gets a nonce path and does not mutate the input env', async () => {
     const callbackEnv = makeCallbackEnv({ threadId: 'th-unit', invocationId: 'inv-1', callbackToken: 'tok-1' });
-    const prepared = prepareSessionCredentialFile(callbackEnv);
+    const prepared = await prepareSessionCredentialFile('acp', callbackEnv);
     assert.ok(prepared, 'creds present → file prepared');
     assert.match(
       prepared.path,
@@ -73,13 +78,15 @@ describe('prepareSessionCredentialFile (unit)', () => {
     );
   });
 
-  it('bound resume rewrites the SAME file with fresh credentials', () => {
-    const first = prepareSessionCredentialFile(
+  it('bound resume rewrites the SAME file with fresh credentials', async () => {
+    const first = await prepareSessionCredentialFile(
+      'acp',
       makeCallbackEnv({ threadId: 'th-resume', invocationId: 'inv-1', callbackToken: 'tok-1' }),
     );
-    bindSessionCredentialFile('sess-r1', first.path);
+    bindSessionCredentialFile('acp', 'sess-r1', first.path);
 
-    const second = prepareSessionCredentialFile(
+    const second = await prepareSessionCredentialFile(
+      'acp',
       makeCallbackEnv({ threadId: 'th-resume', invocationId: 'inv-2', callbackToken: 'tok-2' }),
       'sess-r1',
     );
@@ -87,8 +94,9 @@ describe('prepareSessionCredentialFile (unit)', () => {
     assert.equal(readCreds(first.path).invocationId, 'inv-2', 'file must carry the fresh invocationId');
   });
 
-  it('unknown resume target falls back to a fresh nonce path', () => {
-    const prepared = prepareSessionCredentialFile(
+  it('unknown resume target falls back to a fresh nonce path', async () => {
+    const prepared = await prepareSessionCredentialFile(
+      'acp',
       makeCallbackEnv({ threadId: 'th-unknown', invocationId: 'inv-1', callbackToken: 'tok-1' }),
       'sess-never-bound',
     );
@@ -96,14 +104,16 @@ describe('prepareSessionCredentialFile (unit)', () => {
     assert.match(prepared.path, /th-unknown_kimi_[0-9a-f-]{36}\.json$/);
   });
 
-  it('P1 regression: a newer session never overwrites an older session file', () => {
-    const older = prepareSessionCredentialFile(
+  it('P1 regression: a newer session never overwrites an older session file', async () => {
+    const older = await prepareSessionCredentialFile(
+      'acp',
       makeCallbackEnv({ threadId: 'th-vuln', invocationId: 'inv-old', callbackToken: 'tok-old' }),
     );
-    bindSessionCredentialFile('sess-old', older.path);
+    bindSessionCredentialFile('acp', 'sess-old', older.path);
 
     // Newer invocation, same (thread, cat), NEW session — the supersede scenario.
-    const newer = prepareSessionCredentialFile(
+    const newer = await prepareSessionCredentialFile(
+      'acp',
       makeCallbackEnv({ threadId: 'th-vuln', invocationId: 'inv-new', callbackToken: 'tok-new' }),
     );
     assert.notEqual(newer.path, older.path, 'sessions must not share a credential file');
@@ -113,43 +123,9 @@ describe('prepareSessionCredentialFile (unit)', () => {
       "superseded session's file must NOT receive the newer invocation's credentials",
     );
   });
-
-  it('refreshFrozenCredentialFile rewrites the spawn-frozen overlay path', () => {
-    const frozenPath = join(credsDir, 'dsh-dsh.json');
-    const first = refreshFrozenCredentialFile(
-      makeCallbackEnv({ threadId: 'th-dsh', catId: 'dsh', invocationId: 'inv-1', callbackToken: 'tok-1' }),
-      frozenPath,
-    );
-    assert.ok(first);
-    assert.equal(first.path, frozenPath);
-    const second = refreshFrozenCredentialFile(
-      makeCallbackEnv({ threadId: 'th-dsh', catId: 'dsh', invocationId: 'inv-2', callbackToken: 'tok-2' }),
-      frozenPath,
-    );
-    assert.equal(second.path, frozenPath);
-    assert.equal(readCreds(frozenPath).invocationId, 'inv-2');
-    assert.equal(readCreds(frozenPath).callbackToken, 'tok-2');
-  });
-
-  it('two nonce credential files stay isolated after a later invocation', () => {
-    const olderPath = join(credsDir, 'dsh-old-nonce.json');
-    const newerPath = join(credsDir, 'dsh-new-nonce.json');
-    refreshFrozenCredentialFile(
-      makeCallbackEnv({ threadId: 'th-bg', catId: 'dsh', invocationId: 'inv-old', callbackToken: 'tok-old' }),
-      olderPath,
-    );
-    refreshFrozenCredentialFile(
-      makeCallbackEnv({ threadId: 'th-bg', catId: 'dsh', invocationId: 'inv-new', callbackToken: 'tok-new' }),
-      newerPath,
-    );
-    assert.equal(readCreds(olderPath).callbackToken, 'tok-old');
-    assert.equal(readCreds(newerPath).callbackToken, 'tok-new');
-  });
 });
 
-// ── Integration through AcpAgentService ──────────────────────
-
-const TEST_POOL_KEY = { projectPath: '/tmp', providerProfile: 'test' };
+// ── Integration through the configured ACP provider ─────────
 
 function makeCapturingClient({ failLoad = false, zeroEventResume = false } = {}) {
   const client = {
@@ -170,11 +146,12 @@ function makeCapturingClient({ failLoad = false, zeroEventResume = false } = {})
     cancelSession() {},
     async *promptStream(sessionId) {
       client.prompts.push(sessionId);
-      if (zeroEventResume && sessionId === 'sess-1') return;
+      if (zeroEventResume && sessionId === 'sess-1') return 'end_turn';
       yield {
         sessionId,
         update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
       };
+      return 'end_turn';
     },
     onCapacity() {},
     offCapacity() {},
@@ -185,27 +162,22 @@ function makeCapturingClient({ failLoad = false, zeroEventResume = false } = {})
 }
 
 function makeAdapter(client) {
-  return new AcpAgentService({
-    catId: 'kimi',
-    pool: {
-      async acquire(poolKey) {
-        return { client, poolKey, release() {} };
-      },
-      rememberSession() {},
-    },
-    poolKey: TEST_POOL_KEY,
+  const member = scriptedAcpMember({
+    config: { id: 'kimi', clientId: 'acp', defaultModel: 'kimi-acp' },
+    client,
     projectRoot: '/tmp',
-    providerName: 'kimi',
-    modelName: 'kimi-acp',
-    mcpServers: [
-      {
-        name: 'cat-cafe-collab',
-        command: process.execPath,
-        args: [fileURLToPath(new URL('../../../mcp-server/dist/collab.js', import.meta.url))],
-        env: [],
-      },
-    ],
   });
+  const frozenAcpMcpServers = captureSessionMcpServers([
+    {
+      name: 'cat-cafe-collab',
+      command: process.execPath,
+      args: [fileURLToPath(new URL('../../../mcp-server/dist/collab.js', import.meta.url))],
+      env: [],
+    },
+  ]);
+  return {
+    invoke: (prompt, options) => member.invoke(prompt, { frozenAcpMcpServers, ...options }),
+  };
 }
 
 function credentialPathFrom(mcpServers) {
@@ -219,7 +191,42 @@ async function drain(iterable) {
   return out;
 }
 
-describe('AcpAgentService session-scoped credential injection (integration)', () => {
+describe('ACP session-scoped credential injection (integration)', () => {
+  it('does not start an ACP session after a stop during managed MCP credential read', async (t) => {
+    const client = makeCapturingClient();
+    const adapter = makeAdapter(client);
+    const controller = new AbortController();
+    const path = join(credsDir, 'abort-during-read.json');
+    const invocationId = 'inv-abort-during-read';
+    const callbackToken = 'fixture-abort-token';
+    writeFileSync(path, JSON.stringify({ invocationId, callbackToken }));
+
+    const readFile = fsPromises.readFile;
+    const delayedRead = t.mock.method(fsPromises, 'readFile', async (...args) => {
+      if (args[0] === path) controller.abort();
+      return readFile(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await drain(
+        adapter.invoke('hello', {
+          signal: controller.signal,
+          callbackEnv: {
+            ...makeCallbackEnv({ invocationId, callbackToken }),
+            CAT_CAFE_CREDENTIAL_FILE: path,
+            CAT_CAFE_MCP_TRANSPORT: 'shared',
+          },
+        }),
+      );
+      assert.equal(controller.signal.aborted, true);
+      assert.equal(client.newSessions.length, 0);
+      assert.equal(client.prompts.length, 0);
+    } finally {
+      delayedRead.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
   it('newSession → resume reuses one file; a second session gets its own', async () => {
     const client = makeCapturingClient();
     const adapter = makeAdapter(client);

@@ -1,8 +1,7 @@
 import { type ReplyPreview, type ThreadArtifactDTO, timelineMessageKind } from '@cat-cafe/shared';
-import { create } from 'zustand';
+import { create, type StateCreator } from 'zustand';
 import { getCachedCats } from '@/hooks/useCatData';
 import { formatCatDisplayName } from '@/lib/cat-display-name';
-import { inferFileKind, inferRenderMode } from '@/lib/file-kind';
 import type { ServedModelFacts } from '@/lib/served-model-facts';
 import { isWorkspaceMode, type WorkspaceMode } from '@/lib/workspace-modes';
 import {
@@ -25,7 +24,6 @@ import type {
   ComposerDraftInsert,
   PresentationLockSnapshot,
   PresentationLockView,
-  PresentationSurfaceState,
   QueueEntry,
   RichBlock,
   TeamWorkspaceSubject,
@@ -41,12 +39,13 @@ import type {
 } from './chat-types';
 import { DEFAULT_THREAD_STATE } from './chat-types';
 import { projectTerminalActiveInvocationSlots } from './invocation-liveness';
+import { nextLocalWriteSeq, stampMessageWrite } from './local-write-clock';
 import {
-  findLatestMessageByTimeline,
   findLatestMessageIndexByTimeline,
-  getMessageTimelineOrderTime,
+  getMessageTimelineCursorTime,
   isMessageTimelineActive,
 } from './message-timeline';
+import { ownsStreamedBody, withStreamedBodyOf } from './streamed-body';
 
 // Re-export types so existing consumers keep working with `import { ... } from '@/stores/chatStore'`
 export type {
@@ -77,6 +76,25 @@ export { DEFAULT_THREAD_STATE } from './chat-types';
 
 // ── Helpers ──
 
+/** Only a server read issued after the latest deletion can prove that an id was restored. */
+function filterThreadDeletions(state: ChatState, threadId: string, msgs: ChatMessage[], readLocalWriteSeq?: number) {
+  const deleted = state.deletedMessageIds[threadId];
+  if (!deleted?.size) return { messages: msgs, deletedMessageIds: state.deletedMessageIds };
+  const remaining = new Map(deleted);
+  const messages = msgs.filter((message) => {
+    const deletedAt = deleted.get(message.id);
+    if (deletedAt === undefined) return true;
+    if (readLocalWriteSeq === undefined || readLocalWriteSeq < deletedAt) return false;
+    remaining.delete(message.id);
+    return true;
+  });
+  return {
+    messages,
+    deletedMessageIds:
+      remaining.size === deleted.size ? state.deletedMessageIds : { ...state.deletedMessageIds, [threadId]: remaining },
+  };
+}
+
 /**
  * Merge invocation metadata without letting a new parent inherit the previous child turn.
  *
@@ -104,7 +122,6 @@ function mergeCatInvocationInfo(
 }
 
 function snapshotActive(s: ChatState): ThreadState {
-  const latestMessage = findLatestMessageByTimeline(s.messages);
   return {
     messages: s.messages,
     isLoading: s.isLoading,
@@ -124,9 +141,9 @@ function snapshotActive(s: ChatState): ThreadState {
     // Otherwise, preserve the real timestamp so a mere thread switch doesn't reorder the sidebar.
     lastActivity: s.hasActiveInvocation
       ? Date.now()
-      : Math.max(
+      : s.messages.reduce(
+          (latest, message) => Math.max(latest, getMessageTimelineCursorTime(message)),
           s.threadStates[s.currentThreadId]?.lastActivity ?? 0,
-          latestMessage ? getMessageTimelineOrderTime(latestMessage) : 0,
         ),
     queue: s.queue,
     queueFull: s.queueFull,
@@ -539,6 +556,17 @@ export interface DefinitiveRichBlockOwner {
   turnInvocationId?: string;
 }
 
+/** Same-id revisions replace the preview at its original position. */
+function upsertMessageRichBlock(message: ChatMessage, block: RichBlock): ChatMessage {
+  const rich = message.extra?.rich ?? { v: 1 as const, blocks: [] };
+  const index = rich.blocks.findIndex((existing) => existing.id === block.id);
+  if (index >= 0 && JSON.stringify(rich.blocks[index]) === JSON.stringify(block)) return message;
+  const blocks = [...rich.blocks];
+  if (index >= 0) blocks[index] = block;
+  else blocks.push(block);
+  return { ...message, extra: { ...message.extra, rich: { ...rich, blocks } } };
+}
+
 /** A messageId-bound callback owns its block; an earlier same-turn stream copy was only a preview. */
 function appendRichBlockToMessages(
   messages: ChatMessage[],
@@ -552,10 +580,10 @@ function appendRichBlockToMessages(
   let changed = false;
   const next = messages.map((message) => {
     if (message.id === messageId) {
-      const rich = message.extra?.rich ?? { v: 1 as const, blocks: [] };
-      if (rich.blocks.some((existing) => existing.id === block.id)) return message;
+      const updated = upsertMessageRichBlock(message, block);
+      if (updated === message) return message;
       changed = true;
-      return { ...message, extra: { ...message.extra, rich: { ...rich, blocks: [...rich.blocks, block] } } };
+      return stampMessageWrite(message, updated);
     }
     if (!definitiveCallback || message.origin !== 'stream' || message.catId !== owner.catId) return message;
     const stream = message.extra?.stream;
@@ -564,7 +592,7 @@ function appendRichBlockToMessages(
       : Boolean(owner.invocationId && stream?.invocationId === owner.invocationId);
     if (!sameTurn || !message.extra?.rich?.blocks.some((existing) => existing.id === block.id)) return message;
     changed = true;
-    return {
+    return stampMessageWrite(message, {
       ...message,
       extra: {
         ...message.extra,
@@ -573,7 +601,7 @@ function appendRichBlockToMessages(
           blocks: message.extra.rich.blocks.filter((existing) => existing.id !== block.id),
         },
       },
-    };
+    });
   });
   return changed ? next : messages;
 }
@@ -582,7 +610,7 @@ function patchMessageInList(messages: ChatMessage[], id: string, patch: ChatMess
   const index = messages.findIndex((message) => message.id === id);
   if (index < 0) return messages;
   const nextMessages = [...messages];
-  nextMessages[index] = applyMessagePatch(messages[index]!, patch);
+  nextMessages[index] = stampMessageWrite(messages[index], applyMessagePatch(messages[index]!, patch));
   return nextMessages;
 }
 
@@ -594,16 +622,33 @@ function updateMessageInList(
   const index = messages.findIndex((message) => message.id === messageId);
   if (index < 0) return undefined;
   const updated = [...messages];
-  updated[index] = updater(messages[index]!);
+  updated[index] = stampMessageWrite(messages[index], updater(messages[index]!));
   return updated;
 }
 
-/** F067 Phase 2: Fire macOS notification when a cat @mentions the co-creator */
-function fireOwnerMentionNotification(msg: ChatMessage, threadId: string) {
+const MAX_NOTIFIED_MENTIONS = 500;
+const notifiedMentionIds = new Set<string>();
+
+export function __resetOwnerMentionNotificationsForTests(): void {
+  notifiedMentionIds.clear();
+}
+
+/**
+ * F067 Phase 2: Fire macOS notification when a cat @mentions the co-creator.
+ * PR-3a: one message can arrive by its thread room, `messages_delivered` and the owner-room
+ * `thread_message_appended` hint, so a page notifies each message id once.
+ */
+export function fireOwnerMentionNotification(msg: Pick<ChatMessage, 'id' | 'catId'>, threadId: string) {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') {
     Notification.requestPermission();
     return;
+  }
+  if (notifiedMentionIds.has(msg.id)) return;
+  notifiedMentionIds.add(msg.id);
+  if (notifiedMentionIds.size > MAX_NOTIFIED_MENTIONS) {
+    const oldest = notifiedMentionIds.values().next().value;
+    if (oldest !== undefined) notifiedMentionIds.delete(oldest);
   }
   const cats = getCachedCats();
   const catData = cats.find((c) => c.id === msg.catId);
@@ -684,6 +729,8 @@ export interface ChatState {
 
   // Multi-thread state map (preserves per-thread state across switches)
   threadStates: Record<string, ThreadState>;
+  /** Latest deletion positions; a later server History read or restore event can supersede them. */
+  deletedMessageIds: Record<string, ReadonlyMap<string, number>>;
 
   // Multi-thread UI
   viewMode: 'single' | 'split';
@@ -719,8 +766,9 @@ export interface ChatState {
    *  Server GET is authoritative: replaces flat messages AND overwrites
    *  IDB snapshot in one atomic call. Use this instead of bare
    *  replaceMessages + saveMessagesSnapshot whenever a server GET response
-   *  fully replaces the current thread timeline. AC-C10. */
-  hydrateThread: (threadId: string, msgs: ChatMessage[], hasMore: boolean) => void;
+   *  fully replaces the current thread timeline. AC-C10.
+   *  Only server History supplies its issue-time write count; replay/IDB writes omit it. */
+  hydrateThread: (threadId: string, msgs: ChatMessage[], hasMore: boolean, readLocalWriteSeq?: number) => void;
   /**
    * F183 Phase B1.7 — thread-scoped reducer write entry point. Mirror of
    * `replaceMessages` but for arbitrary thread (current OR background).
@@ -730,7 +778,7 @@ export interface ChatState {
    * no IDB write, no hasMore-required (defaults to existing thread.hasMore),
    * mirrors flat when threadId === currentThreadId.
    */
-  replaceThreadMessages: (threadId: string, msgs: ChatMessage[], hasMore?: boolean) => void;
+  replaceThreadMessages: (threadId: string, msgs: ChatMessage[], hasMore?: boolean, readLocalWriteSeq?: number) => void;
   patchMessage: (id: string, patch: ChatMessagePatch) => void;
   appendToLastMessage: (content: string) => void;
   appendToMessage: (id: string, content: string) => void;
@@ -880,7 +928,7 @@ export interface ChatState {
   requestStreamCatchUp: (threadId: string) => void;
 
   // ── Thread management ──
-  setThreads: (threads: Thread[]) => void;
+  setThreads: (threads: Thread[], options?: { persist?: boolean }) => void;
   setCurrentThread: (threadId: string) => void;
   setCurrentProject: (projectPath: string) => void;
   setLoadingThreads: (loading: boolean) => void;
@@ -904,6 +952,7 @@ export interface ChatState {
   /** Upsert a same-id durable lifecycle snapshot without manufacturing unread work. */
   upsertLifecycleMessage: (threadId: string, msg: ChatMessage) => void;
   removeThreadMessage: (threadId: string, messageId: string) => void;
+  clearThreadMessageDeletion: (threadId: string, messageId: string) => void;
   patchThreadMessage: (threadId: string, messageId: string, patch: ChatMessagePatch) => void;
   appendToThreadMessage: (threadId: string, messageId: string, content: string) => void;
   appendToolEventToThread: (threadId: string, messageId: string, event: ToolEvent) => void;
@@ -984,6 +1033,8 @@ export interface ChatState {
     deliveredAt: number,
     messages?: Array<{
       id: string;
+      visibility?: ChatMessage['visibility'];
+      whisperTo?: string[];
       from?: import('@cat-cafe/shared').MessageFrom;
       content: string;
       lifecycle?: import('@cat-cafe/shared').LifecycleStoredMessageMetadata;
@@ -1034,8 +1085,6 @@ export interface ChatState {
   setTeamWorkspaceSubject: (subject: TeamWorkspaceSubject | null) => void;
   /** Explicit deep-link/navigation action; reveals the canonical Team workspace. */
   openTeamSubject: (subject: TeamWorkspaceSubject | null) => void;
-  openEvolutionProgram: (programId: string) => void;
-  openEvolutionWorkspace: () => void;
   openPublishedArtifact: (
     threadId: string,
     artifact: ThreadArtifactDTO,
@@ -1052,6 +1101,7 @@ export interface ChatState {
     threadId: string,
     target: WorkspacePathOpenTarget,
     presentation?: WorkspaceOpenRequest['presentation'],
+    disposition?: WorkspaceOpenRequest['disposition'],
   ) => boolean;
   openPublication: (
     target: Extract<WorkspaceOpenRequest['target'], { kind: 'publication' | 'message-publication' }>,
@@ -1104,16 +1154,6 @@ export interface ChatState {
   setPresentationLockViewport: (scrollTop: number) => void;
   workspaceScrollTop: number | null;
 
-  // F226: Presentation Surface — file/md tear-off floating window
-  presentationSurface: PresentationSurfaceState | null;
-  detachToFloat: () => void;
-  dockBack: () => void;
-  closeFloat: () => void;
-  minimizeFloat: (minimized: boolean) => void;
-  setFloatPos: (pos: { x: number; y: number }) => void;
-  setFloatSize: (size: { width: number; height: number }) => void;
-  toggleMaximize: () => void;
-
   // Phase H + F139 + F160 + F168 + F246: Workspace mode
   // F233 Phase C C3: 'trajectory' — feat 球权轨迹时间轴
   workspaceMode: WorkspaceMode;
@@ -1161,7 +1201,12 @@ export interface ChatState {
   clearReplyTo: () => void;
 }
 
-export const useChatStore = create<ChatState>((set, get) => ({
+/**
+ * The store's state and actions, without React. `useChatStore` is built from it; PR-3a2's stream
+ * replay builds a detached copy from it to rebuild a response with the very same writers, then
+ * commits the result to `useChatStore` in one write.
+ */
+export const chatStoreCreator: StateCreator<ChatState> = (set, get) => ({
   messages: [],
   isLoading: false,
   isLoadingHistory: false,
@@ -1178,6 +1223,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   queueFull: false,
 
   threadStates: {},
+  deletedMessageIds: {},
   viewMode: 'single',
   splitPaneThreadIds: [],
   splitPaneTargetId: null,
@@ -1272,6 +1318,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ...(serverMessage
               ? {
                   content: serverMessage.content,
+                  ...(serverMessage.visibility ? { visibility: serverMessage.visibility } : {}),
+                  ...(serverMessage.whisperTo ? { whisperTo: serverMessage.whisperTo } : {}),
                   ...(serverMessage.from ? { from: serverMessage.from } : {}),
                   ...(serverMessage.source ? { source: serverMessage.source } : {}),
                   ...(serverMessage.lifecycle ? { lifecycle: serverMessage.lifecycle } : {}),
@@ -1308,6 +1356,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
             if (existingIds.has(sm.id)) continue;
             const incoming: ChatMessage = {
               id: sm.id,
+              ...(sm.visibility ? { visibility: sm.visibility } : {}),
+              ...(sm.whisperTo ? { whisperTo: sm.whisperTo } : {}),
               // One shared rule, so a connector notice delivered through the Queue keeps the same
               // framing the server timeline gives it. The fallback covers an absent `from` only.
               type: timelineMessageKind(sm.from, Boolean(sm.source)) ?? (sm.catId ? 'assistant' : 'user'),
@@ -1493,7 +1543,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       };
     }),
   // An explicit open is honoured under a presentation lock too, as the file-stamp path it replaces was.
-  openWorkspacePath: (threadId, target, presentation) => {
+  openWorkspacePath: (threadId, target, presentation, disposition = 'preview') => {
     const state = get();
     if (state.currentThreadId !== threadId) return false;
     const patch = { rightPanelOpen: true, rightPanelMode: 'workspace' as const, workspaceMode: 'dev' as const };
@@ -1506,7 +1556,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         revision,
         threadId,
         target,
-        disposition: 'preview',
+        disposition,
         ...(presentation ? { presentation } : {}),
       },
     });
@@ -1772,108 +1822,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }),
   workspaceScrollTop: null,
 
-  // F226: Presentation Surface — file/md tear-off floating window
-  presentationSurface: null,
-  detachToFloat: () =>
-    set((state) => {
-      const filePath = state.workspaceOpenFilePath;
-      if (!filePath) return {};
-      const W = 420;
-      const H = 320;
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-      return {
-        presentationSurface: {
-          content: {
-            worktreeId: state.workspaceWorktreeId,
-            filePath,
-            tabs: state.workspaceOpenTabs,
-            fileKind: inferFileKind(filePath),
-            renderMode: inferRenderMode(filePath),
-            line: state.workspaceOpenFileLine,
-            // F226 云端 P2: snapshot the tracked presentation viewport (recorded by
-            // setPresentationLockViewport) so dock-back restores the reader's scroll position
-            // instead of jumping a long doc back to the top. Null when no viewport was tracked.
-            scrollTop: state.workspaceScrollTop,
-            title: filePath.split('/').pop() ?? filePath,
-          },
-          // 右下角默认位置（烁烁 UX：避免压住右侧 workspace mode tab 按钮条）
-          pos: { x: Math.max(16, vw - W - 24), y: Math.max(16, vh - H - 80) },
-          size: { width: W, height: H },
-          minimized: false,
-          maximized: false,
-          preMaximizeGeometry: null,
-        },
-      };
-    }),
-  // dock-back contract (砚砚 P1.2): switch docked back to dev + restore file snapshot
-  dockBack: () =>
-    set((state) => {
-      const surface = state.presentationSurface;
-      if (!surface) return {};
-      const c = surface.content;
-      return {
-        presentationSurface: null,
-        workspaceMode: 'dev' as const,
-        rightPanelMode: 'workspace' as const,
-        workspaceWorktreeId: c.worktreeId,
-        workspaceOpenFilePath: c.filePath,
-        workspaceOpenTabs: c.tabs,
-        workspaceOpenFileLine: c.line,
-        // F226 云端 P2: restore the snapped viewport so a long doc returns to where the presenter
-        // was (WorkspacePanel.restoreScrollTop consumes workspaceScrollTop while presentationLock holds).
-        workspaceScrollTop: c.scrollTop,
-        // F226 云端 P2: edit tokens are worktree-bound. dock-back restores worktreeId directly, so a
-        // token obtained in the interim worktree (while the docked panel was freed) must be cleared —
-        // normal worktree switches clear it (see setWorkspaceWorktreeId); otherwise edits / file-mgmt
-        // in the restored worktree fail with a stale token until the user forces a refresh.
-        workspaceEditToken: null,
-        workspaceEditTokenExpiry: null,
-      };
-    }),
-  // close/minimize must NOT mutate docked mode (砚砚 P1.2)
-  closeFloat: () => set((state) => (state.presentationSurface ? { presentationSurface: null } : {})),
-  minimizeFloat: (minimized) =>
-    set((state) =>
-      state.presentationSurface ? { presentationSurface: { ...state.presentationSurface, minimized } } : {},
-    ),
-  setFloatPos: (pos) =>
-    set((state) => (state.presentationSurface ? { presentationSurface: { ...state.presentationSurface, pos } } : {})),
-  setFloatSize: (size) =>
-    set((state) => (state.presentationSurface ? { presentationSurface: { ...state.presentationSurface, size } } : {})),
-  // F226 尺寸快捷: 一键适配 PPT (16:9 居中放大) ↔ 恢复手动尺寸。记 pre-maximize geometry → toggle 不用重新拖。
-  toggleMaximize: () =>
-    set((state) => {
-      const s = state.presentationSurface;
-      if (!s) return {};
-      if (s.maximized) {
-        // restore：回到 maximize 前的手动尺寸/位置
-        const pre = s.preMaximizeGeometry;
-        return {
-          presentationSurface: {
-            ...s,
-            maximized: false,
-            preMaximizeGeometry: null,
-            ...(pre ? { pos: pre.pos, size: pre.size } : {}),
-          },
-        };
-      }
-      // maximize：按 PPT 16:9 适配 viewport（~85%）并居中，一键看清 PPT 图
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-      const W = Math.round(Math.min(vw * 0.85, (vh * 0.85 * 16) / 9));
-      const H = Math.round((W * 9) / 16);
-      return {
-        presentationSurface: {
-          ...s,
-          maximized: true,
-          preMaximizeGeometry: { pos: s.pos, size: s.size },
-          pos: { x: Math.round((vw - W) / 2), y: Math.max(16, Math.round((vh - H) / 2)) },
-          size: { width: W, height: H },
-        },
-      };
-    }),
-
   // Phase H: Workspace mode
   workspaceMode: 'dev' as const,
   openPublication: (target, hostThreadId, presentation) => {
@@ -1897,37 +1845,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
     return true;
   },
-  openEvolutionWorkspace: () =>
-    set((state) => {
-      const revision = state.workspaceOpenRevision + 1;
-      const patch = { workspaceMode: 'dev' as const, rightPanelMode: 'workspace' as const, rightPanelOpen: true };
-      return {
-        ...patch,
-        workspaceOpenRevision: revision,
-        workspaceOpenRequest: {
-          revision,
-          threadId: state.currentThreadId,
-          target: { kind: 'evolution-home' as const },
-        },
-        ...mirrorActiveFlat(state, patch),
-      };
-    }),
-  openEvolutionProgram: (programId) =>
-    set((state) => {
-      if (!/^evolution-program:[0-9a-f]{32}$/.test(programId)) return {};
-      const revision = state.workspaceOpenRevision + 1;
-      const patch = { workspaceMode: 'dev' as const, rightPanelMode: 'workspace' as const, rightPanelOpen: true };
-      return {
-        ...patch,
-        workspaceOpenRevision: revision,
-        workspaceOpenRequest: {
-          revision,
-          threadId: state.currentThreadId,
-          target: { kind: 'evolution-program' as const, programId },
-        },
-        ...mirrorActiveFlat(state, patch),
-      };
-    }),
   setWorkspaceMode: (mode) =>
     set((state) => {
       const patch = {
@@ -2053,30 +1970,34 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   // F183 Phase B1.7 — see interface comment.
-  replaceThreadMessages: (threadId, msgs, hasMore) => {
+  replaceThreadMessages: (threadId, msgs, hasMore, readLocalWriteSeq) => {
     return set((state) => {
+      const { messages, deletedMessageIds } = filterThreadDeletions(state, threadId, msgs, readLocalWriteSeq);
       if (threadId === state.currentThreadId) {
-        revokeRemovedBlobUrls(state.messages, msgs);
+        revokeRemovedBlobUrls(state.messages, messages);
         const nextHasMore = hasMore ?? state.hasMore;
         return {
-          messages: msgs,
+          messages,
+          deletedMessageIds,
           hasMore: nextHasMore,
-          ...mirrorActiveFlat(state, { messages: msgs, hasMore: nextHasMore }),
+          ...mirrorActiveFlat(state, { messages, hasMore: nextHasMore }),
         };
       }
       const baseThreadState = state.threadStates[threadId] ?? { ...DEFAULT_THREAD_STATE };
-      revokeRemovedBlobUrls(baseThreadState.messages, msgs);
+      revokeRemovedBlobUrls(baseThreadState.messages, messages);
       const nextHasMore = hasMore ?? baseThreadState.hasMore;
       return {
+        deletedMessageIds,
         threadStates: {
           ...state.threadStates,
-          [threadId]: { ...baseThreadState, messages: msgs, hasMore: nextHasMore },
+          [threadId]: { ...baseThreadState, messages, hasMore: nextHasMore },
         },
       };
     });
   },
 
-  hydrateThread: (threadId, msgs, hasMore) => {
+  hydrateThread: (threadId, msgs, hasMore, readLocalWriteSeq) => {
+    let hydrated = msgs;
     // F173 Phase C Task 5+6+7 — atomic server-authoritative hydration that
     // honors KD-2 (threadStates is the writer source, flat is compat mirror).
     //
@@ -2090,12 +2011,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // F183 Phase E AC-E2 (砚砚 R2 P1 fix): same strict-gate as the other
     // caller-driven writers. Runs only when strict mode is on.
     set((state) => {
+      const { messages, deletedMessageIds } = filterThreadDeletions(state, threadId, msgs, readLocalWriteSeq);
+      hydrated = messages;
       if (threadId === state.currentThreadId) {
-        revokeRemovedBlobUrls(state.messages, msgs);
+        revokeRemovedBlobUrls(state.messages, messages);
         return {
-          messages: msgs,
+          messages,
+          deletedMessageIds,
           hasMore,
-          ...mirrorActiveFlat(state, { messages: msgs, hasMore }),
+          ...mirrorActiveFlat(state, { messages, hasMore }),
         };
       }
       // background hydrate — confined to threadStates, flat untouched.
@@ -2108,11 +2032,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // Cloud Codex P2 (PR #1413): revoke blob: URLs dropped by hydration
       // to avoid leaking object URLs (locally uploaded images stay alive
       // until reload otherwise). No-op when prev messages is [].
-      revokeRemovedBlobUrls(baseThreadState.messages, msgs);
+      revokeRemovedBlobUrls(baseThreadState.messages, messages);
       return {
+        deletedMessageIds,
         threadStates: {
           ...state.threadStates,
-          [threadId]: { ...baseThreadState, messages: msgs, hasMore },
+          [threadId]: { ...baseThreadState, messages, hasMore },
         },
       };
     });
@@ -2120,7 +2045,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // current — avoids race against a thread switch that already cleared
     // the outgoing thread's IDB snapshot.
     if (get().currentThreadId === threadId) {
-      void saveMessagesSnapshot(threadId, msgs, hasMore).catch(() => {});
+      void saveMessagesSnapshot(threadId, hydrated, hasMore).catch(() => {});
     }
   },
 
@@ -2509,10 +2434,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   // ── Thread management ──
 
-  setThreads: (threads) => {
+  setThreads: (threads, options) => {
     set({ threads });
     // F164: Write-through to IndexedDB (fire-and-forget)
-    void saveThreadsSnapshot(threads).catch(() => {});
+    if (options?.persist !== false) void saveThreadsSnapshot(threads).catch(() => {});
   },
   setCurrentProject: (projectPath) =>
     set((state) =>
@@ -2682,8 +2607,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   // ── Multi-thread actions ──
 
   /** Add a message to a specific thread (for background thread socket updates) */
-  addMessageToThread: (threadId, msg) =>
+  addMessageToThread: (threadId, input) =>
     set((state) => {
+      if (state.deletedMessageIds[threadId]?.has(input.id)) return state;
+      const msg = stampMessageWrite(undefined, input);
       // Active thread — delegate to flat state
       if (threadId === state.currentThreadId) {
         if (state.messages.some((m) => m.id === msg.id)) return state;
@@ -2728,12 +2655,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   upsertLifecycleMessage: (threadId, msg) =>
     set((state) => {
+      if (state.deletedMessageIds[threadId]?.has(msg.id)) return state;
       const upsert = (messages: ChatMessage[]): ChatMessage[] => {
         const existingIndex = messages.findIndex((candidate) => candidate.id === msg.id);
         if (existingIndex === -1) {
-          return [...messages, msg];
+          return [...messages, stampMessageWrite(undefined, msg)];
         }
         const existing = messages[existingIndex]!;
+        if (
+          existing.extra?.targetResponse &&
+          msg.extra?.targetResponse &&
+          existing.extra.targetResponse.revision > msg.extra.targetResponse.revision
+        )
+          return messages;
         if (
           existing.lifecycle?.kind === 'response' &&
           existing.lifecycle.status !== 'processing' &&
@@ -2753,8 +2687,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
           extra: existing.extra || msg.extra ? { ...existing.extra, ...msg.extra } : undefined,
           ...(committedResponse ? { isStreaming: false } : {}),
         };
+        // #6727 R4: a processing snapshot has no stream position, so it never fills or extends the
+        // body of a stream the page holds from its start (see streamed-body.ts).
+        const kept = processingResponse && ownsStreamedBody(existing) ? withStreamedBodyOf(merged, existing) : merged;
         const next = [...messages];
-        next[existingIndex] = merged;
+        next[existingIndex] = stampMessageWrite(existing, kept);
         return next;
       };
 
@@ -2776,19 +2713,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   removeThreadMessage: (threadId, messageId) =>
     set((state) => {
+      // Record unseen ids too: a suspended replay may not have inserted the response yet.
+      const deletedMessageIds = {
+        ...state.deletedMessageIds,
+        [threadId]: new Map(state.deletedMessageIds[threadId]).set(messageId, nextLocalWriteSeq()),
+      };
       if (threadId === state.currentThreadId) {
         const nextMessages = state.messages.filter((m) => m.id !== messageId);
-        if (nextMessages.length === state.messages.length) return state;
+        if (nextMessages.length === state.messages.length) return { deletedMessageIds };
         revokeRemovedBlobUrls(state.messages, nextMessages);
-        return { messages: nextMessages };
+        return { messages: nextMessages, deletedMessageIds };
       }
 
       const existing = state.threadStates[threadId];
-      if (!existing) return state;
+      if (!existing) return { deletedMessageIds };
       const nextMessages = existing.messages.filter((m) => m.id !== messageId);
-      if (nextMessages.length === existing.messages.length) return state;
+      if (nextMessages.length === existing.messages.length) return { deletedMessageIds };
       revokeRemovedBlobUrls(existing.messages, nextMessages);
       return {
+        deletedMessageIds,
         threadStates: {
           ...state.threadStates,
           [threadId]: {
@@ -2798,6 +2741,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
           },
         },
       };
+    }),
+
+  clearThreadMessageDeletion: (threadId, messageId) =>
+    set((state) => {
+      const deleted = state.deletedMessageIds[threadId];
+      if (!deleted?.has(messageId)) return state;
+      const remaining = new Map(deleted);
+      remaining.delete(messageId);
+      return { deletedMessageIds: { ...state.deletedMessageIds, [threadId]: remaining } };
     }),
 
   patchThreadMessage: (threadId, messageId, patch) =>
@@ -3470,7 +3422,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setViewMode: (mode) => set({ viewMode: mode }),
   setSplitPaneThreadIds: (ids) => set({ splitPaneThreadIds: ids }),
   setSplitPaneTarget: (threadId) => set({ splitPaneTargetId: threadId }),
-}));
+});
+
+export const useChatStore = create<ChatState>(chatStoreCreator);
 
 /** Apply an IDB snapshot only if no route action, manual navigation, or live
  * preview event changed the thread while IndexedDB was resolving. */

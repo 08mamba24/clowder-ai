@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createCodexSocketDirectory } from '../dist/domains/cats/services/agents/providers/CodexUnixWebSocketSession.js';
 import { reapStaleCliProcessOwners } from '../dist/utils/cli-process-owner-reaper.js';
 import { isProcessAlive } from './helpers/process-liveness.js';
 
@@ -38,10 +38,17 @@ test(
   { skip: process.platform === 'win32' && 'Unix supervisor is not used on Windows' },
   async () => {
     const dataDir = await mkdtemp(join(realpathSync(tmpdir()), 'cat-cafe-owner-reaper-data-'));
-    const socketDirectory = createCodexSocketDirectory();
+    const socketDirectory = await mkdtemp(join(realpathSync('/tmp'), 'cat-cafe-codex-host-'));
     const readyPath = join(dataDir, 'ready.json');
     const descendantReadyPath = join(dataDir, 'descendant-ready');
     const supervisorPath = fileURLToPath(new URL('../dist/utils/cli-supervisor.js', import.meta.url));
+    const execution = {
+      executionId: randomUUID(),
+      invocationId: randomUUID(),
+      threadId: 'restart-native-fixture',
+      catId: 'opus55',
+      userId: 'fixture-owner',
+    };
     const descendantScript = [
       'const fs = require("node:fs");',
       'process.on("SIGTERM",()=>{});',
@@ -72,6 +79,12 @@ test(
           CAT_CAFE_SUPERVISOR_PARENT_PID: String(process.pid),
           CAT_CAFE_SUPERVISOR_KILL_GRACE_MS: '100',
           CAT_CAFE_SUPERVISOR_SOCKET_DIR: socketDirectory,
+          CAT_CAFE_PROCESS_EXECUTION_OWNER: '1',
+          CAT_CAFE_EXECUTION_ID: execution.executionId,
+          CAT_CAFE_INVOCATION_ID: execution.invocationId,
+          CAT_CAFE_THREAD_ID: execution.threadId,
+          CAT_CAFE_CAT_ID: execution.catId,
+          CAT_CAFE_USER_ID: execution.userId,
         },
         stdio: ['ignore', 'ignore', 'pipe'],
       });
@@ -110,6 +123,23 @@ test(
       assert.equal(await waitUntil(() => !isProcessAlive(leaderPid) && !isProcessAlive(descendantPid)), true);
       assert.equal(existsSync(socketDirectory), false);
       assert.deepEqual(await readdir(ownerDir), []);
+
+      // A second process has neither the original event Map nor its controller.
+      // It must still read the exact stop observed after both real descendants exited.
+      const observer = new URL('../dist/utils/CliExecutionObservation.js', import.meta.url).href;
+      const proof = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '--eval',
+            `import {getPersistedCliExecutionExit} from ${JSON.stringify(observer)};` +
+              `console.log(JSON.stringify(getPersistedCliExecutionExit(${JSON.stringify(execution)}, {dataDir:${JSON.stringify(dataDir)}})));`,
+          ],
+          { encoding: 'utf8', timeout: 10_000 },
+        ),
+      );
+      assert.ok(proof.exitedAt >= 1);
 
       const repeated = await reapStaleCliProcessOwners({ dataDir, killGraceMs: 100, log: silentLog });
       assert.equal(repeated.reapedOwners, 0);
@@ -172,23 +202,27 @@ test(
   },
 );
 
-test('startup reaper quarantines malformed manifests without signalling by guess', async () => {
-  const dataDir = await mkdtemp(join(realpathSync(tmpdir()), 'cat-cafe-owner-invalid-'));
-  const ownerDir = join(dataDir, 'cli-process-owners');
-  const invalidPath = join(ownerDir, 'not-an-owner.json');
-  try {
-    await mkdir(ownerDir, { recursive: true });
-    await writeFile(invalidPath, '{"v":1,"ownerId":"../../unsafe"}\n');
+test(
+  'startup reaper quarantines malformed manifests without signalling by guess',
+  { skip: process.platform === 'win32' && 'Unix supervisor is not used on Windows' },
+  async () => {
+    const dataDir = await mkdtemp(join(realpathSync(tmpdir()), 'cat-cafe-owner-invalid-'));
+    const ownerDir = join(dataDir, 'cli-process-owners');
+    const invalidPath = join(ownerDir, 'not-an-owner.json');
+    try {
+      await mkdir(ownerDir, { recursive: true });
+      await writeFile(invalidPath, '{"v":1,"ownerId":"../../unsafe"}\n');
 
-    const result = await reapStaleCliProcessOwners({ dataDir, killGraceMs: 1, log: silentLog });
+      const result = await reapStaleCliProcessOwners({ dataDir, killGraceMs: 1, log: silentLog });
 
-    assert.equal(result.foundOwners, 0);
-    assert.equal(result.invalidManifests, 1);
-    assert.equal(existsSync(invalidPath), false);
-    assert.equal((await readdir(join(dataDir, 'cli-process-owner-quarantine'))).length, 1);
-    assert.equal(result.termSignals, 0);
-    assert.equal(result.killSignals, 0);
-  } finally {
-    await rm(dataDir, { recursive: true, force: true });
-  }
-});
+      assert.equal(result.foundOwners, 0);
+      assert.equal(result.invalidManifests, 1);
+      assert.equal(existsSync(invalidPath), false);
+      assert.equal((await readdir(join(dataDir, 'cli-process-owner-quarantine'))).length, 1);
+      assert.equal(result.termSignals, 0);
+      assert.equal(result.killSignals, 0);
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  },
+);

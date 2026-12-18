@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useShellCopy } from '@/components/shell/shell-copy';
+import { unlockAutoplay } from '@/components/voice-autoplay';
 import { useCatData } from '@/hooks/useCatData';
 import { useChatStore } from '@/stores/chatStore';
 import { useVoiceSessionStore } from '@/stores/voiceSessionStore';
@@ -10,7 +11,6 @@ import { CompanionCard, type CompanionCardModel, cardAction } from './ChatVoiceF
 import { HeadphonesIcon } from './icons/HeadphonesIcon';
 import { MicIcon } from './icons/MicIcon';
 import { InstallPreviewModal } from './settings/InstallPreviewModal';
-import { unlockAutoplay } from './VoiceCompanionButton';
 import {
   ensureVoiceServiceEnabled,
   FEATURE_SERVICES,
@@ -51,7 +51,8 @@ function serviceViewOf(service: ServiceState | null | undefined): ServiceView {
   if (!service.installed) {
     return service.installable ? { kind: 'install', service } : { kind: 'not-installable' };
   }
-  if (service.status === 'unhealthy' || service.status === 'not_configured') {
+  // An installed service that is switched off also reports `not_configured`; starting it is the card's normal action.
+  if (service.status === 'unhealthy' || (service.status === 'not_configured' && service.enabled)) {
     const reason = service.error?.trim();
     return { kind: 'failed', reason: reason && reason !== 'fetch failed' ? reason : '—' };
   }

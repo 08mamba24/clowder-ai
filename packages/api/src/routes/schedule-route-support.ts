@@ -115,14 +115,12 @@ export function mergeUnregisteredDynamicTasks(
   templateRegistry: ScheduleRoutesOptions['templateRegistry'],
 ): ScheduleTaskSummary[] {
   if (!dynamicTaskStore) return summaries;
-  const dynamicDefs = dynamicTaskStore.getAll();
-  const hiddenDynamicIds = new Set(
-    dynamicDefs.filter((def): boolean => !isVisibleDynamicTaskDef(def)).map((def) => def.id),
-  );
-  const visibleDynamicDefs = dynamicDefs.filter((def) => !hiddenDynamicIds.has(def.id));
+  const visibleDynamicDefs = dynamicTaskStore.getScheduleTasks().filter(isVisibleDynamicTaskDef);
   const defsById = new Map(visibleDynamicDefs.map((def) => [def.id, def]));
   const summariesWithDynamicScope = summaries
-    .filter((summary) => !hiddenDynamicIds.has(summary.dynamicTaskId ?? summary.id))
+    .filter((summary) =>
+      summary.source === 'dynamic' || summary.dynamicTaskId ? defsById.has(summary.dynamicTaskId ?? summary.id) : true,
+    )
     .map((summary) => {
       const def = summary.dynamicTaskId ? defsById.get(summary.dynamicTaskId) : defsById.get(summary.id);
       if (!def) return summary;
@@ -145,7 +143,8 @@ export function isF255ManagedTask(def: DynamicTaskDef): boolean {
 
 export function f255ManagedTask() {
   return {
-    error: 'This Present Loop projection is managed by F255 cat-life settings; change it from /starry',
+    error:
+      'This Present Loop projection is managed by F255 cat-life settings; change it through cat_cafe_preview_cat_life_settings, then confirm in chat',
     code: 'F255_MANAGED_TASK',
   };
 }

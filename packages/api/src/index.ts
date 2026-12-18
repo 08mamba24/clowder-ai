@@ -1,18 +1,22 @@
 import { reportAcpHostPolicy, resolveAcpHostPolicy } from './config/acp-host-policy.js';
-import { AgentServiceUnavailableError } from './domains/cats/services/agents/registry/AgentServiceUnavailableError.js';
+import { resolveCodexLegacyHistoryScope } from './config/codex-execution-account.js';
+import {
+  kimiNativeMemberPreparation,
+  kimiScopedAcpMemberPreparation,
+} from './config/native-accounts/kimi-member-preparation.js';
+import { resolveInitialBuildRevision } from './config/runtime-deployment-revision.js';
 import { hasRecentWorkPublication } from './domains/cats/services/agents/routing/recent-global-work-reader.js';
-import { createRefreshingAcpSessionProvider } from './domains/cats/services/agents/session-contract/acp-session-provider.js';
+import { agyAcpMemberPreparation } from './domains/cats/services/agents/session-contract/agy-acp-role-instructions.js';
 import {
   SessionImplementationRegistry,
   sessionImplementationKey,
 } from './domains/cats/services/agents/session-contract/implementation-registry.js';
-import { resolveMemberSessionRef } from './domains/cats/services/agents/session-contract/plugin-agent-provider.js';
+import { parsePluginAgentRef } from './domains/cats/services/agents/session-contract/plugin-agent-provider.js';
 import {
   RegisteredSessionAgentService,
   selectSessionAgentService,
 } from './domains/cats/services/agents/session-contract/registered-session-agent-service.js';
 import { readSessionContractSettings } from './domains/cats/services/agents/session-contract/session-contract-settings.js';
-import { ContextSourceOpportunityStore } from './domains/memory/cue/ContextSourceOpportunityStore.js';
 import {
   createHostMediaPathResolver,
   hostMediaPathRootsFromEnv,
@@ -22,11 +26,29 @@ import { createListenAssetSpeech } from './domains/messaging/outbound-media/spee
 import { createPublishingMessageStore } from './domains/messaging/publishing-message-store.js';
 import { createMessagingStores } from './domains/messaging/stores/factory.js';
 import { SubscriptionDrainScheduler } from './domains/messaging/subscription-drain-scheduler.js';
+import {
+  type InspectHistorySnapshot,
+  inspectedLegacyHistorySource,
+  inspectLegacyHistory,
+} from './domains/plugin/declared/agent-adapter/history/declared-history-snapshot.js';
+import {
+  agyAdapterRef,
+  codexAdapter,
+  kimiAdapter,
+  matchesRuntimeOfficialAgentProvider,
+  resolveRuntimeMemberSessionRef,
+} from './domains/plugin/declared/agent-adapter-official-clients.js';
 import { declaredAgentSessionProviders } from './domains/plugin/declared/declared-agent-session-providers.js';
+import { windowsPluginAgentBindingFailure } from './domains/plugin/declared/windows-plugin-agent-binding.js';
 import { PLUGIN_HOST_ENTRIES, pluginHostRoot } from './domains/plugin/host-inventory/plugin-host-layout.js';
 import { createCollectiveWorkCalendarReader } from './domains/plugin/host-surface/collective-work-calendar.js';
 import { createPluginConversationDelivery } from './domains/plugin/host-surface/plugin-conversation-delivery.js';
 import { catRegistryMentionPatterns } from './infrastructure/connectors/mention-parser.js';
+import { assertRecoveryCurrent } from './infrastructure/recovery/recovery-deadline.js';
+import {
+  codexV2F322RoleRef,
+  isCodexAppServerHistoryImport,
+} from './routes/agent-adapters/legacy-native-history-import.js';
 /**
  * Clowder AI API Server
  * 后端 API 入口
@@ -35,7 +57,7 @@ import { catRegistryMentionPatterns } from './infrastructure/connectors/mention-
 // 必须最先 import：Node 24.16 undici setTypeOfService EINVAL 崩溃防护（见文件头注释）
 import './settos-guard.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { homedir, tmpdir } from 'node:os';
+import { arch, homedir, platform, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -45,7 +67,6 @@ import {
   catRegistry,
   createCatId,
   deploymentDefaults,
-  type EventMemoryRecord,
   type ILimbNode,
 } from '@cat-cafe/shared';
 import type { RedisClient } from '@cat-cafe/shared/utils';
@@ -53,24 +74,26 @@ import { createRedisClient, SessionStore } from '@cat-cafe/shared/utils';
 import fastifyCookie from '@fastify/cookie';
 import cors from '@fastify/cors';
 import fastifyWebsocket from '@fastify/websocket';
-import Fastify, { type FastifyReply } from 'fastify';
-import { resolveAnthropicRuntimeProfile, validateRuntimeProviderBinding } from './config/account-resolver.js';
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import { resolveBuiltinClientForProvider, validateRuntimeProviderBinding } from './config/account-resolver.js';
 import { alphaWorkspaceTopologyWarning } from './config/alpha-workspace-topology.js';
 import { resolveInvokeCapabilityRoot } from './config/capabilities/invoke-capability-root.js';
 import { migrateStartupCodexMcpConfig, regenerateStartupCliConfigs } from './config/capabilities/startup-cli-config.js';
 import { resolveBoundAccountRefForCat, usesNativeToolConfiguration } from './config/cat-account-binding.js';
 import {
-  bootstrapDefaultCatCatalog,
-  getAcpConfig,
   getCoCreatorConfig,
   getConfigSessionStrategy,
   getDefaultCatId,
+  getRegisteredAcpConfig,
   isCatAvailable,
+  loadRuntimeCatConfig,
+  resolveRuntimeCatTemplatePath,
   toAllCatConfigs,
 } from './config/cat-config-loader.js';
 import { getCatModel } from './config/cat-models.js';
-import { reconcileCatRegistry } from './config/cat-registry-reconciliation.js';
+import { reconcileCatRegistry, registerCatalogSnapshot } from './config/cat-registry-reconciliation.js';
 import { resolveCatRuntimeAccount } from './config/cat-runtime-account.js';
+import { codexApiSharesConversationState } from './config/codex-account-launch.js';
 import { configEventBus } from './config/config-event-bus.js';
 import {
   createThreadDeepLinkUrl,
@@ -91,22 +114,15 @@ import { RedisApprovalLifecycleEpochAuthority } from './domains/approval-hub/App
 import {
   ApprovalProducerRegistry,
   bindLegacyApprovalProducer,
-  bindV1ApprovalProducer,
 } from './domains/approval-hub/ApprovalProducerRegistry.js';
 import { F128ApprovalAdapter } from './domains/approval-hub/adapters/F128ApprovalAdapter.js';
 import { F139ApprovalAdapter } from './domains/approval-hub/adapters/F139ApprovalAdapter.js';
 import { F193ApprovalAdapter } from './domains/approval-hub/adapters/F193ApprovalAdapter.js';
-import { F221ApprovalAdapter } from './domains/approval-hub/adapters/F221ApprovalAdapter.js';
 import { F225ApprovalAdapter } from './domains/approval-hub/adapters/F225ApprovalAdapter.js';
-import { F231ApprovalAdapter } from './domains/approval-hub/adapters/F231ApprovalAdapter.js';
-import { F260ApprovalAdapter } from './domains/approval-hub/adapters/F260ApprovalAdapter.js';
-import { F266ApprovalAdapter } from './domains/approval-hub/adapters/F266ApprovalAdapter.js';
-import { F276ApprovalAdapter } from './domains/approval-hub/adapters/F276ApprovalAdapter.js';
 import { F306ApprovalAdapter } from './domains/approval-hub/adapters/F306ApprovalAdapter.js';
-import { F321ApprovalAdapter } from './domains/approval-hub/adapters/F321ApprovalAdapter.js';
+import { createMemoryApprovalAdapter } from './domains/approval-hub/adapters/memory-approval-adapter.js';
 import { installApprovalDecisionReceiptHooks } from './domains/approval-hub/approval-decision-receipt-hooks.js';
 import { createDispatchProposalStore } from './domains/approval-hub/stores/factories/DispatchProposalStoreFactory.js';
-import { createEntityProposalStore } from './domains/approval-hub/stores/factories/EntityProposalStoreFactory.js';
 import { createActionSuccessorRecoveryCycle } from './domains/ball-custody/ActionSuccessorRecoveryCycle.js';
 import { classifyApprovedActionCarrier } from './domains/ball-custody/ActionSuccessorRecoverySweep.js';
 import { CustodyEventInspector } from './domains/ball-custody/CustodyEventInspector.js';
@@ -130,6 +146,15 @@ import { CallbackAuthTurnExecutionLifecycle } from './domains/cats/services/agen
 import type { CollaborationContinuityCapsuleV1 } from './domains/cats/services/agents/invocation/CollaborationContinuityCapsule.js';
 import { createTaskProgressStore } from './domains/cats/services/agents/invocation/createTaskProgressStore.js';
 import { createExitedCliExecutionRecovery } from './domains/cats/services/agents/invocation/ExitedCliExecutionRecovery.js';
+import {
+  HostSleepContinuationScheduler,
+  recoverOwedContinuations,
+} from './domains/cats/services/agents/invocation/host-sleep/HostSleepContinuationScheduler.js';
+import { createHostSleepEvidenceReader } from './domains/cats/services/agents/invocation/host-sleep/HostSleepEvidence.js';
+import {
+  createRuntimeStopProbe,
+  runtimeStopRecordFile,
+} from './domains/cats/services/agents/invocation/host-sleep/RuntimeStopEvidence.js';
 import { InvocationOwnerReaper } from './domains/cats/services/agents/invocation/InvocationOwnerReaper.js';
 import { startSerializedInvocationOwnerReaperInterval } from './domains/cats/services/agents/invocation/InvocationOwnerReaperInterval.js';
 import {
@@ -143,8 +168,12 @@ import {
   selectInvocationBackendKind,
 } from './domains/cats/services/agents/invocation/InvocationRegistry.js';
 import { InvocationTracker } from './domains/cats/services/agents/invocation/InvocationTracker.js';
-import { emitLifecycleMessageUpdated } from './domains/cats/services/agents/invocation/lifecycle-message-update.js';
+import {
+  emitLifecycleMessageUpdated,
+  emitStoredMessageUpdated,
+} from './domains/cats/services/agents/invocation/lifecycle-message-update.js';
 import type { NativeControlReceiptPort } from './domains/cats/services/agents/invocation/NativeControlReceipt.js';
+import { recoverPriorProcessExecutions } from './domains/cats/services/agents/invocation/prior-process-execution-recovery.js';
 import type {
   InvocationRecordStoreLike,
   RouterLike,
@@ -157,43 +186,42 @@ import {
   responseOutcomeForEndedTurn,
   settleResponseFromDraft,
 } from './domains/cats/services/agents/invocation/response-draft-settlement.js';
+import {
+  continueInterruptedCats,
+  continueRestartInterruptedCats,
+} from './domains/cats/services/agents/invocation/restart-continuation/RestartContinuation.js';
 import { SessionContinuationCoordinator } from './domains/cats/services/agents/invocation/SessionContinuationCoordinator.js';
-import { SessionMutex } from './domains/cats/services/agents/invocation/SessionMutex.js';
 import { sharedMcpDeploymentId } from './domains/cats/services/agents/invocation/shared-mcp-launch.js';
 import {
   createSidebarPresenceSource,
   type SidebarTerminalExecution,
 } from './domains/cats/services/agents/invocation/sidebar-presence-source.js';
+import { listenBeforeTurnExecutionRecovery } from './domains/cats/services/agents/invocation/TurnExecutionStartupReconciler.js';
 import {
-  listenBeforeTurnExecutionRecovery,
-  TurnExecutionStartupReconciler,
-} from './domains/cats/services/agents/invocation/TurnExecutionStartupReconciler.js';
-import { createThreadExecutionSituationSource } from './domains/cats/services/agents/invocation/thread-execution-situation.js';
+  createThreadExecutionSituationSource,
+  readRecentStops,
+} from './domains/cats/services/agents/invocation/thread-execution-situation.js';
+
+import {
+  findWindowsLiveOwner,
+  stopWithWindowsJobProof,
+} from './domains/cats/services/agents/invocation/WindowsJobStopRecovery.js';
 import { createZombieTerminalRecovery } from './domains/cats/services/agents/invocation/ZombieTerminalRecovery.js';
-import {
-  type AcpPoolRegistry,
-  createAcpServiceForConfig,
-} from './domains/cats/services/agents/providers/acp/AcpServiceFactory.js';
-import { closeStaleAcpPools } from './domains/cats/services/agents/providers/acp/acp-pool-registry.js';
-import { createGoogleAgentService } from './domains/cats/services/agents/providers/agy-native/agy-native-carrier-selection.js';
-import { getCodexAppServerLifecycle } from './domains/cats/services/agents/providers/CodexAppServerLifecycleRegistry.js';
-import { isNativeRealtimeCompanionDeployment } from './domains/cats/services/agents/providers/CodexRealtimeFeatureConfig.js';
-import {
-  type CodexAppServerPoolRegistry,
-  closeStaleCodexAppServerPools,
-  getOrCreateCodexAppServerPool,
-} from './domains/cats/services/agents/providers/codex-app-server-pool-registry.js';
-import { clearL0Cache, clearL0CacheOwner, warmL0Cache } from './domains/cats/services/agents/providers/l0-compiler.js';
+import { clearL0Cache, warmL0Cache } from './domains/cats/services/agents/providers/l0-compiler.js';
 import { AgentRegistry } from './domains/cats/services/agents/registry/AgentRegistry.js';
+import { AgentServiceUnavailableError } from './domains/cats/services/agents/registry/AgentServiceUnavailableError.js';
 import { createPostCompactContextProjector } from './domains/cats/services/agents/routing/post-compact-context-projector.js';
+import {
+  type ConfiguredAcpMember,
+  prepareConfiguredAcpMember,
+  createDeclaredAcpMember,
+} from './domains/cats/services/agents/session-contract/configured-acp-member.js';
 import { FreshnessAttentionEventLog } from './domains/cats/services/freshness/FreshnessAttentionEventLog.js';
 import { FreshnessInvocationStateStore } from './domains/cats/services/freshness/FreshnessInvocationStateStore.js';
 import { FreshnessOutputCommitCoordinator } from './domains/cats/services/freshness/glass-box/FreshnessOutputCommitCoordinator.js';
 import {
   AgentRouter,
   AuditEventTypes,
-  ClaudeSdkAgentService,
-  CodexAgentService,
   createDraftStore,
   createInvocationRecordStore,
   createQoderAgentService,
@@ -201,12 +229,8 @@ import {
   createTurnExecutionStore,
   DeliveryCursorStore,
   getEventAuditLog,
-  KimiAgentService,
-  MemoryGovernanceStore,
-  OpenCodeAgentService,
   registerQoderAgentService,
 } from './domains/cats/services/index.js';
-import { FileProfileRepository } from './domains/cats/services/profile/ProfileRepository.js';
 import {
   getPushNotificationService,
   initPushNotificationService,
@@ -219,20 +243,13 @@ import {
 } from './domains/cats/services/runtime-session/RuntimeSessionSealReaper.js';
 import { createRuntimeSessionStore } from './domains/cats/services/runtime-session/RuntimeSessionStoreFactory.js';
 import { ContextEpochOwner } from './domains/cats/services/session/context/ContextEpochOwner.js';
-import {
-  InMemoryPresentationLedgerStore,
-  PresentationLedger,
-} from './domains/cats/services/session/context/PresentationLedger.js';
-import type { HandoffConfig } from './domains/cats/services/session/SessionSealer.js';
 import { SessionSealer } from './domains/cats/services/session/SessionSealer.js';
 import { TranscriptReader } from './domains/cats/services/session/TranscriptReader.js';
 import { TranscriptWriter } from './domains/cats/services/session/TranscriptWriter.js';
 import { createBacklogStore } from './domains/cats/services/stores/factories/BacklogStoreFactory.js';
 import { createFrustrationIssueStore } from './domains/cats/services/stores/factories/FrustrationIssueStoreFactory.js';
 import { createLabelStore } from './domains/cats/services/stores/factories/LabelStoreFactory.js';
-import { createMemoryStore } from './domains/cats/services/stores/factories/MemoryStoreFactory.js';
 import { createMessageStore } from './domains/cats/services/stores/factories/MessageStoreFactory.js';
-import { createProfileUpdateProposalStore } from './domains/cats/services/stores/factories/ProfileUpdateProposalStoreFactory.js';
 import { createProposalStore } from './domains/cats/services/stores/factories/ProposalStoreFactory.js';
 import { createPushSubscriptionStore } from './domains/cats/services/stores/factories/PushSubscriptionStoreFactory.js';
 import { createReadStateStore } from './domains/cats/services/stores/factories/ReadStateStoreFactory.js';
@@ -248,7 +265,6 @@ import type { TurnExecutionRecord } from './domains/cats/services/stores/ports/T
 import { RedisContextEpochStore } from './domains/cats/services/stores/redis/RedisContextEpochStore.js';
 import { RedisInvocationRecordStore } from './domains/cats/services/stores/redis/RedisInvocationRecordStore.js';
 import { RedisMessageStore } from './domains/cats/services/stores/redis/RedisMessageStore.js';
-import { RedisPresentationLedgerStore } from './domains/cats/services/stores/redis/RedisPresentationLedgerStore.js';
 import { userMentionEvent } from './domains/cats/services/stores/user-mention-index.js';
 import { SkillConsumptionReceiptService } from './domains/cats/services/tool-usage/SkillConsumptionReceiptService.js';
 import { DocumentListenRepository } from './domains/cats/services/tts/DocumentListenRepository.js';
@@ -262,7 +278,11 @@ import { TtsRegistry } from './domains/cats/services/tts/TtsRegistry.js';
 import { startTtsCacheCleaner } from './domains/cats/services/tts/tts-cache-cleaner.js';
 import { initVoiceBlockSynthesizer } from './domains/cats/services/tts/VoiceBlockSynthesizer.js';
 import type { AgentService, ClaudeCompactionHooksFactory } from './domains/cats/services/types.js';
-import { EntrustedWorkLifecycleService } from './domains/growing/EntrustedWorkLifecycleService.js';
+import { isNativeRealtimeCompanionDeployment } from './domains/concierge/live/companion/live-realtime-feature.js';
+import {
+  type EntrustedWorkChangeReason,
+  EntrustedWorkLifecycleService,
+} from './domains/growing/EntrustedWorkLifecycleService.js';
 import {
   EntrustedWorkOwnerReadService,
   type PreparedArtifactReader,
@@ -275,41 +295,18 @@ import { F246NeedsMeProducerAdapter, F306NeedsMeProducerAdapter } from './domain
 import { NeedsMeProducerCatalog } from './domains/growing/NeedsMeProducerCatalog.js';
 import { ActivityTracker } from './domains/health/ActivityTracker.js';
 import { shouldTrackApiActivity } from './domains/health/activity-route-filter.js';
-import { HumanDispositionFeedbackContextService } from './domains/human-disposition/HumanDispositionFeedbackContextService.js';
 import { HumanDispositionLedger } from './domains/human-disposition/HumanDispositionLedger.js';
-import { createDeferredPersonMemoryDailyTaskSpec } from './domains/memory/DeferredPersonMemoryDailyTaskSpec.js';
-import { EntityRegistryStore } from './domains/memory/EntityRegistry.js';
-import { EntityMemoryLifecycleService } from './domains/memory/entity/EntityMemoryLifecycleService.js';
-import { EntityMemoryLifecycleStore } from './domains/memory/entity/EntityMemoryLifecycleStore.js';
-import { sharedProactiveCandidateNudgeReceiptStore } from './domains/memory/entity-nudge-state.js';
-import { createEventMemoryCorrectionProposalStore } from './domains/memory/event/createEventMemoryCorrectionProposalStore.js';
-import { EventMemoryLifecycleService } from './domains/memory/event/EventMemoryLifecycleService.js';
+import { createOwnerRoomNotifier, type OwnerRoomThreads } from './domains/messaging/owner-room/owner-room-notifier.js';
 import {
-  InMemoryOwnerMemoryActionReceiptStore,
-  OwnerMemoryActionCoordinator,
-  RedisOwnerMemoryActionReceiptStore,
-} from './domains/memory/owner/OwnerMemoryActionCoordinator.js';
-import { ProactiveCandidateRegistryResolver } from './domains/memory/ProactiveCandidateRegistryResolver.js';
-import { ProactiveMemoryCandidateDetector } from './domains/memory/ProactiveMemoryCandidateDetector.js';
-import { ProactiveMemoryNudgeService } from './domains/memory/ProactiveMemoryNudgeService.js';
-import { PersonMemoryDispositionProofResolver } from './domains/memory/people/PersonMemoryDispositionProofResolver.js';
-import { PersonMemoryDispositionSubjectProofResolver } from './domains/memory/people/PersonMemoryDispositionSubjectProofResolver.js';
-import { PersonMemoryProposalStatusContextResolver } from './domains/memory/people/PersonMemoryProposalStatusContextResolver.js';
-import { PersonMemoryRecallService } from './domains/memory/people/PersonMemoryRecallService.js';
-import { RedisPersonMemoryStore } from './domains/memory/people/RedisPersonMemoryStore.js';
-import { RedisWriteOpportunityDeliveryStore } from './domains/memory/people/RedisWriteOpportunityDeliveryStore.js';
-import { RedisWriteOpportunityTerminalLedger } from './domains/memory/people/RedisWriteOpportunityTerminalLedger.js';
-import { EvidenceStoreWorkspacePersonResolver } from './domains/memory/people/WorkspacePersonResolver.js';
-import { refreshCanonicalProfileIndex } from './domains/memory/private-collection-bindings.js';
-import { ProfileMemoryLifecycleService } from './domains/memory/profile/ProfileMemoryLifecycleService.js';
-import { ProfileMemoryLifecycleStore } from './domains/memory/profile/ProfileMemoryLifecycleStore.js';
-import { RedisDeferredPersonMemoryReceiptStore } from './domains/memory/RedisDeferredPersonMemoryReceiptStore.js';
-import { createTasteProposalWriter } from './domains/memory/taste/createTasteProposalWriter.js';
-import { TasteMemoryLifecycleService } from './domains/memory/taste/TasteMemoryLifecycleService.js';
-import { TasteMemoryLifecycleStore } from './domains/memory/taste/TasteMemoryLifecycleStore.js';
-import { TasteMemoryProjectionWriter } from './domains/memory/taste/TasteMemoryProjectionWriter.js';
-import { importTasteTakeawayCandidates } from './domains/memory/taste/TasteTakeawayCandidateImporter.js';
-import { tasteDocumentAnchor } from './domains/memory/taste/taste-memory-identity.js';
+  admitDeclaredManagedMemberSchedules,
+  createRoutedManagedMemberDelivery,
+} from './domains/plugin/host-surface/conversation/declared-managed-member-schedules.js';
+import { createWorkspaceIndependentMemberEligibility } from './domains/plugin/host-surface/conversation/workspace-independent-member.js';
+import {
+  configuredNativeStorageHomes,
+  conversationStorageTempDir,
+  createConversationStorageSourceReader,
+} from './domains/plugin/host-surface/conversation-storage-sources.js';
 import { publicParticipantAvatar } from './domains/plugin/host-surface/public-participant-avatar.js';
 import { PortDiscoveryService } from './domains/preview/port-discovery.js';
 import { collectRuntimePorts } from './domains/preview/port-validator.js';
@@ -321,117 +318,30 @@ import {
   type RuntimeDeploymentProcessContext,
 } from './domains/runtime-deployment/RuntimeDeploymentBootstrap.js';
 import { runtimeDeploymentSubjectRef } from './domains/runtime-deployment/RuntimeDeploymentObservationProvider.js';
+import {
+  API_CORS_EXPOSED_HEADERS,
+  registerDeploymentRevisionHeader,
+} from './domains/runtime-deployment/RuntimeDeploymentRevisionHeader.js';
 import { readRuntimeServiceReadiness } from './domains/runtime-deployment/RuntimeDeploymentServiceReadiness.js';
 import { MessageQueueRuntimeConversationReturnGateway } from './domains/runtime-interaction/MessageQueueRuntimeConversationReturnGateway.js';
 import { createRuntimeInteractionRuntime } from './domains/runtime-interaction/runtime-interaction-composition.js';
 import { appendServiceLog } from './domains/services/service-lifecycle.js';
-import { FileTasteRepository } from './domains/taste/services/TasteRepository.js';
-import { createVignetteWriter } from './domains/taste/services/writeVignette.js';
-import { createTasteProposalStore } from './domains/taste/stores/factories/TasteProposalStoreFactory.js';
 import { AgentPaneRegistry } from './domains/terminal/agent-pane-registry.js';
 import { TmuxGateway } from './domains/terminal/tmux-gateway.js';
-import { createDuckCapabilityPublicAdapter } from './infrastructure/capability-evolution/adapters/microduck-exploration/duck-capability-public-adapter.js';
-import {
-  createMicroduckApprovalResolver,
-  createMicroduckProposalResolver,
-} from './infrastructure/capability-evolution/adapters/microduck-governance-resolvers.js';
-import { registerMicroduckLocalOwnerRuntime } from './infrastructure/capability-evolution/adapters/microduck-local-owner.js';
-import { createMicroduckRuntimeAdapter } from './infrastructure/capability-evolution/adapters/microduck-owner-runtime.js';
-import { ProgramAdapterRegistry } from './infrastructure/capability-evolution/adapters/program-adapter-registry.js';
-import { createHarnessHistoryGitSource } from './infrastructure/capability-evolution/adapters/request-review/harness-history-git-source.js';
-import { HarnessHistoryPublicationOwner } from './infrastructure/capability-evolution/adapters/request-review/harness-history-publication-owner.js';
-import { RedisHarnessHistoryPublicationStore } from './infrastructure/capability-evolution/adapters/request-review/harness-history-publication-redis.js';
-import { HarnessHistoryPublicationService } from './infrastructure/capability-evolution/adapters/request-review/harness-history-publication-service.js';
-import { createRequestReviewOwnerAdapter } from './infrastructure/capability-evolution/adapters/request-review/request-review-owner-adapter.js';
-import { RedisRequestReviewOwnerLedger } from './infrastructure/capability-evolution/adapters/request-review/request-review-owner-ledger.js';
-import {
-  createRequestReviewCurrentVersionReader,
-  createRequestReviewOwnerPort,
-} from './infrastructure/capability-evolution/adapters/request-review/request-review-owner-port.js';
-import { RequestReviewUseReceiptService } from './infrastructure/capability-evolution/adapters/request-review/request-review-use-receipt.js';
-import {
-  createRequestReviewVersionAttestor,
-  requestReviewMountPointForClient,
-} from './infrastructure/capability-evolution/adapters/request-review/request-review-version-attestor.js';
-import { registerF311E0EvalRepairOwnerRuntime } from './infrastructure/capability-evolution/change/f311-e0-eval-repair-owner-runtime-registration.js';
-import { registerMicroduckEvalRepairOwnerRuntime } from './infrastructure/capability-evolution/change/microduck-eval-repair-owner-runtime-registration.js';
-import type { EvolutionChangeOwnerPort } from './infrastructure/capability-evolution/change/program-change-owner-contract.js';
-import { RequestReviewCanonicalRepairDispatcher } from './infrastructure/capability-evolution/change/request-review-canonical-dispatcher.js';
-import { createRequestReviewDecisionOwner } from './infrastructure/capability-evolution/change/request-review-decision-owner.js';
-import { loadRequestReviewEvalRepairOwnerBinding } from './infrastructure/capability-evolution/change/request-review-eval-repair-owner-binding.js';
-import {
-  createRequestReviewEvalRepairOwnerBindingProvider,
-  resolveRequestReviewCurrentOwnerSnapshot,
-} from './infrastructure/capability-evolution/change/request-review-eval-repair-owner-provider.js';
-import { RequestReviewLineageBindingResolver } from './infrastructure/capability-evolution/change/request-review-lineage-binding-resolver.js';
-import { createRequestReviewOwnerActions } from './infrastructure/capability-evolution/change/request-review-owner-actions.js';
-import { RequestReviewOwnerFactAuthority } from './infrastructure/capability-evolution/change/request-review-owner-fact-authority.js';
-import { RequestReviewOwnerReceiptService } from './infrastructure/capability-evolution/change/request-review-owner-receipts.js';
-import { createRequestReviewCommitVersionVerifier } from './infrastructure/capability-evolution/change/request-review-owner-version-verifier.js';
+import { invalidateWorkspaceLinkArtifactCache } from './domains/workspace/artifacts/workspace-link-artifact-cache.js';
+import { createApiServer } from './infrastructure/api-server.js';
 import { CommandRegistry } from './infrastructure/commands/CommandRegistry.js';
 import { parseManifestSlashCommands } from './infrastructure/commands/manifest-commands.js';
-import type { EvalDomainId } from './infrastructure/harness-eval/domain/eval-domain-registry.js';
-import { EvalRepairCaseActionResolver } from './infrastructure/harness-eval/eval-repair-case-action-resolver.js';
-import type { EvalRepairOutcomeService } from './infrastructure/harness-eval/eval-repair-outcome.js';
-import {
-  createEvalRepairOwnerRuntime,
-  evalRepairOwnerRuntimeRegistration,
-} from './infrastructure/harness-eval/eval-repair-owner-runtime.js';
-import { ensureEvalDomainThreads } from './infrastructure/harness-eval/hub/eval-hub-thread-ensure.js';
-import { PawFeelBlockerReconciler } from './infrastructure/harness-eval/paw-feel-disposition/blocker-recovery/blocker-reconciler.js';
-import {
-  LegacyPawFeelBlockerCensusService,
-  loadOrCreateLegacyPawFeelBlockerCensusCursorSigner,
-} from './infrastructure/harness-eval/paw-feel-disposition/blocker-recovery/legacy-blocker-census.js';
-import { PawFeelCanonicalResumeConditionResolver } from './infrastructure/harness-eval/paw-feel-disposition/blocker-recovery/resume-condition-owner.js';
-import { loadOrCreatePawFeelBundleSnapshotSigner } from './infrastructure/harness-eval/paw-feel-disposition/bundle-snapshot.js';
-import { PawFeelContinuingResponsibilityResolver } from './infrastructure/harness-eval/paw-feel-disposition/continuation/follow-up-resolver.js';
-import { PawFeelSourceCaseActionResolver } from './infrastructure/harness-eval/paw-feel-disposition/continuation/source-case-action-resolver.js';
-import { RedisPawFeelReconciliationCoverageStore } from './infrastructure/harness-eval/paw-feel-disposition/coverage-store.js';
-import { PawFeelDirectRepairBindingVerifier } from './infrastructure/harness-eval/paw-feel-disposition/direct-repair/direct-repair-binding-verifier.js';
-import { PawFeelDirectRepairFederation } from './infrastructure/harness-eval/paw-feel-disposition/direct-repair/direct-repair-federation.js';
-import { PawFeelDirectRepairOutcomeResolver } from './infrastructure/harness-eval/paw-feel-disposition/direct-repair/direct-repair-outcome-resolver.js';
-import { PawFeelDirectRepairResolver } from './infrastructure/harness-eval/paw-feel-disposition/direct-repair/direct-repair-resolver.js';
-import {
-  defaultPawFeelSourceToolClassifier,
-  PawFeelDirectRepairSourceVerifier,
-} from './infrastructure/harness-eval/paw-feel-disposition/direct-repair/direct-repair-source.js';
-import { RedisPawFeelDutyConfigStore } from './infrastructure/harness-eval/paw-feel-disposition/duty-config-store.js';
-import { RedisPawFeelDutyNoticeWatermarkStore } from './infrastructure/harness-eval/paw-feel-disposition/duty-notice.js';
-import { PawFeelDutyReceiptService } from './infrastructure/harness-eval/paw-feel-disposition/duty-receipt.js';
-import { createPawFeelDutyTaskSpec } from './infrastructure/harness-eval/paw-feel-disposition/duty-task-spec.js';
-import { RedisPawFeelDispositionEventLog } from './infrastructure/harness-eval/paw-feel-disposition/event-log.js';
-import {
-  captureAppendedPawFeelMessage,
-  PawFeelCaptureIntentSidecar,
-  PawFeelCaptureService,
-} from './infrastructure/harness-eval/paw-feel-disposition/hot-intake.js';
-import {
-  loadOrCreatePawFeelInboxAuditCursorSigner,
-  PawFeelInboxAuditScanService,
-} from './infrastructure/harness-eval/paw-feel-disposition/inbox-audit-scan.js';
-import { createMemoryCuePawFeelGitTruth } from './infrastructure/harness-eval/paw-feel-disposition/providers/memory-cue-git-truth.js';
-import {
-  MEMORY_CUE_PAW_FEEL_PROVIDER_ROUTE,
-  MemoryCuePawFeelDirectRepairOwnerProvider,
-} from './infrastructure/harness-eval/paw-feel-disposition/providers/memory-cue-owner-provider.js';
-import { createTaskWorkflowPawFeelGitTruth } from './infrastructure/harness-eval/paw-feel-disposition/providers/task-workflow-git-truth.js';
-import {
-  TASK_WORKFLOW_PAW_FEEL_PROVIDER_ROUTE,
-  TaskWorkflowPawFeelDirectRepairOwnerProvider,
-} from './infrastructure/harness-eval/paw-feel-disposition/providers/task-workflow-owner-provider.js';
-import { PawFeelDispositionReadModel } from './infrastructure/harness-eval/paw-feel-disposition/read-model.js';
-import { PawFeelDispositionReconciler } from './infrastructure/harness-eval/paw-feel-disposition/reconciler.js';
-import { createPawFeelReconciliationTaskSpec } from './infrastructure/harness-eval/paw-feel-disposition/reconciliation-task-spec.js';
-import { PawFeelFixEvidenceResolver } from './infrastructure/harness-eval/paw-feel-disposition/route-evidence-resolver.js';
-import { PawFeelDispositionService } from './infrastructure/harness-eval/paw-feel-disposition/service.js';
 import { registerMessageReadDiagnostics } from './infrastructure/message-read-diagnostics-plugin.js';
 import { runSchedulerReplyUserIdBackfill } from './infrastructure/scheduler/scheduler-reply-userid-backfill.js';
 import { securityHeadersPlugin } from './infrastructure/security-headers.js';
 import { sessionAuthPlugin, sessionRoute } from './infrastructure/session-auth.js';
 import { startupMilestone } from './infrastructure/startup-diagnostics.js';
+import type { startEventLoopTripwire } from './infrastructure/telemetry/cpu/event-loop-tripwire.js';
+import { initializeWithEventLoopTripwire } from './infrastructure/telemetry/cpu/event-loop-tripwire-startup.js';
 import { startProcessCpuCapture } from './infrastructure/telemetry/cpu/process-cpu-capture.js';
 import { SocketManager } from './infrastructure/websocket/index.js';
+import { createDshConnectionDiagnostic } from './routes/agent-adapters/dsh-connection-diagnostic.js';
 import { avatarsRoutes } from './routes/avatars.js';
 import {
   appendA2ASourceWithLedgerAdmission,
@@ -447,21 +357,11 @@ import {
   releaseManagedWakeCancellation,
   reserveManagedWakeCancellation,
 } from './routes/callback-hold-ball-routes.js';
-import type { CallbackMemoryCueDeps } from './routes/callback-memory-cue-routes.js';
-import { callbackProposeEntityRoutes } from './routes/callback-propose-entity-routes.js';
-import { callbackProposeEventMemoryCorrectionRoutes } from './routes/callback-propose-event-memory-correction-routes.js';
-import { callbackProposeTasteRoutes } from './routes/callback-propose-taste-routes.js';
 import { callbackRuntimeInteractionRoutes } from './routes/callback-runtime-interaction-routes.js';
 import { configSecretsRoutes } from './routes/config-secrets.js';
 import { dispatchProposalRoutes } from './routes/dispatch-proposal-routes.js';
 import { entityMemoryOwnerRoutes } from './routes/entity-memory-owner.js';
-import { readEntityMemorySource } from './routes/entity-memory-source.js';
-import { buildEntityRecord, registerEntityProposalDecisionRoutes } from './routes/entity-proposal-decision-routes.js';
-import { evalRepairApprovalRoutes } from './routes/eval-repair-approval-routes.js';
-import { evalRepairOutcomeRoutes } from './routes/eval-repair-outcome-routes.js';
-import { registerEventMemoryCorrectionDecisionRoutes } from './routes/event-memory-correction-decision-routes.js';
-import { readEventMemorySource } from './routes/event-memory-source.js';
-import { harnessHistoryRoutes } from './routes/harness-history-routes.js';
+import { createEntityProposalReader } from './routes/entity-memory-proposals.js';
 import { registerHumanDispositionFeedbackRoutes } from './routes/human-disposition-feedback-routes.js';
 import {
   accountsRoutes,
@@ -474,7 +374,6 @@ import {
   brakeRoutes,
   callbacksRoutes,
   capabilitiesRoutes,
-  capabilityEvolutionProgramRoutes,
   capabilitySnapshotRoutes,
   catsRoutes,
   claudeRescueRoutes,
@@ -483,7 +382,6 @@ import {
   configRoutes,
   debugInvocationExportRoutes,
   distillationOpportunityRoutes,
-  distillationRoutes,
   dossierDistillationRoutes,
   dossierObservationRoutes,
   dossierRoutes,
@@ -491,7 +389,6 @@ import {
   evidenceRoutes,
   executionDigestRoutes,
   exportRoutes,
-  externalProjectRoutes,
   externalRuntimeSessionsRoutes,
   featTrajectoryRoutes,
   featureDocDetailRoutes,
@@ -500,11 +397,8 @@ import {
   governanceStatusRoute,
   guideActionRoutes,
   homeStateRoutes,
-  intentCardRoutes,
   invocationsRoutes,
   labelsRoutes,
-  leaderboardEventsRoutes,
-  leaderboardRoutes,
   libraryRoutes,
   memoryPublishRoutes,
   memoryRoutes,
@@ -512,11 +406,6 @@ import {
   messageBundleRoutes,
   messagesRoutes,
   mkdirRoute,
-  packsRoutes,
-  pawFeelDispositionRoutes,
-  pawFeelInboxAuditScanRoutes,
-  pawFeelLegacyCensusRoutes,
-  perspectiveRoutes,
   projectSetupRoute,
   projectsBootstrapRoutes,
   projectsRoutes,
@@ -528,16 +417,14 @@ import {
   queueRoutes,
   quotaRoutes,
   recallMetricsRoutes,
+  recordThreadSoftDelete,
   refAudioUploadRoutes,
   reflectRoutes,
-  refluxRoutes,
   registerCallbackAuthDebugRoute,
   registerCallbackDocsRoutes,
   registerCustodyOfferRoutes,
   registerDeploymentWaitProjectionRoutes,
   registerEntrustedWorkReadRoutes,
-  registerProfileUpdateDecisionRoutes,
-  resolutionRoutes,
   routingContextRoutes,
   routingPreviewRoutes,
   rulesRoutes,
@@ -554,7 +441,6 @@ import {
   signalsRoutes,
   skillsRoutes,
   skillsWriteRoutes,
-  sliceRoutes,
   summariesRoutes,
   tasksRoutes,
   threadBranchRoutes,
@@ -569,29 +455,31 @@ import {
   workspaceEditRoutes,
   workspaceGitRoutes,
   workspaceRoutes,
-  worldRoutes,
 } from './routes/index.js';
-import { knowledgeFeedRoutes } from './routes/knowledge-feed.js';
 import { createLiveTaskAuthority } from './routes/live-task-authority.js';
 import { marketplaceRoutes } from './routes/marketplace.js';
 import { mediaRoutes } from './routes/media-routes.js';
 import { registerMemberMcpRoutes, resolveMemberToolFamiliesForCat } from './routes/member-mcp.js';
+import { entityProposalPluginRoutes } from './routes/memory/entity-proposal-plugin-routes.js';
+import { eventCorrectionPluginRoutes } from './routes/memory/event-correction-plugin-routes.js';
+import { peopleOwnerPluginRoutes } from './routes/memory/people-owner-plugin-routes.js';
+import { registerPeopleProposalDecisions } from './routes/memory/people-proposal-plugin-routes.js';
+import { tasteProposalPluginRoutes } from './routes/memory/taste-proposal-plugin-routes.js';
 import { resolveMessageStickerDirectories } from './routes/message-sticker-runtime-assets.js';
-import { registerPersonMemoryDecisionRoutes } from './routes/person-memory-decision-routes.js';
-import { personMemoryOwnerReadRoutes } from './routes/person-memory-owner-read.js';
 import { previewRoutes } from './routes/preview.js';
 import { profileMemoryOwnerRoutes } from './routes/profile-memory-owner.js';
 import { resolveActiveInvocations } from './routes/queue.js';
+import { invalidateRecentWorksViewCache } from './routes/recent-works-view.js';
 import { runtimeDeploymentRoutes } from './routes/runtime-deployment-routes.js';
 import { createSessionCompactionSurface } from './routes/session-compaction-surface.js';
 import { createSealOnPreCompact } from './routes/session-seal-handler.js';
-import { registerTasteProposalDecisionRoutes } from './routes/taste-proposal-decision-routes.js';
 import { terminalRoutes } from './routes/terminal.js';
 import { threadExportRoutes } from './routes/thread-export.js';
 import { threadMemberEffortRoutes } from './routes/thread-member-effort.js';
 import { threadMemberSpeedRoutes } from './routes/thread-member-speed.js';
 import { threadMemberStrategyRoutes } from './routes/thread-member-strategy.js';
 import { registerWaitTerminationRoutes } from './routes/wait-termination-routes.js';
+import { WORKSPACE_PREVIEW_DESCRIPTOR_HEADER } from './routes/workspace-content-preview-routes.js';
 import { ApiInstanceLease, type ApiInstanceLeaseInvalidation } from './services/ApiInstanceLease.js';
 import { resolveActiveProjectRoot } from './utils/active-project-root.js';
 import { createCliExecutionOwnerService } from './utils/cli-process-ownership.js';
@@ -643,9 +531,21 @@ function hasRuntimeSessionDrain(service: AgentService): service is AgentService 
 
 async function main(): Promise<void> {
   startupMilestone('module-graph-loaded');
+  const loggerContext = await import('./infrastructure/logger.js');
+  await initializeWithEventLoopTripwire(
+    { logger: loggerContext.logger, logDir: loggerContext.LOG_DIR_PATH },
+    (tripwire) => initializeApi(loggerContext, tripwire),
+  );
+}
+
+async function initializeApi(
+  { logger: customLogger, isDebugMode, LOG_DIR_PATH }: typeof import('./infrastructure/logger.js'),
+  eventLoopTripwire: ReturnType<typeof startEventLoopTripwire>,
+): Promise<void> {
+  // #1838: the API itself stays outside every kernel job, so the background services and managed
+  // jobs it starts survive its restart. Each covered Windows provider gets its own host job instead.
   const acpHostPolicy = resolveAcpHostPolicy();
   let managedCommandWakeRecovery: ManagedCommandWakeRecoverySweep | undefined;
-  const { logger: customLogger, isDebugMode, LOG_DIR_PATH } = await import('./infrastructure/logger.js');
   let sessionHookAuthenticationReady = (): boolean => false;
 
   // F152: Initialize OpenTelemetry SDK (must be early, before routes)
@@ -657,13 +557,21 @@ async function main(): Promise<void> {
   const { registerConnectionDiagnostics } = await import('./routes/connection-diagnostics.js');
   const { saveSpan } = await import('./utils/member-save-diagnostics.js');
 
-  const app = Fastify({ logger: customLogger as unknown as import('fastify').FastifyBaseLogger });
+  const app = createApiServer({ logger: customLogger as unknown as import('fastify').FastifyBaseLogger });
+  app.addHook('onClose', async () => eventLoopTripwire.close());
   reportAcpHostPolicy(app.log, acpHostPolicy);
   const messageReadDiagnostics = registerMessageReadDiagnostics(app);
   const privateUserId = (process.env.CAT_CAFE_USER_ID ?? 'default-user').trim();
   let approvalDecisionReceipts: ApprovalDecisionReceiptService;
   installApprovalDecisionReceiptHooks(app, () => approvalDecisionReceipts);
-  let runtimeDeploymentRevision: string | null = null;
+  const declaredRuntimeRoot = process.env.CAT_CAFE_RUNTIME_ROOT;
+  const declaredDeploymentId = process.env.CAT_CAFE_DEPLOYMENT_ID;
+  const runtimeEntrypointRoot = findMonorepoRoot(dirname(fileURLToPath(import.meta.url)));
+  let runtimeDeploymentRevision = resolveInitialBuildRevision({
+    entrypointRoot: runtimeEntrypointRoot,
+    declaredRuntimeRoot,
+    declaredDeploymentId,
+  });
   let runtimeDeploymentContext: RuntimeDeploymentProcessContext | undefined;
   const deploymentWaitLifecycleHolder: {
     current?: import('./domains/runtime-deployment/DeploymentWaitLifecycleService.js').DeploymentWaitLifecycleService;
@@ -673,9 +581,6 @@ async function main(): Promise<void> {
     | import('./domains/runtime-deployment/DeploymentWaitRecoverySweep.js').DeploymentWaitRecoverySweep
     | undefined;
   app.addHook('onClose', () => deploymentWaitRecoveryLoop?.stopPeriodic());
-  const declaredRuntimeRoot = process.env.CAT_CAFE_RUNTIME_ROOT;
-  const declaredDeploymentId = process.env.CAT_CAFE_DEPLOYMENT_ID;
-  const runtimeEntrypointRoot = findMonorepoRoot(dirname(fileURLToPath(import.meta.url)));
   if (!privateUserId) throw new Error('[api] CAT_CAFE_USER_ID must not be blank');
 
   if (isDebugMode) {
@@ -686,10 +591,11 @@ async function main(): Promise<void> {
   await app.register(cors, {
     origin: resolveFrontendCorsOrigins(process.env, app.log),
     credentials: true,
-    exposedHeaders: ['x-clowder-save-id'],
-    // Diagnostic correlation adds a fixed header to GETs; reuse their preflight during polling.
+    exposedHeaders: [...API_CORS_EXPOSED_HEADERS, WORKSPACE_PREVIEW_DESCRIPTOR_HEADER],
+    // Diagnostic correlation adds fixed headers to GETs; reuse their preflight during polling.
     maxAge: 600,
   });
+  registerDeploymentRevisionHeader(app, () => runtimeDeploymentRevision);
 
   // F156 D-2: Anti-clickjacking headers (X-Frame-Options + CSP frame-ancestors)
   await app.register(securityHeadersPlugin);
@@ -721,31 +627,46 @@ async function main(): Promise<void> {
     backend: 'initializing' | 'redis' | 'memory';
     durability: 'initializing' | 'durable' | 'degraded_memory';
   } = { backend: 'initializing', durability: 'initializing' };
-  const healthHandler = async () => ({
-    status: 'ok' as const,
-    timestamp: Date.now(),
-    deploymentRevision: runtimeDeploymentRevision,
-    ...(runtimeDeploymentContext
-      ? {
-          deploymentSubjectRef: runtimeDeploymentSubjectRef(
-            runtimeDeploymentContext.installationId,
-            runtimeDeploymentContext.deploymentId,
-          ),
-          deploymentBootId: runtimeDeploymentContext.bootId,
-          deploymentBootSequence: runtimeDeploymentContext.bootSequence,
-        }
-      : {}),
-    callbackAuth: callbackAuthCapability,
-  });
+  const desktopStartupId = process.env.CAT_CAFE_DESKTOP_STARTUP_ID;
+  const healthHandler = async (request: FastifyRequest, reply: FastifyReply) => {
+    if (desktopStartupId && request.headers['x-clowder-desktop-probe'] === '1') {
+      reply.header('x-clowder-desktop-startup-id', desktopStartupId);
+    }
+    return {
+      status: 'ok' as const,
+      timestamp: Date.now(),
+      deploymentRevision: runtimeDeploymentRevision,
+      ...(runtimeDeploymentContext
+        ? {
+            deploymentSubjectRef: runtimeDeploymentSubjectRef(
+              runtimeDeploymentContext.installationId,
+              runtimeDeploymentContext.deploymentId,
+            ),
+            deploymentBootId: runtimeDeploymentContext.bootId,
+            deploymentBootSequence: runtimeDeploymentContext.bootSequence,
+          }
+        : {}),
+      callbackAuth: callbackAuthCapability,
+    };
+  };
   app.get('/health', healthHandler);
   app.get('/api/health', healthHandler);
 
   // F152: Readiness check — verifies dependencies are reachable.
-  // evidenceStoreRef is set after memoryServices init; handler runs at request time.
-  let evidenceStoreRef: { health(): Promise<boolean> } | null = null;
+  const { callMemoryOwner, MEMORY_PACKAGE_NAME, MEMORY_PLUGIN_ID, MemoryPluginHost } = await import(
+    './domains/plugin/host-surface/memory/memory-plugin-host.js'
+  );
+  const { createProfileMemoryProvider, profileRelationshipKey } = await import(
+    './domains/plugin/host-surface/memory/profile-memory-provider.js'
+  );
+  const memoryProvider = new MemoryPluginHost(app.log);
+  const isMemoryReady = () => memoryProvider.isReady();
+  // The scheduler readiness probe is set before the server listens.
+  let checkSchedulerDb: (() => boolean) | undefined;
   async function checkReadiness(): Promise<{
     status: 'ready' | 'degraded';
     checks: Record<string, { ok: boolean; ms: number; error?: string }>;
+    memory: { status: 'ready' | 'unavailable' };
   }> {
     const checks: Record<string, { ok: boolean; ms: number; error?: string }> = {};
     if (redisClient) {
@@ -759,10 +680,10 @@ async function main(): Promise<void> {
     } else {
       checks.redis = { ok: true, ms: 0 };
     }
-    if (evidenceStoreRef) {
+    if (checkSchedulerDb) {
       const t0 = Date.now();
       try {
-        const ok = await evidenceStoreRef.health();
+        const ok = checkSchedulerDb();
         checks.sqlite = { ok, ms: Date.now() - t0, ...(ok ? {} : { error: 'SELECT 1 failed' }) };
       } catch (err) {
         checks.sqlite = { ok: false, ms: Date.now() - t0, error: String(err) };
@@ -770,7 +691,11 @@ async function main(): Promise<void> {
     }
     checks.sessionHooks = { ok: sessionHookAuthenticationReady(), ms: 0 };
     const allOk = Object.values(checks).every((c) => c.ok);
-    return { status: allOk ? 'ready' : 'degraded', checks };
+    return {
+      status: allOk ? 'ready' : 'degraded',
+      checks,
+      memory: { status: isMemoryReady() ? 'ready' : 'unavailable' },
+    };
   }
   const readyHandler = async (_request: unknown, reply: FastifyReply) => {
     const result = await checkReadiness();
@@ -783,6 +708,11 @@ async function main(): Promise<void> {
   // Create invocation tracker for cancellation support
   const invocationTracker = new InvocationTracker();
   let router!: AgentRouter;
+  let watcherSupervisor: import('./domains/concierge/watcher/WatcherSupervisor.js').WatcherSupervisor | undefined;
+  let watcherReceipts:
+    | ReturnType<typeof import('./domains/concierge/watcher/watcher-receipts.js').createWatcherReceipts>
+    | undefined;
+  const { applyDirectWatcherControl } = await import('./domains/concierge/watcher/watcher-controls.js');
 
   // Initialize WebSocket manager BEFORE routes (injected via opts, no circular import).
   // IMPORTANT: Socket.io must attach to the SAME server Fastify listens on.
@@ -880,6 +810,12 @@ async function main(): Promise<void> {
     // itself stays available because only the launch context is wrong.
     app.log.error({ alphaWorkspace: alphaTopologyWarning }, alphaTopologyWarning.message);
   }
+  // #11: the worker's module graph is ~5s. Warm it only after the API namespace
+  // lease is held; SQLite open and legacy import stay in recoverAfterRestart so
+  // a rejected API cannot import state before the lease.
+  const { PluginStateClient } = await import('./domains/plugin/state-worker/client.js');
+  const pluginStateClient = new PluginStateClient();
+  void pluginStateClient.warm().catch(() => {});
 
   if (declaredRuntimeRoot && declaredDeploymentId) {
     try {
@@ -897,6 +833,7 @@ async function main(): Promise<void> {
       });
       if (context) {
         runtimeDeploymentContext = context;
+        eventLoopTripwire.setBootId(context.bootId);
         runtimeDeploymentRevision = context.runningRevision;
         recordRuntimeStartupFailure = async (reason) => {
           await context.ledger.recordStartupFailure({
@@ -1034,7 +971,7 @@ async function main(): Promise<void> {
   const { systemStatusRoutes } = await import('./routes/system-status.js');
   await app.register(systemStatusRoutes, { storageMode: storageResult.mode });
 
-  // F102 KD-34: append listener placeholder (wired after memoryServices init)
+  // Register the append listener once the plugin dispatch is available.
   let appendListener: MessageAppendListener | null = null;
   let projectMessageProducer:
     | ((message: import('./domains/cats/services/stores/ports/MessageStore.js').StoredMessage) => Promise<void>)
@@ -1043,12 +980,43 @@ async function main(): Promise<void> {
     | ReturnType<typeof import('./domains/growing/CustodyOpportunityRuntime.js').startCustodyOpportunityObservation>
     | undefined;
 
+  // PR-3a: the owner-room events this PR adds go to the thread's owner, not to the identity a
+  // message was stored under (a scheduler notice is stored as `scheduler` in a person's thread).
+  // Both stores it reads are created below, so they are bound late.
+  let ownerRoomThreads: OwnerRoomThreads | null = null;
+  const ownerRoom = createOwnerRoomNotifier({
+    socket: () => socketManager,
+    threads: () => ownerRoomThreads,
+    onError: (error, message, stage) => {
+      app.log.error(
+        { error, messageId: message.id, threadId: message.threadId, stage },
+        stage === 'owner'
+          ? '[owner-room] thread owner unreadable; using the stored identity'
+          : '[owner-room] delivery failed; the page sees it on its next read',
+      );
+    },
+  });
   const rawMessageStore = createMessageStore(redis, {
     readDiagnostics: messageReadDiagnostics,
     onAppend: (msg) => {
       appendListener?.(msg);
-      if (userMentionEvent(msg) || hasRecentWorkPublication(msg))
-        socketManager?.emitToUser(msg.userId, 'entrusted_work_projection_invalidated', { ownerUserId: msg.userId });
+      const worksChanged = hasRecentWorkPublication(msg);
+      if (worksChanged || msg.extra?.systemKind === 'content_modification_receipt') {
+        if (worksChanged) invalidateWorkspaceLinkArtifactCache();
+        invalidateRecentWorksViewCache(msg.userId);
+      }
+      if (
+        rawMessageStore instanceof RedisMessageStore &&
+        (worksChanged || msg.extra?.systemKind === 'content_modification_receipt')
+      )
+        rawMessageStore.rememberRecentWorkCandidate(msg);
+      if (userMentionEvent(msg) || worksChanged)
+        socketManager?.emitToUser(msg.userId, 'entrusted_work_projection_invalidated', {
+          ownerUserId: msg.userId,
+          ...(worksChanged ? { reason: 'works_changed' } : {}),
+        });
+      // PR-3a: a standalone message may otherwise reach its owner only through the thread room.
+      void ownerRoom.messageAppended(msg);
       custodyOpportunityObservation?.notifySourceChanged(msg);
     },
   });
@@ -1058,16 +1026,34 @@ async function main(): Promise<void> {
   });
   // W2-5b: bound once the media ledger and TTS exist (below); until then media blocks publish as before.
   let outboundMediaPublication: OutboundMediaPublication | undefined;
+  // Late-bound observers of complete, visible messages (bound below once their owners exist).
+  let messagePublishedListener: ((message: StoredMessage) => void) | null = null;
   const messageStore = createPublishingMessageStore(rawMessageStore, {
     events: messagingStores.events,
     publications: messagingStores.publications,
     outboundMedia: () => outboundMediaPublication,
     onPublished: subscriptionDrainScheduler.schedule,
+    onMessagePublished: (message) => messagePublishedListener?.(message),
     onPublishFailure: (error, stored) => {
       app.log.error(
         { error, messageId: stored.id, threadId: stored.threadId },
         '[messaging] publish failed; subscribers will not see this message',
       );
+    },
+    // PR-3a: every lifecycle terminal commit reaches its owner's room from this one seam, marked with
+    // whether it was applied now; the snapshots exits still emit themselves stay unmarked.
+    lifecycleObserver: {
+      committed: (message, commit) => {
+        // PR-3a2: a committed response is no longer replayed to pages joining its thread.
+        socketManager?.closeResponseStream(message.id);
+        void ownerRoom.lifecycleCommitted(message, commit);
+      },
+      failed: (error, message) => {
+        app.log.error(
+          { error, messageId: message.id, threadId: message.threadId },
+          '[lifecycle] owner-room terminal snapshot failed; the page sees it on its next History read',
+        );
+      },
     },
   });
   const runtimeInteractionRuntime = await createRuntimeInteractionRuntime({
@@ -1086,18 +1072,52 @@ async function main(): Promise<void> {
 
   const queueLedgerStore = redis ? new RedisQueueLedgerStore(redis) : new InMemoryQueueLedgerStore();
   const invocationQueue = new InvocationQueue(queueLedgerStore, {
+    resolveTargetKinds: (requested) => router.resolveQueueTargetKinds(requested),
+    resolvePreResolvedTargets: (requested, implicit) => router.resolveAdmissionTargets(requested, implicit),
     projectRoot: resolveActiveProjectRoot(),
     invocationTracker,
     resolveCarrierCapability: (catId) => router?.freshnessCarrierCapability(catId),
     resolveTargets: (requested, threadId, content, exact) =>
       router.resolveSendTargets(requested, threadId, content, exact),
-    onAdmitted: ({ threadId, message, entries }) => {
+    onAdmitted: async ({ threadId, message, entries }) => {
       if (message && entries.some((entry) => entry.sourceCategory !== 'a2a_failure'))
         queueProcessor.registerCallerDispatchInitialTargets(
           message,
           entries.flatMap((entry) => entry.targets),
         );
       void queueProcessor.requestDrain(threadId).catch((err) => app.log.error({ err, threadId }, 'send drain failed'));
+      if (message?.from?.kind === 'user') {
+        try {
+          const changed = await applyDirectWatcherControl(
+            threadStore,
+            { role: 'user', content: message.content, threadId, messageId: message.id },
+            message.timestamp,
+            async () => turnExecutionStore.settledHead(message.userId, threadId),
+          );
+          if (changed) {
+            watcherSupervisor?.controlChanged(threadId);
+            void conciergeConfigStoreShared
+              .readWatcherConfig?.(message.userId)
+              .then((config) =>
+                watcherReceipts?.control({
+                  userId: message.userId,
+                  threadId,
+                  catId: config.memberCatId,
+                  messageId: message.id,
+                  ...changed,
+                }),
+              )
+              .catch((error) =>
+                app.log.warn({ err: error, sourceMessageId: message.id }, 'Watcher receipt could not be saved'),
+              );
+          }
+        } catch (error) {
+          app.log.warn(
+            { error, threadId, sourceMessageId: message.id },
+            'Watcher control was not saved; original work continues',
+          );
+        }
+      }
     },
   });
   await invocationQueue.hydrateFromLedger(messageStore);
@@ -1109,30 +1129,16 @@ async function main(): Promise<void> {
     : undefined;
   const deliveryCursorStore = new DeliveryCursorStore(sessionStore, cursorCanonicalizer);
   const threadStore = createThreadStore(redis);
+  ownerRoomThreads = threadStore;
   const proposalStore = createProposalStore(redis);
   const handoffProposalStore = createSessionHandoffProposalStore(redis);
   // F246 Phase B: dispatch proposal store for assign_work effect-class approvals
   // Redis-backed when available: persists held messages across API restarts (P1-2 review fix)
   const dispatchProposalStore = createDispatchProposalStore(redis);
-  // F231 KD-19: profile-update proposals + per-target write lock + canonical user profile repository.
-  const profileUpdateProposalStore = createProfileUpdateProposalStore(redis);
-  const profileUpdateLock = new SessionMutex();
-  const profileRepository = new FileProfileRepository();
   const frustrationIssueStore = createFrustrationIssueStore(redis);
   // F260 Phase A: entity proposal store (Redis when available — Iron Law #5)
-  const entityProposalStore = createEntityProposalStore(redis);
-  // F221 Phase B: taste proposal store (InMemory now; Redis in Task 3)
-  const tasteProposalStore = createTasteProposalStore(redis);
-  const eventMemoryCorrectionProposalStore = createEventMemoryCorrectionProposalStore(redis);
-  const tasteRepository = new FileTasteRepository(findMonorepoRoot(process.cwd()));
-  const tasteApprovalCoordinator = {
-    lock: new SessionMutex(),
-    lockKey: () => tasteRepository.approvalLockKey(),
-  };
-  const ownerMemoryActionCoordinator = new OwnerMemoryActionCoordinator({
-    store: redis ? new RedisOwnerMemoryActionReceiptStore(redis) : new InMemoryOwnerMemoryActionReceiptStore(),
-    lock: new SessionMutex(),
-  });
+  const entityProposalReads = createEntityProposalReader(memoryProvider);
+  const tasteProjectRoot = findMonorepoRoot(process.cwd());
 
   // F155 B-4/B-6: Guide state is runtime-only (in-memory, resets on restart)
   const { InMemoryGuideSessionStore } = await import('./domains/guides/GuideSessionRepository.js');
@@ -1291,6 +1297,11 @@ async function main(): Promise<void> {
       taskActionSuccessorLifecycle,
     );
   }
+  const { TaskRecoveryReadModel } = await import('./domains/ball-custody/TaskRecoveryReadModel.js');
+  const taskRecoveryReadModel = new TaskRecoveryReadModel({
+    ...(taskActionSuccessorLifecycle ? { action: taskActionSuccessorLifecycle } : {}),
+    ...(ballCustodyProjectionStore ? { ball: ballCustodyProjectionStore } : {}),
+  });
 
   // F153 Phase F AC-F4: Hydrate trace store from Redis messages on cold start
   if (telemetryHandle.traceStore && redis) {
@@ -1301,7 +1312,6 @@ async function main(): Promise<void> {
   const backlogStore = createBacklogStore(redis);
   const workflowSopStore = createWorkflowSopStore(redis);
   const summaryStore = createSummaryStore(redis);
-  const memoryStore = createMemoryStore(redis);
   const taskProgressStore = createTaskProgressStore(redis);
   const draftStore = createDraftStore(redis);
   const readStateStore = createReadStateStore(redis);
@@ -1333,82 +1343,48 @@ async function main(): Promise<void> {
   }
 
   const sessionChainStore = createSessionChainStore(redis);
-  let contextEpochStore: RedisContextEpochStore | InMemoryContextEpochStore;
-  let presentationLedger: PresentationLedger;
-  if (redis) {
-    contextEpochStore = new RedisContextEpochStore(redis);
-    presentationLedger = new PresentationLedger(new RedisPresentationLedgerStore(redis));
-  } else {
-    const memoryEpochStore = new InMemoryContextEpochStore();
-    contextEpochStore = memoryEpochStore;
-    presentationLedger = new PresentationLedger(new InMemoryPresentationLedgerStore(memoryEpochStore));
-  }
+  const contextEpochStore = redis ? new RedisContextEpochStore(redis) : new InMemoryContextEpochStore();
   const contextEpochOwner = new ContextEpochOwner(contextEpochStore);
   const runtimeSessionStore = createRuntimeSessionStore(redis);
   // F24: Transcript Writer/Reader for session chain
   // E7 fix: resolve relative to monorepo root, not CWD (same fix as docsRoot in PR #524)
   const transcriptDataDir = process.env.TRANSCRIPT_DATA_DIR ?? `${findMonorepoRoot(process.cwd())}/data/transcripts`;
   const transcriptWriter = new TranscriptWriter({ dataDir: transcriptDataDir });
-  const transcriptReader = new TranscriptReader({ dataDir: transcriptDataDir });
-  // F065 Phase C: HandoffConfig for LLM-generated digest on seal
-  const handoffConfig: HandoffConfig = {
-    getBootstrapDepth: (catId: string) => getConfigSessionStrategy(catId)?.handoff?.bootstrapDepth ?? 'extractive',
-    resolveProfile: async (threadId: string, catId: string) => {
-      try {
-        let projectRoot = findMonorepoRoot(process.cwd());
-        const thread = await threadStore.get(threadId);
-        if (thread?.projectPath && thread.projectPath !== 'default') {
-          projectRoot = thread.projectPath;
-        }
-        const catConfig = catRegistry.tryGet(catId)?.config;
-        if (catConfig?.clientId === 'anthropic' || catConfig?.clientId === 'opencode') {
-          const effectiveAccountRef = resolveBoundAccountRefForCat(projectRoot, catId, catConfig);
-          // Digests always use Anthropic, including for an OpenCode-bound gateway.
-          const runtime = resolveAnthropicRuntimeProfile(projectRoot, effectiveAccountRef);
-          if (!runtime?.apiKey) return null;
-          return { apiKey: runtime.apiKey, baseUrl: runtime.baseUrl || 'https://api.anthropic.com' };
-        }
-
-        const runtime = resolveAnthropicRuntimeProfile(projectRoot);
-        if (!runtime.apiKey) return null;
-        return { apiKey: runtime.apiKey, baseUrl: runtime.baseUrl || 'https://api.anthropic.com' };
-      } catch {
-        return null;
-      }
-    },
-  };
-  const sessionSealer = new SessionSealer(
+  const transcriptReader = new TranscriptReader({
+    dataDir: transcriptDataDir,
+    recoverPendingSeal: (sessionId) => sessionSealer.recoverPendingTranscript(sessionId),
+  });
+  const sessionSealer: SessionSealer = new SessionSealer(
     sessionChainStore,
     transcriptWriter,
     threadStore,
     transcriptReader,
-    handoffConfig,
     summaryStore,
   );
 
-  // F231 AC-C3 / KD-10: Wire profile distillation trigger into session seal lifecycle.
-  // The trigger fires on session-seal events (runtime-neutral, not provider Stop hooks).
-  {
-    const { ProfileDistillationTrigger } = await import(
-      './domains/cats/services/profile/profile-distillation-trigger.js'
-    );
-    const distillationTrigger = new ProfileDistillationTrigger();
-    sessionSealer.registerPostSealHook(async (event) => {
-      await distillationTrigger.onSessionSealed(event);
-    });
-  }
-
-  // F102: Memory services — SQLite-only
   const { resolve } = await import('node:path');
-  const { repoRoot, docsRoot, markersDir } = resolveMemoryRepoPaths(process.cwd());
-
-  const { initRepoIdentity, isSameRepo } = await import('./utils/is-same-repo.js');
-  initRepoIdentity(repoRoot);
-
-  const { createMemoryServices } = await import('./domains/memory/factory.js');
+  const { existsSync } = await import('node:fs');
+  const { repoRoot, knowledgeRoot, docsRoot } = resolveMemoryRepoPaths(process.cwd());
   const { createSqliteReadDiagnostics } = await import('./infrastructure/sqlite-read-diagnostics.js');
   const readDiagnostics = createSqliteReadDiagnostics({
     onSlowRead: (event) => app.log.warn({ module: 'sqlite-read', ...event }, 'Slow synchronous SQLite .all read'),
+  });
+  const configuredEvidenceDbPath = process.env.EVIDENCE_DB ?? resolve(repoRoot, 'evidence.sqlite');
+  const evidenceDbPath = configuredEvidenceDbPath === ':memory:' ? ':memory:' : resolve(configuredEvidenceDbPath);
+  const { resolveMemoryDataLocations } = await import('./config/memory-data-locations.js');
+  const memoryData = resolveMemoryDataLocations({ sqlitePath: evidenceDbPath, dataDir: process.env.CAT_CAFE_DATA_DIR });
+  const { openHostSchedulerDatabase } = await import('./infrastructure/scheduler/host-scheduler-database.js');
+  const schedulerDb = await openHostSchedulerDatabase(evidenceDbPath);
+  const { stageLegacyPendingActions } = await import(
+    './infrastructure/scheduler/legacy/stage-legacy-pending-actions.js'
+  );
+  const legacyPendingActions = await stageLegacyPendingActions(schedulerDb);
+  if (legacyPendingActions) app.addHook('onClose', () => legacyPendingActions.close());
+  checkSchedulerDb = () => schedulerDb.prepare('SELECT 1').pluck().get() === 1;
+  const detachSchedulerReadDiagnostics = readDiagnostics(schedulerDb);
+  app.addHook('onClose', async () => {
+    detachSchedulerReadDiagnostics();
+    schedulerDb.close();
   });
   // Resolve embed mode. Priority:
   //   1. If the user enabled the Embedding service in console (service.enabled=true),
@@ -1432,157 +1408,38 @@ async function main(): Promise<void> {
   app.log.info(
     `[api] F102: embed mode = ${resolvedEmbedMode} (EMBED_MODE=${process.env.EMBED_MODE ?? '(unset)'}, service.enabled=${embedSvcEnabled})`,
   );
-  const memoryServices = await createMemoryServices({
-    type: 'sqlite',
-    readDiagnostics,
-    sqlitePath: process.env.EVIDENCE_DB ?? resolve(repoRoot, 'evidence.sqlite'),
-    docsRoot,
-    markersDir,
-    dataDir: process.env.CAT_CAFE_DATA_DIR,
-    transcriptDataDir, // reuse the same resolved path as Writer/Reader (line 282)
-    embed: { embedMode: resolvedEmbedMode },
-    privateUserId,
-    // Phase E-2: message passage indexing — provide a callback that reads thread messages
-    messageListFn: (threadId: string, limit?: number) =>
-      messageStore.getThreadEvidenceProjection(threadId, limit ?? 2000, privateUserId),
-    // Phase E-1: thread summary indexing — provide a callback that lists all threads
-    threadListFn: async () => {
-      const threads = await threadStore.list('default-user');
-      return threads
-        .filter((t) => !t.projectPath.startsWith('games/'))
-        .map((t) => ({
-          id: t.id,
-          title: t.title,
-          participants: t.participants as string[],
-          threadMemory: t.threadMemory ? { summary: t.threadMemory.summary } : null,
-          lastActiveAt: t.lastActiveAt,
-          featureIds: t.backlogItemId ? [t.backlogItemId] : undefined,
-        }));
-    },
-    excludeThreadIdsFn: async () => {
-      const allThreads = await threadStore.list('default-user');
-      const excluded = new Set<string>();
-      for (const t of allThreads) {
-        if (t.projectPath.startsWith('games/')) excluded.add(t.id);
-      }
-      return excluded;
-    },
-  });
-  const { MessageSearchService } = await import('./domains/memory/MessageSearchService.js');
-  const { MessageSearchAnswerPublicationStore } = await import(
-    './domains/memory/MessageSearchAnswerPublicationStore.js'
+  const { createProjectIndexLifecycleProvider, createThreadRecallWriter } = await import(
+    './domains/plugin/host-surface/memory/project-index-lifecycle-provider.js'
   );
-  const { MessageSearchAnswerPublicationService } = await import(
-    './domains/memory/MessageSearchAnswerPublicationService.js'
+  const projectIndex = createProjectIndexLifecycleProvider(memoryProvider, privateUserId);
+  const threadRecallWriter = createThreadRecallWriter(memoryProvider, privateUserId);
+  const publishedProjectRoot =
+    !process.env.DOCS_ROOT && existsSync(join(knowledgeRoot, '.git')) ? knowledgeRoot : undefined;
+  const profileMemory = createProfileMemoryProvider(memoryProvider);
+  const { createMessageSearchPluginProvider } = await import('./routes/memory/message-search-provider.js');
+  const messageSearchService = createMessageSearchPluginProvider(memoryProvider, { threadStore, messageStore });
+  const { createSearchAnswerPublicationProvider } = await import(
+    './routes/memory/search-answer-publication-provider.js'
   );
-  const messageSearchService = new MessageSearchService({
-    evidenceStore: memoryServices.evidenceStore,
-    threadStore,
-    messageStore,
-  });
-  const messageSearchAnswerService = new MessageSearchAnswerPublicationService(
-    new MessageSearchAnswerPublicationStore(memoryServices.store.getDb(), (work) =>
-      memoryServices.store.runExclusive(work),
-    ),
-    messageSearchService,
+  const messageSearchAnswerService = createSearchAnswerPublicationProvider(memoryProvider, {
     messageStore,
     threadStore,
-  );
-  app.log.info(
-    { messageSearchAnswerRecovery: await messageSearchAnswerService.recoverPreparedResponses() },
-    'Existing search answer bindings reconciled',
-  );
-  const { registerMessageSearchAnswerRoute } = await import('./routes/message-search-answer-route.js');
-  registerMessageSearchAnswerRoute(app, messageSearchAnswerService);
-  const profileMemoryLifecycleStore = new ProfileMemoryLifecycleStore({
-    db: memoryServices.store.getDb(),
-    repository: profileRepository,
   });
+  const { createSearchAnswerPluginReader, registerMessageSearchAnswerRoute } = await import(
+    './routes/message-search-answer-route.js'
+  );
+  registerMessageSearchAnswerRoute(app, createSearchAnswerPluginReader(memoryProvider));
+  const { createMessageNavigationPluginReader } = await import('./routes/message-navigation-source-route.js');
   const profileMemorySourceReaders = { threadStore, messageStore };
-  const profileMemoryLifecycleService = new ProfileMemoryLifecycleService({
-    store: profileMemoryLifecycleStore,
-    coordinator: ownerMemoryActionCoordinator,
-    targetLock: profileUpdateLock,
-    invalidateDerived: async ({ ownerUserId }) => {
-      clearL0CacheOwner(ownerUserId);
-      if (!memoryServices.collectionStores || !memoryServices.catalog || !memoryServices.dataDir) return;
-      const refresh = await refreshCanonicalProfileIndex(memoryServices.collectionStores, memoryServices.catalog, {
-        dataDir: memoryServices.dataDir,
-        userId: ownerUserId,
-      });
-      if (refresh.status === 'error') throw new Error(`Profile index invalidation failed: ${refresh.error}`);
-    },
-  });
-  const eventMemorySourceReaders = { threadStore, messageStore };
-  const eventMemoryLifecycleService = new EventMemoryLifecycleService({
-    store: memoryServices.eventMemoryStore,
-    coordinator: ownerMemoryActionCoordinator,
-    sourceAvailable: async (event) =>
-      (await readEventMemorySource(event, event.ownerUserId, eventMemorySourceReaders)).status === 'ready',
-  });
-  const entityMemoryLifecycleStore = new EntityMemoryLifecycleStore(memoryServices.store.getDb());
   const entityMemorySourceReaders = { threadStore, messageStore };
-  const entityMemoryLifecycleService = new EntityMemoryLifecycleService({
-    store: entityMemoryLifecycleStore,
-    coordinator: ownerMemoryActionCoordinator,
-    sourceAvailable: async (entity) =>
-      (await readEntityMemorySource(entity, privateUserId, entityMemorySourceReaders)).status === 'ready',
-  });
-  const tasteMemoryLifecycleStore = new TasteMemoryLifecycleStore(memoryServices.store.getDb());
-  const tasteMemoryLifecycleService = new TasteMemoryLifecycleService({
-    store: tasteMemoryLifecycleStore,
-    writer: new TasteMemoryProjectionWriter(tasteRepository),
-    coordinator: ownerMemoryActionCoordinator,
-    targetLock: tasteApprovalCoordinator.lock,
-    lockKey: tasteApprovalCoordinator.lockKey,
-    invalidateDerived: async ({ sourcePath }) => {
-      const anchor = tasteDocumentAnchor(sourcePath);
-      await memoryServices.evidenceStore.deleteByAnchor(anchor);
-      memoryServices.embeddingLifecycle.getVectorStore()?.delete(anchor);
-    },
-  });
-  const tasteProposalWriter = createTasteProposalWriter(
-    createVignetteWriter(tasteRepository),
-    tasteMemoryLifecycleService,
+  const { createMatterCueReadProvider, createMatterRouteProvider } = await import('./routes/memory-matter-provider.js');
+  const matterRouteProvider = createMatterRouteProvider(memoryProvider, (userId) =>
+    socketManager?.emitToUser(userId, 'memory_matter_changed', {}),
   );
-  const takeawayImport = await importTasteTakeawayCandidates({
-    repository: tasteRepository,
-    lifecycleStore: tasteMemoryLifecycleStore,
-    ownerUserId: privateUserId,
-  });
-  app.log.info(
-    {
-      imported: takeawayImport.imported,
-      stale: takeawayImport.stale,
-      unavailableInputs: takeawayImport.unavailableInputs,
-    },
-    '[F321] Taste takeaway candidates reconciled',
-  );
-  const { MemoryCueEpisodeStore } = await import('./domains/memory/cue/MemoryCueEpisodeStore.js');
-  const { createProcessMemoryCueDrillSecret, MemoryCueDrillHandleService } = await import(
-    './domains/memory/cue/MemoryCueDrillHandleService.js'
-  );
-  const memoryCueEpisodeStore = new MemoryCueEpisodeStore(memoryServices.store.getDb());
-  const memoryCueHandles = new MemoryCueDrillHandleService(createProcessMemoryCueDrillSecret(), memoryCueEpisodeStore);
-  const memoryCueDeps: CallbackMemoryCueDeps = {
-    episodeStore: memoryCueEpisodeStore,
-    handles: memoryCueHandles,
-    now: Date.now,
-    // Phase D replaces this fail-closed adapter with the three canonical lane readers.
-    sourceReader: {
-      async read() {
-        return { status: 'not_available' as const };
-      },
-    },
-  };
-  // F152: Wire evidence store into /ready probe
-  evidenceStoreRef = memoryServices.evidenceStore;
-  app.log.info('[api] F102: SQLite memory services initialized');
+  const { readMatterReceipt } = createMatterCueReadProvider(memoryProvider);
   startupMilestone('memory-services-ready');
 
-  // Thread index repair: rebuild ZSet indexes from thread detail hashes if sparse.
-  // Prevents "all threads disappeared" after unclean shutdown.
-  // Must run BEFORE evidence index rebuild — threadListFn reads ZSet indexes.
+  // Rebuild sparse thread list indexes from thread detail hashes after unclean shutdown.
   if (threadStore.repairIndex) {
     const startMs = Date.now();
     try {
@@ -1597,173 +1454,76 @@ async function main(): Promise<void> {
     }
   }
 
-  // F152 Phase B: Expedition Bootstrap — state manager + service
-  const { IndexStateManager } = await import('./domains/memory/IndexStateManager.js');
-  const { ExpeditionBootstrapService } = await import('./domains/memory/ExpeditionBootstrapService.js');
-  const indexStateManager = new IndexStateManager(memoryServices.store.getDb());
-  const { execFileSync } = await import('node:child_process');
-  const getFingerprint = (projectPath: string) => {
-    try {
-      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: projectPath, encoding: 'utf-8' }).trim();
-    } catch {
-      return '';
+  const { createProjectBootstrapProvider, createProjectIndexProvider } = await import(
+    './domains/plugin/host-surface/memory/project-index-provider.js'
+  );
+  const indexStateManager = createProjectIndexProvider(memoryProvider);
+  const expeditionBootstrapService = createProjectBootstrapProvider(memoryProvider);
+  const { execFile } = await import('node:child_process');
+  const getFingerprint = (projectPath: string) =>
+    new Promise<string>((resolve) => {
+      execFile(
+        'git',
+        ['rev-parse', 'HEAD'],
+        { cwd: projectPath, encoding: 'utf-8', timeout: 5_000, windowsHide: true },
+        (error, stdout) => resolve(error ? '' : stdout.trim()),
+      );
+    });
+
+  memoryProvider.requireMatterDescriptionRoles(true);
+
+  const { createConfiguredEmbeddingClient } = await import('./domains/services/embedding-client-selection.js');
+  const documentEmbeddingClient = createConfiguredEmbeddingClient();
+  app.addHook('onClose', () => documentEmbeddingClient.deactivate());
+  const activateDocumentEncoding = async (mode: 'shadow' | 'on', configuredModel?: string) => {
+    await documentEmbeddingClient.activate(mode, configuredModel);
+    if (!documentEmbeddingClient.getService()?.isReady()) return false;
+    await projectIndex({ kind: 'warmup' });
+    return true;
+  };
+  let pendingEmbeddingActivation: { mode: 'shadow' | 'on'; rebuildLegacyModel?: string } | undefined =
+    resolvedEmbedMode === 'off' ? undefined : { mode: resolvedEmbedMode };
+  const startMemoryEmbedding = () => {
+    const pending = pendingEmbeddingActivation;
+    if (pending && memoryProvider.canMaintainVectors()) {
+      pendingEmbeddingActivation = undefined;
+      void activateDocumentEncoding(pending.mode, pending.rebuildLegacyModel).catch((error) => {
+        app.log.warn({ err: error }, '[api] Document encoder startup failed');
+      });
     }
   };
-  const expeditionBootstrapService = new ExpeditionBootstrapService(indexStateManager, {
-    rebuildIndex: async (projectPath: string) => {
-      if (isSameRepo(projectPath, repoRoot)) {
-        const startMs = Date.now();
-        const { buildStructuralSummary } = await import('./domains/memory/ExpeditionBootstrapService.js');
-        const summary = buildStructuralSummary(projectPath);
-        return { docsIndexed: summary.docsList.length, durationMs: Date.now() - startMs };
-      }
-      const { ensureProjectCollection } = await import('./domains/memory/bootstrap-collection-bridge.js');
-      return ensureProjectCollection(
-        projectPath,
-        memoryServices.catalog!,
-        memoryServices.collectionStores ?? new Map(),
-        memoryServices.dataDir!,
-        () => memoryServices.embeddingLifecycle.getService(),
-      );
-    },
-    getFingerprint,
-    getTierCoverage: async (projectPath: string) => {
-      if (!isSameRepo(projectPath, repoRoot)) return {};
-
-      const db = memoryServices.store.getDb();
-      const rows = db
-        .prepare(
-          `SELECT provenance_tier, COUNT(*) as cnt FROM evidence_docs WHERE provenance_tier IS NOT NULL AND source_path NOT LIKE 'archive/%' GROUP BY provenance_tier`,
-        )
-        .all() as Array<{ provenance_tier: string; cnt: number }>;
-      const result: Record<string, number> = {};
-      for (const row of rows) {
-        result[row.provenance_tier] = row.cnt;
-      }
-      return result;
-    },
-    getKindCoverage: async (projectPath: string) => {
-      if (!isSameRepo(projectPath, repoRoot)) return {};
-
-      const { mapKindToSourceType } = await import('./routes/evidence-helpers.js');
-      const db = memoryServices.store.getDb();
-      const rows = db
-        .prepare(
-          `SELECT kind, COUNT(*) as cnt FROM evidence_docs WHERE kind IS NOT NULL AND source_path NOT LIKE 'archive/%' GROUP BY kind`,
-        )
-        .all() as Array<{ kind: string; cnt: number }>;
-      const result: Record<string, number> = {};
-      for (const row of rows) {
-        const sourceType = mapKindToSourceType(row.kind);
-        result[sourceType] = (result[sourceType] || 0) + row.cnt;
-      }
-      return result;
-    },
+  memoryProvider.onProjectIndexReady(() => {
+    startMemoryEmbedding();
+    void projectIndex({ kind: 'start' }).catch((error) => {
+      app.log.warn({ err: error }, '[memory] could not notify the project index activation');
+    });
   });
 
-  // F102 D-2: Auto-rebuild evidence index on startup (AC-D4)
-  if (memoryServices.indexBuilder) {
-    const startMs = Date.now();
-    try {
-      const result = await memoryServices.indexBuilder.rebuild({
-        deferThreadIndexing: true,
-        deferDocumentEmbedding: true,
-        onProgress: (phase, percent) => {
-          app.log.info(
-            { phase, percent, elapsedMs: Date.now() - startMs },
-            '[api] F102: evidence index startup progress',
-          );
-        },
-      });
-      app.log.info(
-        `[api] F102: evidence index rebuilt — ${result.docsIndexed} indexed, ${result.docsSkipped} skipped (${Date.now() - startMs}ms)`,
-      );
-    } catch (err) {
-      app.log.warn(`[api] F102: evidence index rebuild failed (non-fatal): ${err}`);
-    }
-  }
-
-  if (memoryServices.indexBuilder) {
-    const { registerThreadIndexCatchUp } = await import('./domains/memory/thread-index-startup.js');
-    registerThreadIndexCatchUp(app, memoryServices.indexBuilder, () =>
-      memoryServices.embeddingLifecycle.catchUpAfterReady(),
-    );
-  }
-  app.addHook('onClose', async () => memoryServices.embeddingLifecycle.deactivate());
-
-  // F-4: Global knowledge rebuild (Skills + MEMORY.md → global_knowledge.sqlite)
-  if (memoryServices.globalIndexBuilder) {
-    try {
-      const gResult = await memoryServices.globalIndexBuilder.rebuild();
-      app.log.info(
-        `[api] F102: global knowledge rebuilt — ${gResult.docsIndexed} indexed (${gResult.durationMs}ms); ` +
-          `privacy audit: ${gResult.privacyAudit.personalSources} personal, ` +
-          `${gResult.privacyAudit.purgedFromGlobal} purged from global, ` +
-          `${gResult.privacyAudit.reLayeredPrivate} re-layered private`,
-      );
-    } catch (err) {
-      app.log.warn(`[api] F102: global knowledge rebuild failed (non-fatal): ${err}`);
-    }
-  }
-
-  // Phase E-2: Dirty-thread debounce — flush modified thread summaries every 30s
-  const DIRTY_THREAD_FLUSH_INTERVAL_MS = 30_000;
-  if (memoryServices.indexBuilder) {
-    const { IndexBuilder } = await import('./domains/memory/IndexBuilder.js');
-    const ib = memoryServices.indexBuilder;
-    if (ib instanceof IndexBuilder) {
-      try {
-        const recallSuppressionRecovery = await ib.reconcileMessageRecallSuppressions(async (_threadId, messageId) =>
-          Boolean((await messageStore.getById(messageId))?.recall),
-        );
-        if (recallSuppressionRecovery.retained > 0 || recallSuppressionRecovery.released > 0) {
-          app.log.info(
-            `[api] F264: reconciled recall index suppressions — ` +
-              `${recallSuppressionRecovery.retained} retained, ${recallSuppressionRecovery.released} released`,
-          );
-        }
-      } catch (err) {
-        app.log.warn(`[api] F264: recall index suppression recovery failed (fail-closed): ${String(err)}`);
-      }
-
-      // F102 KD-34: Wire append listener now that memoryServices is ready.
-      // This covers ALL 36 messageStore.append() call sites via the store itself,
-      // replacing the old HTTP onResponse hooks that only caught 2 routes.
-      appendListener = (msg) => {
-        if (msg.threadId) {
-          ib.markThreadDirty(msg.threadId);
-          // G-3c P1 fix (砚砚 review): accumulate delta from actual new message,
-          // not from rebuilt summary snapshot in flushDirtyThreads
-          ib.accumulateSummaryDelta(msg.threadId, msg.content);
-        }
-      };
-      // Queue publication/terminal CAS can change the scan domain without another append.
-      messageStore.onTimelineChanged = (msg) => {
-        ib.markThreadDirty(msg.threadId);
-        ib.accumulateSummaryDelta(msg.threadId, msg.content);
-      };
-
-      const dirtyFlushTimer = setInterval(async () => {
-        try {
-          const flushed = await ib.flushDirtyThreads();
-          if (flushed > 0) {
-            app.log.info(`[api] F102 E-2: flushed ${flushed} dirty thread(s) to evidence index`);
-          }
-        } catch {
-          // best-effort
-        }
-      }, DIRTY_THREAD_FLUSH_INTERVAL_MS);
-      dirtyFlushTimer.unref();
-      app.addHook('onClose', async () => clearInterval(dirtyFlushTimer));
-    }
-  }
+  const { createThreadIndexObserver } = await import('./domains/plugin/host-surface/memory/thread-index-observer.js');
+  const observeThreadIndex = createThreadIndexObserver(memoryProvider, privateUserId);
+  appendListener = (message) => {
+    if (!message.threadId) return;
+    void observeThreadIndex({
+      threadId: message.threadId,
+      userId: message.userId,
+      messageId: message.id,
+    }).catch((error) => app.log.debug({ err: error }, '[memory] message index awaits the next catch-up'));
+  };
+  messageStore.onTimelineChanged = appendListener;
 
   const priorTimelineListener = messageStore.onTimelineChanged;
   messageStore.onTimelineChanged = (message) => {
     priorTimelineListener?.(message);
-    if (userMentionEvent(message) || message.mentionsUser || hasRecentWorkPublication(message))
+    const worksChanged = hasRecentWorkPublication(message);
+    if (
+      rawMessageStore instanceof RedisMessageStore &&
+      (worksChanged || message.extra?.systemKind === 'content_modification_receipt')
+    )
+      rawMessageStore.rememberRecentWorkCandidate(message);
+    if (userMentionEvent(message) || message.mentionsUser || worksChanged)
       socketManager?.emitToUser(message.userId, 'entrusted_work_projection_invalidated', {
         ownerUserId: message.userId,
+        ...(worksChanged ? { reason: 'works_changed' } : {}),
       });
   };
 
@@ -1773,7 +1533,6 @@ async function main(): Promise<void> {
   const { createActorResolver } = await import('./infrastructure/scheduler/ActorResolver.js');
   const { getRoster } = await import('./config/cat-config-loader.js');
   const { loadDossierProfiles } = await import('@cat-cafe/shared/dossier');
-  const schedulerDb = memoryServices.store.getDb();
   const runLedger = new RunLedger(schedulerDb);
   const dossierProfiles = loadDossierProfiles(resolveActiveProjectRoot());
   const actorResolver = createActorResolver(getRoster, {
@@ -1804,7 +1563,102 @@ async function main(): Promise<void> {
   });
   const schedulerDeliver = createDeliverFn({ messageStore, socketManager, persistedQueueDelivery });
   const { WorktreeNoticeService } = await import('./infrastructure/worktrees/WorktreeNoticeService.js');
+  const { WorktreeNoticeStartGuard } = await import('./infrastructure/worktrees/WorktreeNoticeStartGuard.js');
+  const { deploymentWorktreeRepo, managedWorktreeRepos } = await import(
+    './infrastructure/worktrees/managed-worktree-repos.js'
+  );
+  const { createWorktreePolicyStore, createWorktreeRetentionFactory } = await import(
+    './infrastructure/worktrees/plugin-worktree-retention.js'
+  );
+  const { RedisPluginPrivateStorage } = await import('./domains/plugin/host-surface/plugin-private-storage.js');
+  const { createManagedTranscriptTrash } = await import('./domains/cats/services/stores/managed-transcript-trash.js');
+  const { createThreadStorageLifecycle } = await import('./domains/cats/services/stores/thread-storage-lifecycle.js');
+  const transcriptTrash = createManagedTranscriptTrash(transcriptDataDir, privateUserId);
+  const threadStorageLifecycle = redis
+    ? createThreadStorageLifecycle(threadStore, new RedisPluginPrivateStorage(redis, 'thread-storage-lifecycle:v1'), {
+        transcripts: transcriptTrash,
+        async guard(threadId, owner) {
+          const { getMultiMentionOrchestrator } = await import('./routes/callback-multi-mention-routes.js');
+          const guard = invocationTracker.guardDelete(threadId);
+          if (!guard.acquired) return undefined;
+          const [queued, running] = await Promise.all([
+            invocationQueue.listAllDurable(threadId),
+            invocationRecordStore.listRunningByThread(threadId, owner),
+          ]).catch((err: unknown) => {
+            guard.release();
+            throw err;
+          });
+          if (queued.length || running.length || getMultiMentionOrchestrator().hasActiveDispatches(threadId)) {
+            guard.release();
+            return undefined;
+          }
+          return guard.release;
+        },
+        onTrashed(thread, owner, operationId) {
+          recordThreadSoftDelete(
+            { socketManager: socketManager ?? undefined, guideSessionStore },
+            thread.id,
+            thread,
+            owner,
+            operationId,
+          );
+        },
+      })
+    : undefined;
+  const worktreePolicy = redis
+    ? createWorktreePolicyStore(new RedisPluginPrivateStorage(redis, 'worktree-governance:v1'))
+    : undefined;
+  let storageGovernanceEnabled = async (_capability: 'worktree-policy' | 'conversation-lifecycle') => false;
+  const worktreeRepos = () => managedWorktreeRepos(privateUserId, repoRoot);
+  const quarantineUserId =
+    process.env.CAT_CAFE_WORKTREE_QUARANTINE_USER_ID?.trim() === privateUserId ? privateUserId : undefined;
+  const readWorktreeOwnerState = async (threadId: string, userId: string, repo: string, worktreePath?: string) => {
+    if (userId !== privateUserId || !(await worktreeRepos()).includes(repo)) return null;
+    const thread = await threadStore.get(threadId);
+    if (!thread || thread.deletedAt || thread.createdBy !== userId) return null;
+    const [tasks, queued, runs, active, deleted] = await Promise.all([
+      taskStore.listByThread(threadId),
+      invocationQueue.listAllDurable(threadId),
+      invocationRecordStore.listRunningByThread(threadId, userId),
+      worktreePath ? threadStore.list(userId) : [],
+      worktreePath ? threadStore.listDeleted(userId) : [],
+    ]);
+    const working =
+      tasks.some((task) => task.status !== 'done') ||
+      queued.length > 0 ||
+      runs.length > 0 ||
+      invocationTracker.getActiveSlots(threadId).length > 0;
+    const pathKey = (path: string) => (process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path));
+    const references = [...active, ...deleted].flatMap((other) =>
+      other.id === threadId ? [] : (other.threadMetadata?.worktrees ?? []),
+    );
+    let shared = worktreePath ? references.some((path) => pathKey(path) === pathKey(worktreePath)) : false;
+    if (worktreePath && !shared && references.length && process.platform === 'win32') {
+      const { realpath } = await import('node:fs/promises');
+      const paths = [...new Set([worktreePath, ...references])];
+      const [target, ...candidates] = await Promise.all(
+        paths.map((path) => realpath(path).then(pathKey, () => pathKey(path))),
+      );
+      shared = candidates.includes(target);
+    }
+    return { owned: true, pinned: thread.pinned ?? false, working, lastActiveAt: thread.lastActiveAt, shared };
+  };
   const worktreeNotices = new WorktreeNoticeService({
+    ownerUserId: privateUserId,
+    quarantineUserId,
+    repoRoots: worktreeRepos,
+    deploymentRepo: () => deploymentWorktreeRepo(repoRoot),
+    readOwnerState: readWorktreeOwnerState,
+    isolationPolicy: async () => {
+      const policy = await worktreePolicy?.get(privateUserId);
+      if (policy?.revision == null) return undefined;
+      const active = await storageGovernanceEnabled('worktree-policy');
+      if (!active) return undefined;
+      return {
+        ...policy.value,
+        revision: policy.revision,
+      };
+    },
     repoRoot,
     scriptRoot: runtimeEntrypointRoot,
     getThread: async (id) => threadStore.get(id),
@@ -1818,8 +1672,12 @@ async function main(): Promise<void> {
   const schedulerLifecycleToast = createLifecycleToastFn({ socketManager });
   const schedulerFetchContent = createFetchContentFn();
 
+  const { createSchedulerLogger, createRecoveryLoopObserver } = await import(
+    './infrastructure/scheduler/logging/adapter.js'
+  );
+  const observeRecoveryLoop = createRecoveryLoopObserver(app.log);
   const taskRunnerV2 = new TaskRunnerV2({
-    logger: { info: app.log.info.bind(app.log), error: app.log.error.bind(app.log) },
+    logger: createSchedulerLogger(app.log),
     ledger: runLedger,
     actorResolver,
     globalControlStore,
@@ -1842,15 +1700,13 @@ async function main(): Promise<void> {
     ...(ballCustodyIngest ? { ballCustody: ballCustodyIngest } : {}),
   });
 
-  // ── F32-b/F127: Bootstrap runtime catalog, then populate CatRegistry (all variants) ──
+  // ── F32-b/F127: Read runtime catalog, then populate CatRegistry (all variants) ──
   // F255 startup reconciliation resolves every persisted cat-life projection immediately,
   // so registry population must precede auto-dream bootstrap as well as AgentRouter construction.
   try {
-    const catConfig = bootstrapDefaultCatCatalog();
-    const allConfigs = toAllCatConfigs(catConfig);
-    for (const [id, config] of Object.entries(allConfigs)) {
-      catRegistry.register(id, config);
-    }
+    const templatePath = resolveRuntimeCatTemplatePath();
+    const catConfig = loadRuntimeCatConfig(templatePath);
+    registerCatalogSnapshot(toAllCatConfigs(catConfig), () => loadRuntimeCatConfig(templatePath), templatePath);
     app.log.info(`[api] CatRegistry initialized: ${catRegistry.getAllIds().join(', ')}`);
   } catch (err) {
     app.log.error(`[api] Failed to load cat catalog — .cat-cafe/cat-catalog.json is required: ${String(err)}`);
@@ -1859,11 +1715,18 @@ async function main(): Promise<void> {
 
   // F293 Phase B: one durable composition for owner API, cognition and every
   // dispatch preflight. No Redis means typed 503/degradation, never memory truth.
+  const { SessionCacheReadService } = await import('./domains/cats/services/session/cache/SessionCacheReadService.js');
+  const sessionCacheReadService = new SessionCacheReadService(
+    sessionChainStore,
+    100,
+    (catId) => catRegistry.getAllConfigs()[catId],
+  );
   const routingContextRuntime = redisClient
     ? createRoutingContextRuntime({
         redis: redisClient,
         projectRoot: resolveActiveProjectRoot(),
         getConfigs: () => catRegistry.getAllConfigs(),
+        sessionCache: sessionCacheReadService,
       })
     : undefined;
 
@@ -1902,35 +1765,20 @@ async function main(): Promise<void> {
   const { ScheduleMutationProposalStore } = await import('./infrastructure/scheduler/ScheduleMutationProposalStore.js');
   const scheduleMutationProposalStore = new ScheduleMutationProposalStore(schedulerDb);
   const approvalIngress = new ApprovalIngress({ messageStore, socketManager });
-  const personMemoryStore = redisClient ? new RedisPersonMemoryStore(redisClient) : null;
-  const deferredPersonMemoryReceiptStore = redisClient
-    ? new RedisDeferredPersonMemoryReceiptStore(redisClient)
-    : undefined;
-  // F276 Wave 2 bridge. Both are Redis-only: without a client the opportunity path degrades to
-  // in-invocation behavior rather than silently claiming nothing is terminal.
-  const writeOpportunityTerminalLedger = redisClient ? new RedisWriteOpportunityTerminalLedger(redisClient) : undefined;
-  const writeOpportunityDeliveryStore = redisClient ? new RedisWriteOpportunityDeliveryStore(redisClient) : undefined;
-  const personMemoryDispositionProofResolver = redisClient
-    ? new PersonMemoryDispositionProofResolver(redisClient)
-    : null;
   const waitTerminationStore = redisClient ? new RedisWaitTerminationStore(redisClient) : null;
-  const humanDispositionLedger =
-    redisClient && personMemoryDispositionProofResolver
-      ? new HumanDispositionLedger(redisClient, {
-          async loadEntry(input) {
-            if (input.receipt.interactionKind === 'session_handoff') {
-              return handoffProposalStore.loadHumanDispositionEntry(input);
-            }
-            if (input.receipt.interactionKind === 'person_memory_proposal') {
-              return personMemoryDispositionProofResolver.loadEntry(input);
-            }
-            if (input.receipt.interactionKind === 'wait_cancel') {
-              return waitTerminationStore?.loadEntry(input) ?? null;
-            }
-            return null;
-          },
-        })
-      : null;
+  const humanDispositionLedger = redisClient
+    ? new HumanDispositionLedger(redisClient, {
+        async loadEntry(input) {
+          if (input.receipt.interactionKind === 'session_handoff') {
+            return handoffProposalStore.loadHumanDispositionEntry(input);
+          }
+          if (input.receipt.interactionKind === 'wait_cancel') {
+            return waitTerminationStore?.loadEntry(input) ?? null;
+          }
+          return null;
+        },
+      })
+    : null;
   const waitTerminationService = waitTerminationStore
     ? new WaitTerminationService({
         store: waitTerminationStore,
@@ -1945,21 +1793,45 @@ async function main(): Promise<void> {
         },
       })
     : null;
-  const workspacePersonResolver = new EvidenceStoreWorkspacePersonResolver(memoryServices.evidenceStore);
   taskRunnerV2.setDynamicTaskStore(dynamicTaskStore); // #415: wire store for once-trigger auto-retirement
 
-  if (!memoryServices.catalog || !memoryServices.collectionStores || !memoryServices.dataDir) {
-    throw new Error('[api] F255 requires memory catalog, collection stores, and data directory');
-  }
+  const { reconcileDiaryBacklog } = await import('./domains/auto-dream/AutoDreamServices.js');
+  const { readOwnedSeedAvailability } = await import('./domains/auto-dream/AutoDreamStore.js');
+  let diaryRecovery = Promise.resolve();
   const { bootstrapAutoDream, resolvePresentLoopLeaseMs } = await import(
     './domains/auto-dream/bootstrap-auto-dream.js'
   );
+  const { reflectionLedgerResults } = await import('@clowder-ai/plugin-memory-contract/governance');
+  const reflectionCueScope = (signal: AbortSignal) => ({
+    privateOwnerAccess: true,
+    ownerAuthProvenance: 'strict' as const,
+    signal,
+  });
   const autoDream = await bootstrapAutoDream({
     app,
     ownerUserId: privateUserId,
-    dataDir: memoryServices.dataDir,
-    catalog: memoryServices.catalog,
-    collectionStores: memoryServices.collectionStores,
+    dataDir: memoryData.dataDir,
+    diary: { project: memoryProvider.projectDiary.bind(memoryProvider) },
+    reflectionCueFeed: {
+      pending: (catId, signal) =>
+        memoryProvider.isReady()
+          ? callMemoryOwner(
+              memoryProvider,
+              { operation: 'reflection.ledger.pending', input: { catId } },
+              reflectionLedgerResults['reflection.ledger.pending'],
+              privateUserId,
+              reflectionCueScope(signal),
+            )
+          : Promise.resolve([]),
+      delivered: (outputId, catId, projectionRef, deliveredAt, signal) =>
+        callMemoryOwner(
+          memoryProvider,
+          { operation: 'reflection.ledger.deliver', input: { outputId, catId, projectionRef, deliveredAt } },
+          reflectionLedgerResults['reflection.ledger.deliver'],
+          privateUserId,
+          reflectionCueScope(signal),
+        ),
+    },
     registry,
     agentKeyRegistry,
     templateRegistry,
@@ -1990,56 +1862,17 @@ async function main(): Promise<void> {
     },
     awakenedLeaseMs: resolvePresentLoopLeaseMs(process.env.CAT_CAFE_F255_AWAKENED_LEASE_MS),
   });
-  memoryCueDeps.applicationEvidence = {
-    hasOwnedSeedIntent: ({ ownerUserId, catId, invocationId, seedId }) =>
-      autoDream.services.store.hasOwnedSeedIntentApplication(ownerUserId, catId, invocationId, seedId),
-  };
+  memoryProvider.onPluginReady(() => {
+    startMemoryEmbedding();
+    diaryRecovery = diaryRecovery
+      .then(async () => {
+        await reconcileDiaryBacklog(autoDream.services.projector, privateUserId);
+      })
+      .catch((error) => app.log.warn({ error }, 'Retained diary projection reconciliation deferred'));
+  });
   app.log.info(
     `[api] F255 Present loop ready (startup projected=${autoDream.services.startupReconciliation.projected}, removed=${autoDream.services.startupReconciliation.removed}, failed=${autoDream.services.startupReconciliation.failed}; proactive messages=${autoDream.startupProactiveReconciliation.reconciled}, proactive failures=${autoDream.startupProactiveReconciliation.failed}; life configs=${autoDream.startupLifeReconciliation.reconciled}, orphan tasks disabled=${autoDream.startupLifeReconciliation.disabledOrphans}, life failures=${autoDream.startupLifeReconciliation.failed})`,
   );
-
-  // F271 Phase A: reflect sealed transcript deltas into the pull-only public
-  // candidate lane and deliver private desire cues through F255's canonical
-  // owner-scoped sink. Register only after F255 bootstrap makes the sink ready.
-  {
-    const [
-      { MemoryReflectionStore },
-      { SessionReflectionProducer },
-      { DailyContextReflectionProducer },
-      { createDailyContextReflectionTaskSpec },
-    ] = await Promise.all([
-      import('./domains/memory/MemoryReflectionStore.js'),
-      import('./domains/memory/SessionReflectionProducer.js'),
-      import('./domains/memory/DailyContextReflectionProducer.js'),
-      import('./domains/memory/DailyContextReflectionTaskSpec.js'),
-    ]);
-    const reflectionStore = new MemoryReflectionStore(memoryServices.store);
-    const getHouseholdTimeZone = () => getCoCreatorConfig().timeZone;
-    const reflectionProducer = new SessionReflectionProducer({
-      transcriptReader,
-      reflectionStore,
-      cueSink: autoDream.services.store,
-      getHouseholdTimeZone,
-    });
-    sessionSealer.registerPostSealHook(async (event) => {
-      await reflectionProducer.onSessionSealed(event);
-    });
-    const dailyReflectionProducer = new DailyContextReflectionProducer({
-      ownerUserId: privateUserId,
-      threadStore,
-      sessionChainStore,
-      reflectionProducer,
-      getHouseholdTimeZone,
-    });
-    taskRunnerV2.register(
-      createDailyContextReflectionTaskSpec({
-        producer: dailyReflectionProducer,
-        householdTimeZone: getHouseholdTimeZone(),
-        log: app.log,
-      }),
-    );
-    app.log.info('[api] F271 Phase B: daily context reflection registered');
-  }
 
   // ── F139 Phase 2+3A+3B: Schedule panel API routes ──
   const { scheduleRoutes } = await import('./routes/schedule.js');
@@ -2068,28 +1901,36 @@ async function main(): Promise<void> {
     notifyLifecycle: schedulerLifecycleToast,
   });
 
-  // ── F149 Phase C: ACP process pool registry (variantId → AcpProcessPool) ──
-  const acpPoolRegistry: AcpPoolRegistry = new Map();
+  const configuredAcpMembers = new Map<string, ConfiguredAcpMember>();
+  const catalogAcpMembers = new Map<string, ConfiguredAcpMember>();
+  const acpRetirements = new Map<string, Promise<void>>();
+  const retireAcpMember = (id: string, member?: ConfiguredAcpMember) => {
+    if (!member) return acpRetirements.get(id);
+    const retired = member.retire();
+    acpRetirements.set(id, retired);
+    void retired.then(
+      () => {
+        if (acpRetirements.get(id) === retired) acpRetirements.delete(id);
+      },
+      () => {},
+    );
+    return retired;
+  };
   const sessionContractSettings = readSessionContractSettings(process.env);
   for (const warning of sessionContractSettings.warnings) app.log.warn(warning);
   const sessionImplementations = new SessionImplementationRegistry();
   const registeredSessionServices = new Map<string, RegisteredSessionAgentService>();
-  // F254: Codex app-server warm hosts are profile-scoped and survive catalog refreshes.
-  const codexAppServerPoolRegistry: CodexAppServerPoolRegistry = new Map();
   const nativeRealtimeCompanionEnabled = isNativeRealtimeCompanionDeployment(process.env.CAT_CAFE_DEPLOYMENT_ID);
 
   // ── F32-b: AgentRegistry (catId → AgentService) — one instance per cat ──
   // Each cat gets its own AgentService instance with its catId + model.
   const agentRegistry = new AgentRegistry();
-  let sessionConfigurationRevision = 0;
   const syncAgentRegistry = async (configs: Record<string, CatConfig>, warmPrompts = true) =>
     agentRegistry.refresh(async () => {
-      sessionConfigurationRevision++;
       clearL0Cache(); // Invalidate stale L0 compilations from previous sync
       const projectRoot = resolveActiveProjectRoot();
-      const activeAcpProfileIds = new Set<string>();
+      const activeCatalogAcpIds = new Set<string>();
       const activeRegisteredSessionIds = new Set<string>();
-      const activeCodexProfileIds = new Set<string>();
       for (const [id, config] of Object.entries(configs)) {
         await saveSpan(
           'registry.member',
@@ -2097,17 +1938,29 @@ async function main(): Promise<void> {
             const catId = config.id;
             // F32-b P1 fix: do NOT pass model here — let constructors resolve via
             // getCatModel(catId) which respects env override (CAT_*_MODEL > config > fallback)
+            const acpConfig = config.carrier === 'acp' ? getRegisteredAcpConfig(id, projectRoot) : undefined;
+            const sessionRef = resolveRuntimeMemberSessionRef(
+              config,
+              sessionContractSettings.bindings.get(id),
+              acpConfig?.agentProvider,
+            );
+            const unavailable = windowsPluginAgentBindingFailure(true, config, acpConfig, sessionRef);
+            if (unavailable) {
+              agentRegistry.markUnavailable(id, unavailable);
+              return;
+            }
             const service = await selectSessionAgentService<
               AgentService | undefined | Promise<AgentService | undefined>
             >(
-              resolveMemberSessionRef(
-                config.agentProvider,
-                sessionContractSettings.bindings.get(id),
-                config.carrier === 'acp' ? getAcpConfig(id, projectRoot)?.agentProvider : undefined,
-              ),
+              sessionRef,
               async (sessionRef) => {
-                activeAcpProfileIds.add(id);
                 activeRegisteredSessionIds.add(id);
+                const previousCatalog = catalogAcpMembers.get(id);
+                if (previousCatalog) {
+                  await retireAcpMember(id, previousCatalog);
+                  catalogAcpMembers.delete(id);
+                  if (configuredAcpMembers.get(id) === previousCatalog) configuredAcpMembers.delete(id);
+                }
                 const previous = registeredSessionServices.get(id);
                 if (previous && previous.implementationKey !== sessionImplementationKey(sessionRef)) {
                   await previous.releaseAll('member_binding_changed');
@@ -2119,7 +1972,33 @@ async function main(): Promise<void> {
                     catId,
                     ref: sessionRef,
                     registry: sessionImplementations,
-                    metadata: { provider: config.provider ?? 'acp', model: getCatModel(id) },
+                    metadata: {
+                      provider: config.clientId === 'kimi' ? 'kimi' : (config.provider ?? 'acp'),
+                      model: getCatModel(id),
+                    },
+                    ...(config.clientId === 'kimi' &&
+                    sessionImplementationKey(sessionRef) === sessionImplementationKey(kimiAdapter)
+                      ? config.carrier === 'acp'
+                        ? kimiScopedAcpMemberPreparation(catId, () => {
+                            const member = catRegistry.tryGet(catId)?.config;
+                            const acp = getRegisteredAcpConfig(catId, projectRoot, { persistMigrations: false });
+                            if (!member?.accountRef || member.carrier !== 'acp' || !acp) return;
+                            return {
+                              command: acp.command,
+                              args: acp.startupArgs,
+                              env: {},
+                              projectRoot,
+                              accountRef: member.accountRef,
+                              model: getCatModel(catId),
+                            };
+                          })
+                        : kimiNativeMemberPreparation(catId)
+                      : {}),
+                    ...(config.clientId === 'google' &&
+                    config.carrier === 'acp' &&
+                    sessionImplementationKey(sessionRef) === agyAdapterRef
+                      ? agyAcpMemberPreparation(catId)
+                      : {}),
                     log: app.log,
                   });
                 registeredSessionServices.set(id, registered);
@@ -2127,142 +2006,85 @@ async function main(): Promise<void> {
                   await registered.prepare();
                 } catch (error) {
                   const message = error instanceof Error ? error.message : String(error);
-                  agentRegistry.markUnavailable(id, { code: 'ACP_BOOTSTRAP_UNAVAILABLE', message });
+                  agentRegistry.markUnavailable(
+                    id,
+                    error instanceof AgentServiceUnavailableError
+                      ? error.reason
+                      : { code: 'ACP_BOOTSTRAP_UNAVAILABLE', message },
+                  );
                   app.log.warn({ catId: id, err: error }, 'Plugin ACP member preparation failed');
                   return;
                 }
                 return registered;
               },
               async () => {
-                let service: AgentService;
-                // ── F161: Generic ACP transport path (provider-agnostic) ──
-                // Carrier selection is resolved once by cat-config-loader. The ACP block
-                // below contains only launch details; its mere presence is not routing truth.
-                const acpConfig = config.carrier === 'acp' ? getAcpConfig(id, projectRoot) : undefined;
-                if (config.carrier === 'acp') {
-                  if (!acpConfig) {
+                // ── Fork-owned native carrier: Qoder (qodercn) ──
+                // upstream/next dropped the per-clientId switch; Qoder has no ACP
+                // transport, so it keeps the fork's dedicated service + fail-closed
+                // registration gate (F317 Slice 2 single source of truth).
+                if (config.clientId === 'qoder') {
+                  const qoderRegistration = registerQoderAgentService({
+                    catId: createCatId(id),
+                    config,
+                    projectRoot,
+                    accountRef: resolveBoundAccountRefForCat(projectRoot, id, config),
+                    log: { warn: (msg: string) => app.log.warn(msg) },
+                  });
+                  if (!qoderRegistration.ok) {
                     app.log.warn(
-                      `[api] Cat "${id}" selects carrier=acp but has no ACP config. It will not be routable.`,
+                      '[qoder-factory] cat "' +
+                        id +
+                        '" registration rejected: ' +
+                        qoderRegistration.reason +
+                        '. Cat not registered (fail closed).',
                     );
                     return;
                   }
-                  activeAcpProfileIds.add(id);
-                  let acpService: Awaited<ReturnType<typeof createAcpServiceForConfig>>;
-                  try {
-                    acpService = await createAcpServiceForConfig({
-                      projectRoot,
-                      profileId: id,
-                      config,
-                      effectiveModel: getCatModel(id),
-                      acpConfig,
-                      poolRegistry: acpPoolRegistry,
-                      log: app.log,
-                      onUnavailable: (reason) => agentRegistry.markUnavailable(id, reason),
-                    });
-                  } catch (error) {
-                    // A single member's bootstrap/privacy failure must not keep the API
-                    // from listening; degrade that member and keep every other cat.
-                    const reason = error instanceof Error ? error.message : String(error);
-                    app.log.warn(`[api] Cat "${id}" ACP startup failed; marking it unavailable: ${reason}`);
-                    agentRegistry.markUnavailable(id, { code: 'ACP_BOOTSTRAP_UNAVAILABLE', message: reason });
-                    return;
-                  }
-                  if (!acpService) return;
-                  service = acpService;
-                } else
-                  switch (config.clientId) {
-                    // ── Provider-specific CLI paths (non-ACP) ──
-                    case 'anthropic': {
-                      if (config.carrier === 'sdk') {
-                        service = new ClaudeSdkAgentService({ catId });
-                      } else {
-                        const { createClaudeAgentServiceForCanary } = await import(
-                          './domains/cats/services/agents/providers/claude-carrier-factory.js'
-                        );
-                        service = createClaudeAgentServiceForCanary(catId);
-                      }
-                      break;
-                    }
-                    case 'openai': {
-                      activeCodexProfileIds.add(id);
-                      const appServerHostPool = getOrCreateCodexAppServerPool(codexAppServerPoolRegistry, id);
-                      service = new CodexAgentService({
-                        catId,
-                        appServerHostPool,
-                        carrierMode: config.carrier === 'app_server' ? 'app_server' : 'exec_json',
-                        nativeRealtimeCompanionEnabled,
-                      });
-                      break;
-                    }
-                    case 'google':
-                      try {
-                        service = createGoogleAgentService(catId, config.agyProfile);
-                      } catch (error) {
-                        if (!(error instanceof AgentServiceUnavailableError)) throw error;
-                        agentRegistry.markUnavailable(id, error.reason);
-                        return;
-                      }
-                      break;
-                    case 'kimi':
-                      service = new KimiAgentService({ catId });
-                      break;
-                    case 'qoder': {
-                      // F317 Slice 2：注册链单一真相 = registerQoderAgentService（auth-source
-                      // 解析 + durable dataRoot + 构造期 ensure/containment + fail-closed 不注册）。
-                      // 分离拓扑 E2E 消费同一函数，防 dataRoot 接线回归。
-                      const qoderRegistration = registerQoderAgentService({
-                        catId,
-                        config,
-                        projectRoot,
-                        accountRef: resolveBoundAccountRefForCat(projectRoot, catId, config),
-                        log: { warn: (msg) => app.log.warn(msg) },
-                      });
-                      if (!qoderRegistration.ok) {
-                        app.log.warn(
-                          `[qoder-factory] cat "${catId}" registration rejected: ${qoderRegistration.reason}. Cat not registered (fail closed).`,
-                        );
-                        return;
-                      }
-                      service = qoderRegistration.service;
-                      break;
-                    }
-                    case 'antigravity':
-                      agentRegistry.markUnavailable(id, {
-                        code: 'AGY_IDE_EXECUTION_RETIRED',
-                        message:
-                          'AGY IDE 执行入口已退役。请在成员设置选择 Google 的 AGY Native 入口；成员身份与历史保留。',
-                      });
-                      return;
-                    case 'opencode':
-                      service = new OpenCodeAgentService({ catId });
-                      break;
-                    case 'catagent': {
-                      const { CatAgentService } = await import(
-                        './domains/cats/services/agents/providers/catagent/CatAgentService.js'
-                      );
-                      service = new CatAgentService({ catId, projectRoot: findMonorepoRoot(), catConfig: config });
-                      break;
-                    }
-                    case 'a2a': {
-                      const { A2AAgentService } = await import(
-                        './domains/cats/services/agents/providers/A2AAgentService.js'
-                      );
-                      const envKey = `CAT_${id.toUpperCase()}_A2A_URL`;
-                      const a2aUrl = process.env[envKey] ?? '';
-                      if (!a2aUrl) {
-                        app.log.warn(`[api] A2A cat "${id}" missing ${envKey} env var. It will not be routable.`);
-                        return;
-                      }
-                      service = new A2AAgentService({ catId, config: { url: a2aUrl } });
-                      break;
-                    }
-                    default:
-                      app.log.warn(
-                        `[api] Unknown client "${config.clientId}" for cat "${id}". It will not be routable.`,
-                      );
-                      return;
-                  }
-                return service;
+                  return qoderRegistration.service;
+                }
+                if (config.carrier !== 'acp') {
+                  agentRegistry.markUnavailable(id, {
+                    code: 'AGENT_PLUGIN_BINDING_REQUIRED',
+                    message: '请先为这个成员选择并启用受支持的 Agent 插件。',
+                  });
+                  return;
+                }
+                if (!acpConfig) {
+                  agentRegistry.markUnavailable(id, {
+                    code: 'ACP_BOOTSTRAP_UNAVAILABLE',
+                    message: '此成员尚未配置 ACP 连接。',
+                  });
+                  return;
+                }
+                activeCatalogAcpIds.add(id);
+                try {
+                  const next = {
+                    projectRoot,
+                    config,
+                    model: getCatModel(id),
+                    acpConfig,
+                    readCurrentAcpConfig: () => getRegisteredAcpConfig(id, projectRoot),
+                  };
+                  const previous = configuredAcpMembers.get(id);
+                  if (previous && catalogAcpMembers.get(id) === previous && previous.matches(next))
+                    return previous.service;
+                  const prior = retireAcpMember(id, previous);
+                  const member = await prepareConfiguredAcpMember(next);
+                  member.deferAcquireUntil(prior);
+                  configuredAcpMembers.set(id, member);
+                  catalogAcpMembers.set(id, member);
+                  return member.service;
+                } catch (error) {
+                  const reason = error instanceof Error ? error.message : String(error);
+                  app.log.warn({ catId: id, err: error }, 'ACP member startup failed');
+                  agentRegistry.markUnavailable(
+                    id,
+                    error instanceof AgentServiceUnavailableError
+                      ? error.reason
+                      : { code: 'ACP_BOOTSTRAP_UNAVAILABLE', message: reason },
+                  );
+                  return;
+                }
               },
             );
             if (service) agentRegistry.register(id, service);
@@ -2275,15 +2097,12 @@ async function main(): Promise<void> {
         await registered.releaseAll('member_removed');
         registeredSessionServices.delete(id);
       }
-      await closeStaleAcpPools(acpPoolRegistry, activeAcpProfileIds, {
-        reason: 'config-sync',
-        onCloseError: (err, profileId, reason) => {
-          app.log.warn({ err, profileId, reason }, 'ACP registry sync failed to close stale member pool');
-        },
-      });
-      await closeStaleCodexAppServerPools(codexAppServerPoolRegistry, activeCodexProfileIds, (err, profileId) => {
-        app.log.warn({ err, profileId }, 'Codex app-server registry sync failed to close stale member pool');
-      });
+      for (const [id, member] of catalogAcpMembers) {
+        if (activeCatalogAcpIds.has(id)) continue;
+        retireAcpMember(id, member);
+        catalogAcpMembers.delete(id);
+        if (configuredAcpMembers.get(id) === member) configuredAcpMembers.delete(id);
+      }
       if (router) saveSpan('registry.router', () => router.refreshFromRegistry(agentRegistry));
 
       // Pre-compile L0 system prompts for all registered cats in parallel.
@@ -2291,7 +2110,19 @@ async function main(): Promise<void> {
       // before the first message — also bypasses Windows NTFS junction
       // issues that resolve by the time the user actually interacts (#802).
       const registeredCatIds = Object.keys(configs).filter((id) => agentRegistry.has(id));
-      if (warmPrompts) await warmL0Cache(registeredCatIds, app.log);
+      if (warmPrompts) {
+        const { captureInvocationL0Input } = await import(
+          './domains/cats/services/agents/providers/l0-input-capture.js'
+        );
+        await warmL0Cache(registeredCatIds, app.log, privateUserId, async (catId, userId) =>
+          captureInvocationL0Input({
+            catId,
+            catConfig: catRegistry.getOrThrow(catId).config,
+            userId,
+            openingIdentity: await profileMemory.readOpeningIdentity(userId, catId),
+          }),
+        );
+      }
     });
 
   // clowder-ai#340: Account startup BEFORE first ACP/agent registry sync.
@@ -2309,35 +2140,6 @@ async function main(): Promise<void> {
   }
 
   await syncAgentRegistry(catRegistry.getAllConfigs());
-
-  // F321: one optional curator, using the existing native service and summary storage.
-  if (memoryServices.indexBuilder) {
-    try {
-      const { registerLunaCuration } = await import('./luna-curation-setup.js');
-      await registerLunaCuration({
-        app,
-        db: memoryServices.store.getDb(),
-        runExclusive: (fn) => memoryServices.store.runExclusive(fn),
-        projectRoot: resolveActiveProjectRoot(),
-        ownerUserId: privateUserId,
-        householdTimeZone: getCoCreatorConfig().timeZone ?? 'UTC',
-        agentRegistry,
-        taskRunner: taskRunnerV2,
-        threadStore,
-        messageStore,
-        deliver: schedulerDeliver,
-        reEmbed: async (anchor, text) => {
-          const service = memoryServices.embeddingLifecycle.getService();
-          const vectors = memoryServices.embeddingLifecycle.getVectorStore();
-          if (!service?.isReady() || !vectors) return;
-          const [vector] = await service.embed([text]);
-          vectors.upsert(anchor, vector);
-        },
-      });
-    } catch (error) {
-      app.log.warn({ error }, '[memory-curation] optional initialization unavailable');
-    }
-  }
 
   const runtimeSessionSealReaper = new RuntimeSessionSealReaper({
     runtimeSessionStore,
@@ -2411,11 +2213,6 @@ async function main(): Promise<void> {
     }
   });
 
-  // F129: Pack store — shared between router (invocation) and routes (API)
-  const { PackStore } = await import('./domains/packs/PackStore.js');
-  const packStoreDir = join(findMonorepoRoot(process.cwd()), '.cat-cafe', 'packs');
-  const packStore = new PackStore(packStoreDir);
-
   // F150: Tool usage counter (fire-and-forget INCR on tool_use events)
   const toolUsageArchiver = redis
     ? new (await import('./domains/cats/services/tool-usage/ToolUsageArchiver.js')).ToolUsageArchiver(
@@ -2480,24 +2277,16 @@ async function main(): Promise<void> {
     dailyTimer.unref();
   }
 
-  // F093: World Engine — runtime store + coordinator + context provider
-  const { SqliteWorldStore } = await import('./domains/world/SqliteWorldStore.js');
-  const { WorldRuntimeCoordinator } = await import('./domains/world/WorldRuntimeCoordinator.js');
-  const { WorldContextProvider } = await import('./domains/world/WorldContextProvider.js');
-  const { WorldKnowledgeAdapter } = await import('./domains/world/WorldKnowledgeAdapter.js');
-  const worldDbPath = process.env.WORLD_DB ?? resolve(repoRoot, 'world.sqlite');
-  const worldStore = new SqliteWorldStore(worldDbPath);
-  await worldStore.initialize();
-  const worldCoordinator = new WorldRuntimeCoordinator(worldStore);
-  const worldKnowledgeAdapter = new WorldKnowledgeAdapter(memoryServices.evidenceStore);
-  const worldContextProvider = new WorldContextProvider(worldStore, worldKnowledgeAdapter);
-
-  // F229: Concierge config store — created before AgentRouter so it can be passed into
-  // invocationDeps for routing-layer 岗位 prompt injection (ConciergeRoutingInterceptor).
+  // F229: Concierge runtime state store — created before AgentRouter.
   const { RedisConciergeConfigStore: _RCCSEarly, MemoryConciergeConfigStore: _MCCSEarly } = await import(
     './domains/concierge/ConciergeConfigStore.js'
   );
   const conciergeConfigStoreShared = redis ? new _RCCSEarly(redis) : new _MCCSEarly();
+  // 猫猫球's settings are official.companion's plugin configuration (read when used, after plugins compose).
+  const { readCompanionSettings } = await import('./domains/concierge/companion-settings.js');
+  const supportsLiveCarrier = (catId: string) =>
+    agentRegistry.has(catId) && agentRegistry.get(catId).liveCompanion === true;
+  const companionSettings = () => readCompanionSettings(pluginManagerRuntime.configuration, supportsLiveCarrier);
 
   // F229 Phase B: TriagePlan store (needed by AgentRouter for reply validator)
   const { RedisConciergeTriagePlanStore: _RTPSEarly, MemoryConciergeTriagePlanStore: _MTPSEarly } = await import(
@@ -2559,16 +2348,7 @@ async function main(): Promise<void> {
   });
   cloudConversations.start();
   app.addHook('onClose', async () => cloudConversations.stop());
-  let dotEventsBridge:
-    | import('./domains/cats/services/cloud-bridge/dot/DotEventsBridge.js').DotEventsBridge
-    | undefined;
-  let dotReturnService:
-    | import('./domains/cats/services/cloud-bridge/dot/DotReturnService.js').DotReturnService
-    | undefined;
-  let dotAskService: import('./domains/cats/services/cloud-bridge/dot/DotAskService.js').DotAskService | undefined;
   const cloudInvokeBridge = new CloudInvokeBridge({
-    dispatchDot: async (params) =>
-      dotEventsBridge?.dispatch(params) ?? { kind: 'fallback', reason: 'no-adapter', detail: 'dot 连接尚未就绪。' },
     hostAdapter: cloudConversations.adapter,
     emitFallback: async ({ threadId: fbThreadId, catId: fbCatId, reason }) => {
       // invokeSingleCat owns the one user-visible status so route persistence,
@@ -2648,90 +2428,7 @@ async function main(): Promise<void> {
       },
     },
   });
-  const proactiveCandidateRegistryResolver = personMemoryStore
-    ? new ProactiveCandidateRegistryResolver({
-        entityRegistry: new EntityRegistryStore(memoryServices.store.getDb()),
-        entityProposalStore,
-        personMemoryStore,
-      })
-    : undefined;
-  const proactiveMemoryNudgeService = proactiveCandidateRegistryResolver
-    ? new ProactiveMemoryNudgeService({
-        detector: new ProactiveMemoryCandidateDetector(messageStore, threadStore),
-        registryResolver: proactiveCandidateRegistryResolver,
-        receiptStore: sharedProactiveCandidateNudgeReceiptStore(memoryServices.store.getDb()),
-      })
-    : undefined;
-  const humanDispositionFeedbackContextService =
-    proactiveCandidateRegistryResolver &&
-    personMemoryStore &&
-    personMemoryDispositionProofResolver &&
-    humanDispositionLedger
-      ? new HumanDispositionFeedbackContextService({
-          subjectResolver: new PersonMemoryDispositionSubjectProofResolver(
-            proactiveCandidateRegistryResolver,
-            personMemoryStore,
-            personMemoryDispositionProofResolver,
-          ),
-          ledger: humanDispositionLedger,
-          logger: {
-            warn(fields, message) {
-              app.log.warn(fields, message);
-            },
-          },
-        })
-      : undefined;
-  const personMemoryRecallService = personMemoryStore
-    ? new PersonMemoryRecallService(personMemoryStore, workspacePersonResolver)
-    : undefined;
-  const { createMemoryCueRuntime } = await import('./domains/memory/cue/createMemoryCueRuntime.js');
-  const { createThreadRecallSource } = await import('./domains/memory/curation/create-thread-recall-runtime.js');
-  const threadOverviewSource = createThreadRecallSource({
-    db: memoryServices.store.getDb(),
-    projectRoot: resolveActiveProjectRoot(),
-    ownerUserId: privateUserId,
-    threadStore,
-    messageStore,
-    logger: app.log,
-  });
-  const memoryCueRuntime = createMemoryCueRuntime({
-    ...(memoryServices.catalog && memoryServices.collectionStores && memoryServices.knowledgeResolver
-      ? {
-          contextProjectDiscovery: {
-            threads: threadStore,
-            catalog: memoryServices.catalog,
-            stores: memoryServices.collectionStores,
-            resolver: memoryServices.knowledgeResolver,
-            homeProjectPath: resolveActiveProjectRoot(),
-            homeDocsRoot: docsRoot,
-          },
-        }
-      : {}),
-    contextSourceOpportunityStore: new ContextSourceOpportunityStore(memoryServices.store.getDb()),
-    contextSourceAuthorization: {
-      threads: threadStore,
-      tasks: taskStore,
-      onOmission: (sourceMessageId, reason) =>
-        app.log.info({ sourceMessageId, reason }, '[F321] context source admission omitted'),
-      ...(actionSuccessorLeaseStore ? { leases: actionSuccessorLeaseStore } : {}),
-      ...(taskApprovedDelegateProvider ? { delegates: taskApprovedDelegateProvider } : {}),
-    },
-    threadOverviewSource,
-    episodeStore: memoryCueEpisodeStore,
-    handles: memoryCueHandles,
-    evidenceStore: memoryServices.evidenceStore,
-    messageStore,
-    eventStore: memoryServices.eventMemoryStore,
-    entityRegistry: new EntityRegistryStore(memoryServices.store.getDb()),
-    ...(personMemoryRecallService ? { personRecall: personMemoryRecallService } : {}),
-    tasteRepository,
-    tasteLifecycle: tasteMemoryLifecycleStore,
-    ownerUserId: privateUserId,
-    profileRepository,
-    projectDocsRoot: docsRoot,
-    autoDreamStore: autoDream.services.store,
-  });
-  memoryCueDeps.sourceReader = memoryCueRuntime.sourceReader;
+  // Fork-owned: GitHub read lease broker for the agent-github-read routes below.
   let agentGitHubRead:
     | import('./infrastructure/github/agent-github-read-capability.js').AgentGitHubReadBroker
     | undefined;
@@ -2739,6 +2436,8 @@ async function main(): Promise<void> {
     messageStore,
     listActiveRuns: (threadId) =>
       invocationTracker.getActiveSlots(threadId).flatMap((slot) => (slot.activeRun ? [slot.activeRun] : [])),
+    // F337: this thread's newest settled turns; a full page is reported as incomplete coverage.
+    listRecentStops: ({ threadId, userId }) => readRecentStops(turnExecutionStore, { threadId, userId }, Date.now()),
   });
   // F117 K2: the Claude Agent SDK carrier runs PreCompact and SessionStart(compact) in-process. They
   // reuse the session hooks route's seal and post-compact projection; an in-process hook is
@@ -2802,18 +2501,136 @@ async function main(): Promise<void> {
             owner.userId === userId,
         )
       )
-        return;
-      await cliExecutionOwnerService.terminateExact({ ...ref, executionId: ref.parentInvocationId, userId });
+        return false;
+      const result = await cliExecutionOwnerService.terminateExact({
+        ...ref,
+        executionId: ref.parentInvocationId,
+        userId,
+      });
+      return result.complete && (result.signaled > 0 || result.stopped);
     },
     onExecutionReleased: (threadId) => {
       queueProcessor.requestDrain(threadId);
     },
   });
+  const { createRootMemberSessions } = await import('./domains/plugin/member-sessions/root.js');
+  const readMessageTargets = async (threadId: string, messageId: string): Promise<readonly string[]> => {
+    const rows = await invocationQueue.getDurableEntriesForMessages(threadId, [messageId]);
+    return [...new Set((rows.get(messageId) ?? []).flatMap((row) => row.targets))];
+  };
+  const rootMemberSessions = redis
+    ? createRootMemberSessions({
+        redis,
+        ownerUserId: privateUserId,
+        projectRoot: resolveActiveProjectRoot(),
+        agents: agentRegistry,
+        sessionImplementations,
+        threads: threadStore,
+        messages: messageStore,
+        readMessageTargets,
+        turns: turnExecutionStore,
+        profiles: profileMemory.readForMember,
+        pluginRuntime: () => pluginRuntime,
+        invocationDeps: () => router.getStrategyDeps().invocationDeps,
+      })
+    : undefined;
+  // F337: a turn a machine sleep cut off is told apart from a provider failure and continued after the lid opens.
+  const hostSleepEvidence = createHostSleepEvidenceReader();
+  // F337: set when the API's own SIGTERM arrives (often after its providers already died; see the probe below).
+  const runtimeStop = { begun: false };
+  // The launcher signals provider children before the API, so the stop record (written before any
+  // signal) is what tells a turn the stop began; the SIGTERM flag covers stops without a record.
+  const isRuntimeShuttingDown = createRuntimeStopProbe({
+    begun: () => runtimeStop.begun,
+    recordFile:
+      declaredRuntimeRoot && declaredDeploymentId
+        ? runtimeStopRecordFile({ projectRoot: declaredRuntimeRoot, deploymentId: declaredDeploymentId }).catch(
+            () => undefined,
+          )
+        : undefined,
+  });
+  const hostSleepContinuation = new HostSleepContinuationScheduler({
+    readEvidence: hostSleepEvidence,
+    continueCats: (invocationIds, kind) =>
+      continueInterruptedCats(
+        {
+          turns: turnExecutionStore,
+          messages: messageStore,
+          queue: invocationQueue,
+          deliver: schedulerDeliver,
+          log: app.log,
+        },
+        invocationIds,
+        kind,
+      ),
+    settleOwed: (invocationIds) => turnExecutionStore.settleOwedContinuations(invocationIds),
+    log: app.log,
+  });
+  const { LifecycleHookRegistry } = await import('./domains/plugin/declared/lifecycle/declared-lifecycle-hooks.js');
+  const { HostTurnLifecycleHooks } = await import(
+    './domains/cats/services/agents/invocation/lifecycle/turn-lifecycle-hooks.js'
+  );
+  const { authorizeConversationLifecycle } = await import(
+    './domains/cats/services/agents/invocation/lifecycle/turn-lifecycle-trigger.js'
+  );
+  const { createPromptHookSettings } = await import('./config/user-preferences-store.js');
+  const lifecycleHooks = new LifecycleHookRegistry(createPromptHookSettings(resolveActiveProjectRoot()));
+  const { createMessageAdmissionDelivery, createMessageAdmissionJournal } = await import(
+    './domains/plugin/declared/lifecycle/message-admission-delivery.js'
+  );
+  const { completeMessageAdmissionTransfer, createMessageAdmissionTransfer } = await import(
+    './infrastructure/scheduler/legacy/adopt-message-admission-journal.js'
+  );
+  const admissionJournal = createMessageAdmissionJournal(schedulerDb, redis);
+  const transferLifetime = new AbortController();
+  app.addHook('preClose', () => transferLifetime.abort());
+  await completeMessageAdmissionTransfer(
+    createMessageAdmissionTransfer(schedulerDb, admissionJournal.import, redis),
+    transferLifetime.signal,
+  );
+  const inputAdmissions = createMessageAdmissionDelivery({
+    registry: lifecycleHooks,
+    messages: messageStore,
+    journal: admissionJournal,
+    onError: (err, pluginId) => app.log.warn({ err, pluginId }, 'Declared message admission delivery will retry'),
+  });
+  app.addHook('preClose', () => inputAdmissions.close());
+  const { dispatchSessionSealed } = await import('./domains/plugin/declared/lifecycle/dispatch-session-sealed.js');
+  sessionSealer.registerPostSealHook((event) =>
+    dispatchSessionSealed(lifecycleHooks, { ...event, timeZone: getCoCreatorConfig().timeZone }, (pluginId, err) =>
+      app.log.warn({ pluginId, err }, 'Declared session seal hook failed'),
+    ),
+  );
+  sessionSealer.registerPostSealHook(async (event) => {
+    if (event.ownerUserId === privateUserId) await autoDream.reconcileReflectionCues(event.catId);
+  });
+  const turnLifecycleHooks = new HostTurnLifecycleHooks(
+    lifecycleHooks,
+    authorizeConversationLifecycle({ threadStore, messageStore }, privateUserId),
+    app.log,
+    profileMemory.readOpeningIdentity,
+  );
   router = new AgentRouter({
     ...(routingContextRuntime ? { routingDispatchPreflight: routingContextRuntime.usageMonitorDispatchPreflight } : {}),
     openGitHubReadLease: async (id, signal) => (agentGitHubRead ? agentGitHubRead.open(id, signal) : null),
+    turnLifecycleHooks,
+    conciergeMessageSearch:
+      ({ userId, threadId, sourceMessageId }) =>
+      (input) =>
+        messageSearchService.search(input, {
+          userId,
+          viewer: { type: 'user' },
+          publicReply: true,
+          ...(sourceMessageId ? { source: { threadId, messageId: sourceMessageId } } : {}),
+        }),
+    ...(rootMemberSessions ? { scopedMemberRouting: rootMemberSessions.routing } : {}),
+    ownerAskCorrectionDeliver: schedulerDeliver,
+    hostSleep: {
+      readEvidence: hostSleepEvidence,
+      scheduleContinuation: (input) => hostSleepContinuation.schedule(input),
+    },
+    isRuntimeShuttingDown,
     ordinaryTaskHandoffs,
-    messageSearchAnswerService,
     ownedWaitStatusReader,
     resolveTrustedImagePath: async (hmrId) => trustedImagePathResolver(hmrId),
     resolveInvocationPluginMcpView: () => pluginRuntime.supervisor.resolveMemberMcpView(),
@@ -2821,6 +2638,8 @@ async function main(): Promise<void> {
     agentRegistry,
     registry,
     messageStore,
+    refreshServices: () =>
+      agentRegistry.refreshForAdmission(() => syncAgentRegistry(catRegistry.getAllConfigs(), false)),
     threadExecutionSituationSource,
     taskProgressStore,
     ...(deliveryCursorStore ? { deliveryCursorStore } : {}),
@@ -2830,7 +2649,6 @@ async function main(): Promise<void> {
     contextEpochOwner,
     hookAuthenticationReady: sessionHookAuthenticationReady,
     claudeCompactionHooks,
-    presentationLedger,
     runtimeSessionStore,
     transcriptWriter,
     transcriptReader,
@@ -2842,24 +2660,17 @@ async function main(): Promise<void> {
     socketManager,
     ...(tmuxGateway ? { tmuxGateway } : {}),
     ...(agentPaneRegistry ? { agentPaneRegistry } : {}),
-    packStore,
-    evidenceStore: memoryServices.evidenceStore,
-    ...(proactiveMemoryNudgeService ? { proactiveMemoryNudgeService } : {}),
-    ...(humanDispositionFeedbackContextService ? { humanDispositionFeedbackContextService } : {}),
     ...(toolUsageCounter ? { toolUsageCounter } : {}),
     ...(toolEventLog ? { toolEventLog } : {}),
     ...(skillLoadEventLog ? { skillLoadEventLog } : {}),
     guideSessionStore,
     dismissTracker,
-    worldContextProvider,
-    worldStore,
     ...(ballCustodyIngest ? { ballCustody: ballCustodyIngest } : {}),
     turnCustodyProjectionService,
     frustrationIssueStore,
-    conciergeConfigStore: conciergeConfigStoreShared,
+    companionSettings,
     conciergeTriagePlanStore,
     cloudInvokeBridge,
-    dotReplyTarget: (source) => dotAskService?.replyTarget(source) ?? Promise.resolve(false),
     cloudReturnGrantStore,
     turnExecutionStore,
     ...(freshnessStateStore ? { freshnessStateStore } : {}),
@@ -2867,18 +2678,6 @@ async function main(): Promise<void> {
     ...(freshnessEventLog ? { freshnessEventLog } : {}),
     ...(freshnessOutputCommitCoordinator ? { freshnessOutputCommitCoordinator } : {}),
     ...(injectionTraceStore ? { injectionTraceStore } : {}),
-    personMemoryProposalStatusContextResolver: new PersonMemoryProposalStatusContextResolver(
-      personMemoryStore,
-      messageStore,
-    ),
-    contextSourceAdmission: memoryCueRuntime.contextSourceAdmission,
-    memoryCuePromptService: memoryCueRuntime.promptService,
-    profileCueOpportunitySource: memoryCueRuntime.profileOpportunitySource,
-    eventCueOpportunitySource: memoryCueRuntime.eventOpportunitySource,
-    threadOverviewOpportunitySource: memoryCueRuntime.threadOverviewOpportunitySource,
-    profileRepository,
-    ...(writeOpportunityTerminalLedger ? { writeOpportunityTerminalLedger } : {}),
-    ...(writeOpportunityDeliveryStore ? { writeOpportunityDeliveryStore } : {}),
   });
 
   // F39: Message queue delivery
@@ -2922,6 +2721,13 @@ async function main(): Promise<void> {
       liveCompanionSessions,
       invocationTracker,
       deploymentWaitStartGuard,
+      worktreeNoticeStartGuard: new WorktreeNoticeStartGuard({
+        repoRoot,
+        quarantineUserId,
+        scriptRoot: runtimeEntrypointRoot,
+        messageStore,
+        getThread: async (id) => threadStore.get(id),
+      }),
       invocationRecordStore: invocationRecordStore as unknown as InvocationRecordStoreLike,
       router: router as unknown as RouterLike,
       socketManager,
@@ -3123,6 +2929,7 @@ async function main(): Promise<void> {
   };
   if (actionSuccessorLeaseStore && actionSubjectTruthResolver) {
     const { ActionSuccessorRecoverySweep } = await import('./domains/ball-custody/ActionSuccessorRecoverySweep.js');
+    await actionSuccessorLeaseStore.initializeRecovery();
     actionSuccessorRecovery = new ActionSuccessorRecoverySweep({
       tasks: taskStore,
       leaseStore: actionSuccessorLeaseStore,
@@ -3133,6 +2940,7 @@ async function main(): Promise<void> {
           carrier.userId,
           invocationKey,
         );
+        assertRecoveryCurrent();
         if (existing) {
           const recoveryStatus = classifyInvocationRecoveryStatus(existing.status);
           if (recoveryStatus === 'completed') {
@@ -3187,30 +2995,29 @@ async function main(): Promise<void> {
       recoverDispatches: () => actionSuccessorRecovery!.runDispatchesOnce(),
       reconcileDoneTasks: () => taskActionSuccessorLifecycle?.reconcileDoneTasks(taskStore),
     });
-    const runActionSuccessorRecovery = (): void => {
-      void runRecoveryCycle()
-        .then((stats) => {
-          if (!stats) return;
-          const [returnStats, dispatchStats, taskStats] = stats;
-          if (returnStats.scanned > 0) {
-            app.log.info({ ...returnStats }, 'F167 S.1-c ActionSuccessor return recovery sweep');
-          }
-          if (dispatchStats.scanned > 0) {
-            app.log.info({ ...dispatchStats }, 'F246 approved ActionSuccessor carrier recovery sweep');
-          }
-          if (taskStats && taskStats.attempted > 0) {
-            app.log.info({ ...taskStats }, 'F167 task ActionSuccessor completion recovery sweep');
-          }
-        })
-        .catch((err: unknown) => {
-          app.log.warn({ err }, 'F167 S.1-c ActionSuccessor return recovery sweep failed');
-        });
-    };
-    runActionSuccessorRecovery();
-    const actionSuccessorRecoveryTimer = setInterval(runActionSuccessorRecovery, 30_000);
-    actionSuccessorRecoveryTimer.unref();
-    app.addHook('onClose', async () => {
-      clearInterval(actionSuccessorRecoveryTimer);
+    taskRunnerV2.registerRecoveryLoop({
+      id: 'action-successor',
+      intervalMs: 30_000,
+      observe: observeRecoveryLoop,
+      runOnce: async (): Promise<Record<string, number>> => {
+        const stats = await runRecoveryCycle();
+        if (!stats) return { skipped: 1 };
+        const [returns, dispatches, tasks] = stats;
+        return {
+          returnsScanned: returns.scanned,
+          returnsDelivered: returns.delivered,
+          returnsPending: returns.pending,
+          returnsOverdue: returns.overdue,
+          dispatchesScanned: dispatches.scanned,
+          dispatchesDelivered: dispatches.delivered,
+          dispatchesPending: dispatches.pending,
+          dispatchesFailed: dispatches.failed,
+          tasksScanned: tasks?.scanned ?? 0,
+          tasksAttempted: tasks?.attempted ?? 0,
+          tasksCommitted: tasks?.committed ?? 0,
+          tasksErrored: tasks?.errored ?? 0,
+        };
+      },
     });
   }
   // F117 KD-21: a turn ended by restart or zombie reclaim never reached its route's commit, so its
@@ -3255,11 +3062,12 @@ async function main(): Promise<void> {
     childResponses: {
       listChildTurns: (executionId) => turnExecutionStore.listByParent(executionId),
       settle: (turn) =>
-        settleTurnResponse(turn, {
-          status: 'interrupted',
-          reason: 'zombie_record_detected',
-          endedAt: turn.endedAt ?? Date.now(),
-        }),
+        settleTurnResponse(
+          turn,
+          turn.status === 'running'
+            ? { status: 'interrupted', reason: 'zombie_record_detected', endedAt: Date.now() }
+            : responseOutcomeForEndedTurn(turn),
+        ),
     },
   });
   const invocationOwnerSocketManager = socketManager;
@@ -3269,18 +3077,15 @@ async function main(): Promise<void> {
     invocationTracker,
     invocationRecordStore,
     turnExecutionStore,
-    getProviderLifecycle: getCodexAppServerLifecycle,
     listStaleProcessingLeases: (now) => queueProcessor.listStaleProcessingLeases(now),
+    hasActiveQueueProducer: (threadId, userId, catId, executionId) =>
+      queueProcessor.hasActiveQueueProducer(threadId, userId, catId, executionId),
     reapStalePrestartReservations: (now) => queueProcessor.reapStalePrestartReservations(now),
-    ...('scanAll' in invocationRecordStore
-      ? {
-          listRunningRecords: async () =>
-            (await invocationRecordStore.scanAll()).filter((record) => record.status === 'running'),
-        }
-      : {}),
-    reconcileZombie: (zombie) =>
+    listRunningRecords: () => invocationRecordStore.listRunningForRecovery(),
+    reconcileZombie: (zombie, canConvergeQueue) =>
       reconcileZombies([zombie], {
         invocationRecordStore,
+        canConvergeQueue,
         taskProgressStore,
         ...(ballCustodyIngest ? { ballCustody: ballCustodyIngest } : {}),
         log: app.log,
@@ -3305,6 +3110,7 @@ async function main(): Promise<void> {
 
   // Register routes (socketManager injected, no circular import)
   const messagesOpts = {
+    turnExecutionStore,
     onStoredProjectMessage: async (
       message: import('./domains/cats/services/stores/ports/MessageStore.js').StoredMessage,
     ) => projectMessageProducer?.(message),
@@ -3321,66 +3127,7 @@ async function main(): Promise<void> {
     invocationQueue,
     sessionContinuationCoordinator,
     holdBallCancelDeps: { dynamicTaskStore, taskRunner: taskRunnerV2, messageStore, socketManager },
-    // F192 Phase G AC-G12 / F227 归一: magic word → Event Memory (single truth
-    // source) + a lightweight episode ref for F192's a2 projection.
-    onMagicWordDetected: (
-      hits: Array<{ word: string }>,
-      threadId: string,
-      catId: string | null,
-      messageId: string,
-      ownerUserId: string,
-      messageExcerpt?: string,
-    ) => {
-      for (const hit of hits) {
-        // 1) Write the full event FIRST. LL-048 / 砚砚: user-visible data — never
-        //    silently swallow. On failure, dead-letter for replay (最终不丢);
-        //    must not block message processing.
-        const record: EventMemoryRecord = {
-          type: hit.word,
-          trigger: 'human_brake',
-          cat: catId ?? 'unknown',
-          threadId,
-          messageId,
-          timestamp: Date.now(),
-          summary: messageExcerpt ?? hit.word,
-          cognitiveTransition: 'user_brake',
-          relatedHarness: null,
-          confidence: 'high',
-        };
-        let eventId: string;
-        try {
-          const marked = memoryServices.eventMemoryStore.markEvent(record, ownerUserId);
-          if (marked.suppressed) continue;
-          eventId = marked.event.eventId;
-        } catch (err) {
-          // P1-3 (砚砚): dead-letter so the event is recoverable, not lost.
-          try {
-            memoryServices.eventMemoryStore.appendDeadLetter(record, ownerUserId, String(err));
-          } catch (dlErr) {
-            app.log.error({ dlErr, threadId, word: hit.word }, '[F227] dead-letter append ALSO failed');
-          }
-          app.log.error(
-            { err, threadId, word: hit.word },
-            '[F227] Event Memory write failed — dead-lettered for replay',
-          );
-          continue; // no orphan episode ref without a backing event
-        }
-        // 2) Episode ref = projection convenience for F192 a2 (secondary, best-effort).
-        try {
-          appendMagicWordRefToEpisode(taskOutcomeStore, {
-            eventId,
-            word: hit.word,
-            threadId,
-            catId: catId ?? 'unknown',
-          });
-        } catch (err) {
-          app.log.error(
-            { err, threadId, eventId },
-            '[F227] episode magic_word_ref append failed (event already persisted)',
-          );
-        }
-      }
-    },
+    inputAdmissions,
   };
   await app.register(messagesRoutes, messagesOpts);
   await app.register((await import('./routes/cloud-return-read.js')).cloudReturnReadRoutes, {
@@ -3396,6 +3143,7 @@ async function main(): Promise<void> {
   // 候选进来、定性落空、presence=null，被终态回落误报成 done/error（R3 P1-1 / P1-2）。
   const activeExecutionService = createActiveExecutionService({
     invocationTracker,
+    cliExecutionOwnerService,
     recordStore: invocationRecordStore,
     responseStatus: responseStatusFromMessages(messageStore), // F117 KD-23: a terminal R is not processing
     turnExecutionStore,
@@ -3408,6 +3156,7 @@ async function main(): Promise<void> {
     controlReceipts: () => contentControlReceipts,
     threadStore,
     invocationQueue,
+    ordinaryTaskHandoffs,
     queueProcessor,
     invocationTracker,
     resolveCarrierCapability: (catId) => router.freshnessCarrierCapability(catId),
@@ -3422,6 +3171,17 @@ async function main(): Promise<void> {
     dynamicTaskStore, // F295: canonical managed-command execution read projection
     activeExecutionService, // F297 AC-D3: shared composition; project scan uses its live-candidate view
     cliExecutionOwnerService,
+    // F048 Phase C: prior-process executions belong to startup recovery until it finishes.
+    isStartupRecoveryComplete: () => registry.isStartupRecoveryComplete(),
+    // #1838: Stop proves a dead API's provider gone only through the kernel job it was linked to.
+    ...(process.platform === 'win32'
+      ? {
+          stopUnconfirmedProvider: (record: TurnExecutionRecord) =>
+            stopWithWindowsJobProof({ store: turnExecutionStore, record, dataDir: process.env.CAT_CAFE_DATA_DIR }),
+          findWindowsLiveOwner: (records: readonly TurnExecutionRecord[]) =>
+            findWindowsLiveOwner({ records, store: turnExecutionStore, dataDir: process.env.CAT_CAFE_DATA_DIR }),
+        }
+      : {}),
   });
   await app.register(invocationsRoutes, {
     invocationRecordStore,
@@ -3433,7 +3193,7 @@ async function main(): Promise<void> {
     threadStore,
     invocationQueue,
     queueProcessor,
-    indexBuilder: memoryServices.indexBuilder,
+    recallIndex: (input) => (memoryProvider.hasProjectIndexWriter() ? threadRecallWriter(input) : undefined),
   });
   // F155: Frontend-facing guide actions (no MCP auth, uses userId header)
   if (threadStore) {
@@ -3449,7 +3209,30 @@ async function main(): Promise<void> {
     | import('./domains/collaborative-content/asset-canon/member-service.js').MemberCanonService
     | undefined;
   await app.register(catsRoutes, {
+    readOpeningIdentity: profileMemory.readOpeningIdentity,
+    ...(redis ? { connectionCheckRedis: redis } : {}),
+    resolvePluginMcpView: () => pluginRuntime.supervisor.resolveMemberMcpView(),
+    isAgentProviderRegistered: (provider) => {
+      const ref = parsePluginAgentRef(provider);
+      return !!ref && sessionImplementations.has(ref);
+    },
     memberAssets: () => memberCanonService,
+    agentRoleRead: (...args) => agentRoleRead(...args),
+    agentRoleWrite: (...args) => agentRoleWrite(...args),
+    nativeRuntimeDiscovery: (...args) => readLegacyNativeRuntimes(...args),
+    agentAccessDetection: (...args) => readAgentAccessDetection(...args),
+    readDshAdapterDesktop: (...args) => readDshAdapterDesktop(...args),
+    dshDesktopOnboardingOwned: (command) => dshDesktopOnboardingOwned(command),
+    readAdapterModelCatalog: (...args) => pluginRuntime.agentAdaptersV2.modelCatalog(...args),
+    readDshConnectionGeneration: () => readDshConnectionGeneration(),
+    runDshConnectionDiagnostic: createDshConnectionDiagnostic((...args) =>
+      pluginRuntime.agentAdaptersV2.openDiagnostic(...args),
+    ),
+    runtimeCatalog: {
+      modelCatalogGeneration: (kind, cwd) => runtimeModelCatalog.modelCatalogGeneration(kind, cwd),
+      discoverModelCatalog: (target) => runtimeModelCatalog.discoverModelCatalog(target),
+    },
+    addressedPlugins: () => router.addressedPlugins,
     resolveContextCapacitySnapshot: (catId) => router.contextCapacitySnapshot(catId),
     resolveCarrierCapability: (catId) => router.freshnessCarrierCapability(catId),
   });
@@ -3469,15 +3252,17 @@ async function main(): Promise<void> {
       return reply.code(403).send({ error: 'Diagnostics disabled' });
     }
     const pools: Record<string, unknown> = {};
-    for (const [variantId, pool] of acpPoolRegistry) {
-      pools[variantId] = pool.getMetrics();
+    for (const [variantId, member] of configuredAcpMembers) {
+      const metrics = member.getMetrics();
+      if (metrics.liveProcessCount) pools[variantId] = metrics;
     }
-    return { pools, poolCount: acpPoolRegistry.size };
+    return { pools, poolCount: Object.keys(pools).length };
   });
 
   await app.register(quotaRoutes, {
     ...(routingContextRuntime ? { routingQuotaObserver: routingContextRuntime.quotaSignalAdapter } : {}),
     routingOwnerId: privateUserId,
+    codexQuotaAccess: () => pluginRuntime.agentAdaptersV2,
   });
   // F128: Daily token usage aggregation
   // F300: the cat's own coordinates, from the same source the UI reads.
@@ -3513,9 +3298,7 @@ async function main(): Promise<void> {
   {
     const { UnavailableTipEventSink, RedisTipEventSink } = await import('./routes/tip-telemetry.js');
     const tipSink = redis ? new RedisTipEventSink(redis) : new UnavailableTipEventSink();
-    const { CapabilityTipsUsageAdapter } = await import(
-      './infrastructure/harness-eval/capability-tips/capability-tips-usage-adapter.js'
-    );
+    const { CapabilityTipsUsageAdapter } = await import('./routes/capability-tips-usage-adapter.js');
     const tipUsage = redis ? new CapabilityTipsUsageAdapter(redis) : undefined;
     await app.register(tipTelemetryRoutes, {
       sink: tipSink,
@@ -3523,84 +3306,49 @@ async function main(): Promise<void> {
     });
   }
   // F200 Phase B: Recall metrics API
-  const recallOwnerMessageSources = {
-    tasteSources: {
-      ownerUserId: privateUserId,
-      repository: tasteRepository,
-      lifecycle: tasteMemoryLifecycleStore,
-      sourceReaders: { proposalStore: tasteProposalStore, threadStore, messageStore },
-    },
-    eventSources: { store: memoryServices.eventMemoryStore, sourceReaders: eventMemorySourceReaders },
-  };
   await app.register(recallMetricsRoutes, {
-    evidenceDb: memoryServices.store.getDb(),
+    lifecycleProvider: { ownerUserId: privateUserId, provider: memoryProvider },
+    trajectoryProvider: { ownerUserId: privateUserId, provider: memoryProvider },
+    metricsProvider: memoryProvider,
+    recallThreadEvents: { provider: memoryProvider },
+    readAnchors: memoryProvider.readRecallAnchors.bind(memoryProvider),
+    refreshAnchors: memoryProvider.refreshRecallAnchors.bind(memoryProvider),
     messageStore,
     threadStore,
-    ...(personMemoryStore ? { personMemoryStore } : {}),
-    cueSourceReader: memoryCueRuntime.sourceReader,
-    profileMemoryStore: profileMemoryLifecycleStore,
-    ...recallOwnerMessageSources,
   });
   const { memoryCueInvocationReadRoutes } = await import('./routes/memory-cue-invocation-read.js');
+  const { memoryMatterRoutes } = await import('./routes/memory-matter-routes.js');
+  await app.register(memoryMatterRoutes, { provider: matterRouteProvider });
+  const readInvocationCues = memoryProvider.readInvocationCues.bind(memoryProvider);
   await app.register(memoryCueInvocationReadRoutes, {
-    evidenceDb: memoryServices.store.getDb(),
+    readMatterReceipt,
+    readInvocationCues,
     threadStore,
     invocationRecordStore,
     turnExecutionStore,
   });
   const { memoryCueSourceSummaryRoutes } = await import('./routes/memory-cue-source-summary.js');
-  await app.register(memoryCueSourceSummaryRoutes, { evidenceDb: memoryServices.store.getDb() });
-  const { tasteObservatoryRoutes } = await import('./routes/taste-observatory.js');
-  await app.register(tasteObservatoryRoutes, {
-    evidenceDb: memoryServices.store.getDb(),
-    tasteRepository,
-    privateOwnerUserId: privateUserId,
-    invocationRecordStore,
-    turnExecutionStore,
-    threadStore,
-    lifecycleStore: tasteMemoryLifecycleStore,
-  });
-  const { TasteObservatoryReader } = await import('./domains/memory/taste/TasteObservatoryReader.js');
-  const tasteBrowseStatistics = new TasteObservatoryReader(
-    memoryServices.store.getDb(),
-    tasteRepository,
-    privateUserId,
-    invocationRecordStore,
-    turnExecutionStore,
-    threadStore,
-    tasteMemoryLifecycleStore,
-  );
-  const { tasteBrowseRoutes } = await import('./routes/taste-browse.js');
-  await app.register(tasteBrowseRoutes, {
-    ownerUserId: privateUserId,
-    tasteRepository,
-    proposalStore: tasteProposalStore,
-    lifecycleStore: tasteMemoryLifecycleStore,
-    lifecycleService: tasteMemoryLifecycleService,
-    threadStore,
-    messageStore,
-    readObservatory: (owner, includePrivate) =>
-      tasteBrowseStatistics.read(owner, { includePrivate, includeDimensionHints: true }),
-  });
-  await app.register(personMemoryOwnerReadRoutes, {
-    ownerUserId: privateUserId,
-    store: personMemoryStore,
-    messageStore,
-    threadStore,
-  });
+  await app.register(memoryCueSourceSummaryRoutes, { provider: memoryProvider });
+  const { tastePluginBrowserRoutes } = await import('./routes/memory/taste-browser-plugin-routes.js');
+  const { createTasteBrowseProvider } = await import('./domains/plugin/host-surface/memory/taste-browse-provider.js');
+  const tasteBrowse = createTasteBrowseProvider(memoryProvider);
+  await app.register(tastePluginBrowserRoutes, { ownerUserId: privateUserId, provider: memoryProvider });
+  await app.register(peopleOwnerPluginRoutes, { ownerUserId: privateUserId, provider: memoryProvider });
   await app.register(entityMemoryOwnerRoutes, {
     ownerUserId: privateUserId,
-    store: entityMemoryLifecycleStore,
-    lifecycle: entityMemoryLifecycleService,
-    proposalStore: entityProposalStore,
+    provider: memoryProvider,
+    ownerActionProvider: memoryProvider,
+    proposalStore: entityProposalReads,
     sourceReaders: entityMemorySourceReaders,
   });
+  const { readProfileProposalsByTarget, registerProfileProposalPluginDecisions } = await import(
+    './routes/memory/profile-proposal-plugin-routes.js'
+  );
   await app.register(profileMemoryOwnerRoutes, {
-    evidenceDb: memoryServices.store.getDb(),
     ownerUserId: privateUserId,
-    store: profileMemoryLifecycleStore,
-    lifecycle: profileMemoryLifecycleService,
-    proposalStore: profileUpdateProposalStore,
+    store: profileMemory,
+    ownerActionProvider: memoryProvider,
+    readProposals: readProfileProposalsByTarget(memoryProvider),
     sourceReaders: profileMemorySourceReaders,
   });
   // F153 Phase E: Hub embedded observability routes
@@ -3613,817 +3361,11 @@ async function main(): Promise<void> {
     checkReadiness,
     groundingSampleStore: getGroundingSampleStore(),
   });
-  // F192 Phase E-hub: harness eval verdict lifecycle surface.
-  // F192 OQ-21: late-bound holder for the persisted Queue delivery port — eval-hub routes
-  // register before invokeTrigger is created (line ~2600). Manual trigger route
-  // resolves the live trigger at request time via this holder, so the provider
-  // returns null until index.ts wires it after invokeTrigger construction.
-  const invokeTriggerHolder: {
-    current:
-      | import('./domains/cats/services/agents/invocation/PersistedQueueDelivery.js').PersistedQueueDeliveryPort
-      | null;
-    get():
-      | import('./domains/cats/services/agents/invocation/PersistedQueueDelivery.js').PersistedQueueDeliveryPort
-      | null;
-  } = {
-    current: null,
-    get() {
-      return this.current;
-    },
-  };
-
-  const { evalHubRoutes } = await import('./routes/eval-hub.js');
-  const { evalVerdictLifecycleRoutes } = await import('./routes/eval-verdict-lifecycle.js');
-
-  const evalHarnessFeedbackRoot = resolve(repoRoot, 'docs', 'harness-feedback');
-  const reevalClosureEventLog = redis
-    ? new (await import('./infrastructure/harness-eval/reeval-closure-event-log.js')).RedisReevalClosureEventLog(redis)
-    : undefined;
-  // F278: one durable disposition ledger shared by every projection and writer.
-  // Without Redis, the routes remain visible but fail closed with 503 instead
-  // of acknowledging non-durable review state.
-  const pawFeelDispositionEventLog = redis ? new RedisPawFeelDispositionEventLog(redis) : undefined;
-  const pawFeelReconciliationCoverageStore = redis ? new RedisPawFeelReconciliationCoverageStore(redis) : undefined;
-  const pawFeelDutyConfigStore = redis ? new RedisPawFeelDutyConfigStore(redis) : undefined;
-  const pawFeelDutyNoticeWatermarkStore = redis ? new RedisPawFeelDutyNoticeWatermarkStore(redis) : undefined;
-  const pawFeelBundleSnapshotSigner = redis ? await loadOrCreatePawFeelBundleSnapshotSigner(redis) : undefined;
-  const pawFeelLegacyCensusCursorSigner = redis
-    ? await loadOrCreateLegacyPawFeelBlockerCensusCursorSigner(redis)
-    : undefined;
-  const pawFeelInboxAuditCursorSigner = redis ? await loadOrCreatePawFeelInboxAuditCursorSigner(redis) : undefined;
-  const pawFeelFixResolver = new PawFeelFixEvidenceResolver({ leaseStore: actionSuccessorLeaseStore, taskStore });
-  const pawFeelSourceVerifier = new PawFeelDirectRepairSourceVerifier({
-    ownerUserId: privateUserId,
-    messageStore,
-    classifyTool: defaultPawFeelSourceToolClassifier,
-  });
-  // F313 D7: the first concrete route is exact and owner-backed. F287 rereads
-  // the immutable operator authorization, its append-only outcome event, and Git
-  // load truth; Task/F167 remains executable custody only.
-  const memoryCuePawFeelDirectRepairRoute = MEMORY_CUE_PAW_FEEL_PROVIDER_ROUTE;
-  const memoryCuePawFeelDirectRepairProvider = new MemoryCuePawFeelDirectRepairOwnerProvider({
-    messageStore,
-    episodeStore: memoryCueEpisodeStore,
-    ownerUserId: privateUserId,
-    loadedAtMs: PROCESS_START_AT,
-    gitTruth: createMemoryCuePawFeelGitTruth({ repoRoot, loadedRevision: runtimeDeploymentRevision }),
-  });
-  const taskWorkflowPawFeelDirectRepairRoute = TASK_WORKFLOW_PAW_FEEL_PROVIDER_ROUTE;
-  const taskWorkflowPawFeelDirectRepairProvider = new TaskWorkflowPawFeelDirectRepairOwnerProvider({
-    messageStore,
-    taskStore,
-    threadStore,
-    ownerUserId: privateUserId,
-    gitTruth: createTaskWorkflowPawFeelGitTruth({ repoRoot, loadedRevision: runtimeDeploymentRevision }),
-  });
-  const pawFeelDirectRepairFederation = new PawFeelDirectRepairFederation([
-    {
-      route: memoryCuePawFeelDirectRepairRoute,
-      provider: memoryCuePawFeelDirectRepairProvider,
-    },
-    {
-      route: taskWorkflowPawFeelDirectRepairRoute,
-      provider: taskWorkflowPawFeelDirectRepairProvider,
-    },
-  ]);
-  const pawFeelDirectRepairBindingVerifier = new PawFeelDirectRepairBindingVerifier({
-    sourceVerifier: pawFeelSourceVerifier,
-    federation: pawFeelDirectRepairFederation,
-  });
-  const pawFeelSourceCaseActionResolver = reevalClosureEventLog
-    ? new PawFeelSourceCaseActionResolver({
-        harnessFeedbackRoot: evalHarnessFeedbackRoot,
-        eventLog: reevalClosureEventLog,
-        sourceVerifier: pawFeelSourceVerifier,
-      })
-    : undefined;
-  const pawFeelDirectRepairResolver =
-    pawFeelFixResolver && pawFeelSourceCaseActionResolver
-      ? new PawFeelDirectRepairResolver({
-          sourceVerifier: pawFeelSourceVerifier,
-          federation: pawFeelDirectRepairFederation,
-          custodyResolver: pawFeelFixResolver,
-          approvalContinuationResolver: pawFeelSourceCaseActionResolver,
-        })
-      : undefined;
-  const pawFeelDirectRepairOutcomeResolver = pawFeelFixResolver
-    ? new PawFeelDirectRepairOutcomeResolver({
-        bindingVerifier: pawFeelDirectRepairBindingVerifier,
-        terminalResolver: {
-          resolve: (projection, binding) => pawFeelFixResolver.resolveTerminal(projection, binding),
-        },
-      })
-    : undefined;
-  const pawFeelFollowUpResolver = new PawFeelContinuingResponsibilityResolver({
-    ...(pawFeelFixResolver
-      ? { repairProgressResolver: { resolve: (projection) => pawFeelFixResolver.resolveProgress(projection) } }
-      : {}),
-    directRepairBindingResolver: pawFeelDirectRepairBindingVerifier,
-    ...(pawFeelSourceCaseActionResolver ? { sourceCaseResolver: pawFeelSourceCaseActionResolver } : {}),
-  });
-  const pawFeelResumeConditionResolver = new PawFeelCanonicalResumeConditionResolver(taskStore);
-  const pawFeelDispositionReadModel =
-    pawFeelDispositionEventLog && pawFeelReconciliationCoverageStore && pawFeelBundleSnapshotSigner
-      ? new PawFeelDispositionReadModel({
-          eventLog: pawFeelDispositionEventLog,
-          messageStore,
-          coverageStore: pawFeelReconciliationCoverageStore,
-          bundleSnapshotSigner: pawFeelBundleSnapshotSigner,
-          proposalStatusResolver: {
-            isPending: async (proposalId) => (await proposalStore.get(proposalId))?.status === 'pending',
-          },
-          ...(pawFeelFixResolver ? { repairBindingResolver: pawFeelFixResolver } : {}),
-          followUpResolver: pawFeelFollowUpResolver,
-          semanticDegraded: () => memoryServices.embeddingService?.isReady() !== true,
-        })
-      : undefined;
-  const pawFeelDispositionService = pawFeelDispositionEventLog
-    ? new PawFeelDispositionService({
-        eventLog: pawFeelDispositionEventLog,
-        ...(pawFeelFixResolver ? { fixResolver: pawFeelFixResolver } : {}),
-        ...(pawFeelDirectRepairResolver ? { directRepairResolver: pawFeelDirectRepairResolver } : {}),
-        ...(pawFeelDirectRepairOutcomeResolver ? { repairOutcomeResolver: pawFeelDirectRepairOutcomeResolver } : {}),
-        resumeConditionResolver: pawFeelResumeConditionResolver,
-        ...(pawFeelDispositionReadModel ? { bundleMembershipResolver: pawFeelDispositionReadModel } : {}),
-      })
-    : undefined;
-  const pawFeelInboxAuditScanService =
-    pawFeelDispositionEventLog && pawFeelDispositionReadModel && pawFeelInboxAuditCursorSigner
-      ? new PawFeelInboxAuditScanService({
-          eventLog: pawFeelDispositionEventLog,
-          readModel: pawFeelDispositionReadModel,
-          signer: pawFeelInboxAuditCursorSigner,
-        })
-      : undefined;
-  const pawFeelBlockerReconciler = pawFeelDispositionService
-    ? new PawFeelBlockerReconciler({ service: pawFeelDispositionService })
-    : undefined;
-  const pawFeelLegacyCensusService =
-    pawFeelDispositionService && pawFeelLegacyCensusCursorSigner
-      ? new LegacyPawFeelBlockerCensusService({
-          service: pawFeelDispositionService,
-          signer: pawFeelLegacyCensusCursorSigner,
-        })
-      : undefined;
-  const pawFeelCaptureService = pawFeelDispositionService
-    ? new PawFeelCaptureService({ messageStore, dispositionService: pawFeelDispositionService })
-    : undefined;
-  const pawFeelCaptureIntentSidecar = pawFeelDispositionService
-    ? new PawFeelCaptureIntentSidecar({ dispositionService: pawFeelDispositionService })
-    : undefined;
-  const pawFeelDutyReceiptService =
-    pawFeelDutyNoticeWatermarkStore && pawFeelDispositionReadModel
-      ? new PawFeelDutyReceiptService({
-          watermarkStore: pawFeelDutyNoticeWatermarkStore,
-          readResponsibilities: (signalIds) => pawFeelDispositionReadModel.readResponsibilities(signalIds),
-          updateReceipt: async (messageId, rich) => {
-            const updated = await messageStore.updateExtra(messageId, { rich });
-            if (!updated) throw new Error(`paw-feel duty notice ${messageId} is unavailable for receipt update`);
-          },
-        })
-      : undefined;
-  if (pawFeelCaptureIntentSidecar && pawFeelDispositionService) {
-    const previousAppendListener = appendListener;
-    appendListener = (message) => {
-      previousAppendListener?.(message);
-      void captureAppendedPawFeelMessage(message, pawFeelCaptureIntentSidecar, pawFeelDispositionService).catch(
-        (error) => {
-          app.log.error(
-            {
-              err: error,
-              sourceMessageId: message.id,
-              turnInvocationId: message.extra?.stream?.turnInvocationId,
-            },
-            '[F278] paw-feel post-persist capture failed',
-          );
-        },
-      );
-    };
-  }
-  const pawFeelDispositionReconciler =
-    pawFeelDispositionService && pawFeelReconciliationCoverageStore
-      ? new PawFeelDispositionReconciler({
-          messageStore,
-          coverageStore: pawFeelReconciliationCoverageStore,
-          dispositionService: pawFeelDispositionService,
-        })
-      : undefined;
-  const { createA2aGeneratorAdapter } = await import(
-    './infrastructure/harness-eval/publish-verdict/a2a-generator-adapter.js'
-  );
-  const { createTaskOutcomeGeneratorAdapter } = await import(
-    './infrastructure/harness-eval/publish-verdict/task-outcome-generator-adapter.js'
-  );
-  const { createSopGeneratorAdapter } = await import(
-    './infrastructure/harness-eval/publish-verdict/sop-generator-adapter.js'
-  );
-
-  // F192 Phase G: Task Outcome Episode store (SQLite). Constructed BEFORE the
-  // verdictGenerators map because the F245 friction provider's CancelAdapter reads
-  // it (listSignalsInWindow) — construction-ordering, F245 PR1b Decision 4.
-  const { TaskOutcomeEpisodeStore } = await import('./infrastructure/harness-eval/task-outcome/task-outcome-store.js');
-  const taskOutcomeDbPath = process.env.TASK_OUTCOME_DB ?? resolve(repoRoot, 'task-outcome-episodes.sqlite');
-  const taskOutcomeStore = new TaskOutcomeEpisodeStore(taskOutcomeDbPath);
-
-  // F192 Phase H 收尾 PR-2 (砚砚 R1 P1 + Q5): capability-wakeup generator wires a real
-  // CapabilityWakeupTrialProviderImpl with all 4 required ports (sessionStore /
-  // transcriptReader / toolEventLog / skillLoadEventLog). Constructor fail-closed —
-  // if Redis-backed ports are unavailable (no Redis client), skip cw wire entirely
-  // (eval-cat-invocation domain instructions filtering will degrade gracefully:
-  // cw cats see base instructions without publish section, handler returns 501).
-  const { createQcGeneratorAdapter } = await import(
-    './infrastructure/harness-eval/publish-verdict/qc-generator-adapter.js'
-  );
-  const verdictGenerators: Partial<Record<EvalDomainId, ReturnType<typeof createA2aGeneratorAdapter>>> = {
-    'eval:a2a': createA2aGeneratorAdapter(),
-    'eval:external-case-closure': createA2aGeneratorAdapter(),
-    'eval:sop': createSopGeneratorAdapter(),
-    'eval:task-outcome': createTaskOutcomeGeneratorAdapter(),
-    'eval:qc': createQcGeneratorAdapter(),
-  };
-  let designGateEpisodeSourceProvider:
-    | import('./infrastructure/harness-eval/design-gate/design-gate-episode-source-provider.js').DesignGateEpisodeSourceProviderImpl
-    | undefined;
-  {
-    const { createDesignGateGeneratorAdapter } = await import(
-      './infrastructure/harness-eval/publish-verdict/design-gate-generator-adapter.js'
-    );
-    const { DesignGateEpisodeSourceProviderImpl } = await import(
-      './infrastructure/harness-eval/design-gate/design-gate-episode-source-provider.js'
-    );
-    const { GitDesignGateTruth } = await import('./infrastructure/harness-eval/design-gate/design-gate-git-truth.js');
-    designGateEpisodeSourceProvider = new DesignGateEpisodeSourceProviderImpl({
-      repoRoot,
-      reviewMessageReader: messageStore,
-      gitTruth: new GitDesignGateTruth(repoRoot),
-    });
-    verdictGenerators['eval:design-gate'] = createDesignGateGeneratorAdapter(designGateEpisodeSourceProvider);
-  }
-  {
-    const [
-      { createTrajectoryInspectorGeneratorAdapter },
-      { TrajectoryInspectorSourceProviderImpl },
-      { GitTrajectoryInspectorArtifactTruth, RepoTrajectoryInspectorEvidenceSource },
-      { resolveCanonicalInvocationTrajectory },
-    ] = await Promise.all([
-      import('./infrastructure/harness-eval/trajectory-inspector/trajectory-inspector-generator-adapter.js'),
-      import('./infrastructure/harness-eval/trajectory-inspector/trajectory-inspector-source-provider.js'),
-      import('./infrastructure/harness-eval/trajectory-inspector/trajectory-inspector-repo-evidence-source.js'),
-      import('./domains/cats/services/session/CanonicalInvocationTrajectoryResolver.js'),
-    ]);
-    const trajectoryInspectorProvider = new TrajectoryInspectorSourceProviderImpl({
-      threadStore,
-      sessionChainStore,
-      transcriptReader,
-      externalEvidenceSource: new RepoTrajectoryInspectorEvidenceSource({
-        harnessFeedbackRoot: evalHarnessFeedbackRoot,
-        artifactTruth: new GitTrajectoryInspectorArtifactTruth(repoRoot),
-      }),
-      candidateLocator: async ({ invocationId, ownerUserId }) => {
-        const execution = await turnExecutionStore.get(invocationId);
-        return execution && execution.userId === ownerUserId
-          ? { threadId: execution.threadId, catId: execution.catId }
-          : undefined;
-      },
-      canonicalResolver: (input) =>
-        resolveCanonicalInvocationTrajectory(input, {
-          invocationRecordStore,
-          turnExecutionStore,
-          sessionChainStore,
-          threadStore,
-          readInvocationEvents: async (sessions, invocationId, signal) => {
-            const owned = sessions.filter((session) => session.userId === input.userId);
-            if (input.invocationEventsBySession) {
-              return new Map(
-                owned.map((session) => [
-                  session.id,
-                  (input.invocationEventsBySession?.get(session.id) ?? []).filter(
-                    (event) => event.invocationId === invocationId,
-                  ),
-                ]),
-              );
-            }
-            return transcriptReader.readInvocationEventsForSessions(owned, invocationId, signal);
-          },
-        }),
-    });
-    verdictGenerators['eval:trajectory-inspector'] =
-      createTrajectoryInspectorGeneratorAdapter(trajectoryInspectorProvider);
-  }
-  {
-    const { createFreshnessGeneratorAdapter } = await import(
-      './infrastructure/harness-eval/publish-verdict/freshness-generator-adapter.js'
-    );
-    const { FreshnessReplayProviderImpl } = await import(
-      './infrastructure/harness-eval/freshness/freshness-replay-provider.js'
-    );
-    verdictGenerators['eval:freshness'] = createFreshnessGeneratorAdapter(
-      new FreshnessReplayProviderImpl({
-        fixtureRoot: resolve(repoRoot, 'docs', 'harness-feedback', 'fixtures', 'f254'),
-        queueLifecycleSource: invocationQueue,
-        ...(freshnessEventLog ? { attentionEventLog: freshnessEventLog } : {}),
-      }),
-    );
-  }
-  if (toolEventLog && skillLoadEventLog) {
-    const { createCapabilityWakeupGeneratorAdapter } = await import(
-      './infrastructure/harness-eval/publish-verdict/capability-wakeup-generator-adapter.js'
-    );
-    const { CapabilityWakeupTrialProviderImpl } = await import(
-      './infrastructure/harness-eval/capability-wakeup/capability-wakeup-trial-provider-impl.js'
-    );
-    const [{ createCapabilityWakeupRuntimeSessionEnumerator }, { projectInvocationPromptInput }] = await Promise.all([
-      import('./infrastructure/harness-eval/capability-wakeup/capability-wakeup-session-enumerator.js'),
-      import('./domains/cats/services/session/InvocationPromptInputProjector.js'),
-    ]);
-    const cwProvider = new CapabilityWakeupTrialProviderImpl({
-      sessionStore: sessionChainStore,
-      transcriptReader,
-      promptReader: {
-        read: async ({ threadId, catId, userId, invocationId }) => {
-          const projection = await projectInvocationPromptInput(
-            { messageStore, turnExecutionStore },
-            { threadId, catId },
-            invocationId,
-            userId,
-          );
-          if (projection.status !== 'available') {
-            if (projection.reason === 'prompt_message_ids_unavailable') {
-              return {
-                status: 'historical_unavailable' as const,
-                reason: projection.reason,
-              };
-            }
-            return {
-              status: 'rejected' as const,
-              reason: projection.reason,
-            };
-          }
-          const prompt = projection.messages.find(
-            (message) => message.status === 'available' && message.author === 'user',
-          );
-          if (prompt?.status === 'available') {
-            return {
-              status: 'available' as const,
-              sourceMessageId: prompt.messageId,
-              content: prompt.excerpt,
-            };
-          }
-          const first = projection.messages[0];
-          return {
-            status: 'rejected' as const,
-            reason: first && first.status !== 'available' ? first.status : 'non_user_prompt',
-          };
-        },
-      },
-      toolEventLog,
-      skillLoadEventLog,
-      sessionEnumerator: createCapabilityWakeupRuntimeSessionEnumerator({
-        runtimeSessionStore,
-        getFamilyForCat: (catId) => catRegistry.tryGet(catId)?.config.breedId,
-      }),
-    });
-    verdictGenerators['eval:capability-wakeup'] = createCapabilityWakeupGeneratorAdapter(cwProvider);
-  }
-
-  // F192 publish_verdict eval:memory wire-up — wires MemoryMetricsProvider
-  // backed by RecallMetricsComputer + computeLibraryHealth against live
-  // evidenceDb + markerQueue. Constructor is cheap (pure ctor), so unconditional.
-  if (memoryServices.markerQueue) {
-    const { createMemoryGeneratorAdapter } = await import(
-      './infrastructure/harness-eval/publish-verdict/memory-generator-adapter.js'
-    );
-    const { MemoryMetricsProviderImpl } = await import(
-      './infrastructure/harness-eval/memory/memory-metrics-provider-impl.js'
-    );
-    const memProvider = new MemoryMetricsProviderImpl({
-      evidenceDb: memoryServices.store.getDb(),
-      markersProvider: memoryServices.markerQueue,
-      repoRoot,
-      docsRoot,
-    });
-    verdictGenerators['eval:memory'] = createMemoryGeneratorAdapter(memProvider);
-  }
-
-  // F245 Phase C PR1b — friction live sink. Composes the 4 read-only channel
-  // adapters (paw-feel / cancel / user-feedback / eval-domain) over live stores.
-  // Pure ctor (cheap), so unconditional; embeddingService optional (clusterer
-  // fail-opens to rule-only + degraded when absent/not-ready). KD-4: zero writeback.
-  {
-    const { createFrictionGeneratorAdapter } = await import(
-      './infrastructure/harness-eval/publish-verdict/friction-generator-adapter.js'
-    );
-    const { FrictionMetricsProviderImpl } = await import(
-      './infrastructure/harness-eval/friction/friction-metrics-provider-impl.js'
-    );
-    const { createFrictionRepairTargetResolver } = await import(
-      './infrastructure/harness-eval/friction/friction-repair-target-resolver.js'
-    );
-    const frictionProvider = new FrictionMetricsProviderImpl({
-      messageStore,
-      taskOutcomeStore,
-      frustrationIssueStore,
-      harnessFeedbackRoot: resolve(repoRoot, 'docs', 'harness-feedback'),
-      ...(memoryServices.embeddingService ? { embeddingService: memoryServices.embeddingService } : {}),
-    });
-    verdictGenerators['eval:friction'] = createFrictionGeneratorAdapter(
-      frictionProvider,
-      createFrictionRepairTargetResolver({ threadStore, backlogStore, logger: app.log }),
-    );
-  }
-
-  // F236 Track-2 — anchor-first eval domain. Pure ctor (no store deps), unconditional.
-  // Provider wraps in-memory getAnchorTelemetryRollup(); generator writes rollup bundle.
-  {
-    const { createAnchorTelemetryGeneratorAdapter } = await import(
-      './infrastructure/harness-eval/publish-verdict/anchor-telemetry-generator-adapter.js'
-    );
-    const { AnchorTelemetryProviderImpl } = await import(
-      './infrastructure/harness-eval/anchor-first/anchor-telemetry-provider-impl.js'
-    );
-    const anchorProvider = new AnchorTelemetryProviderImpl();
-    verdictGenerators['eval:anchor-first'] = createAnchorTelemetryGeneratorAdapter(anchorProvider);
-  }
-
-  // F192 Phase H AC-H4: real GitPublisher (git worktree + gh) + per-domain generators
-  const { createGitWorktreePublisher } = await import(
-    './infrastructure/harness-eval/publish-verdict/git-worktree-publisher.js'
-  );
-  const verdictRepoFullName =
-    process.env.CAT_CAFE_VERDICT_REPO_FULL_NAME ??
-    process.env.CAT_CAFE_REPO_FULL_NAME ??
-    deploymentDefaults.repositoryFullName;
-  const harnessGitPublisher = createGitWorktreePublisher({
-    repoRoot,
-    expectedRepoFullName: verdictRepoFullName,
-  });
-  const capabilityEvolutionMeasurementGitPublisher = createGitWorktreePublisher({
-    repoRoot,
-    expectedRepoFullName: verdictRepoFullName,
-    stageScope: 'capability-evolution-measurement',
-  });
-
-  await app.register(evalHubRoutes, {
-    harnessFeedbackRoot: evalHarnessFeedbackRoot,
-    threadStore,
-    redis: redisClient ?? undefined,
-    invokeTriggerProvider: invokeTriggerHolder,
-    gitPublisher: harnessGitPublisher,
-    verdictGenerators,
-    // 砚砚 R4 P1 + cloud R4 P1: register CallbackAuthRegistry for MCP route auth.
-    callbackRegistry: registry,
-    // 砚砚 R9 P1: shared-MCP (Antigravity) agent-key publish path needs this.
-    agentKeyRegistry,
-    lifecycleEventLog: reevalClosureEventLog,
-    taskOutcomeDbPath,
-    eventMemoryDbPath: memoryServices.eventMemoryDbPath,
-  });
-  const { createEvalReleaseTruthResolver } = await import(
-    './infrastructure/harness-eval/eval-release-truth-resolver.js'
-  );
-  const evalReleaseTruth = createEvalReleaseTruthResolver({ repoRoot: findMonorepoRoot(process.cwd()) });
-  await app.register(evalVerdictLifecycleRoutes, {
-    harnessFeedbackRoot: evalHarnessFeedbackRoot,
-    eventLog: reevalClosureEventLog,
-    redis: redisClient ?? undefined,
-    callbackRegistry: registry,
-    agentKeyRegistry,
-    releaseTruth: evalReleaseTruth,
-  });
-  let evolutionRoundDispatch:
-    | ((context: { programId: string }) => Promise<{ outcome: string; dedupeKey: string }>)
-    | undefined;
-  let evolutionObservationDispatch:
-    | ((input: {
-        programEventId: string;
-        previousConnectedOwnerSurfaces: number;
-        currentConnectedOwnerSurfaces: number;
-      }) => Promise<unknown>)
-    | undefined;
-  // The Program is composed before F266/F313. This holder keeps Phase 4 dormant now while allowing
-  // the later canonical owner composition to activate the existing service without reconstruction.
-  let evolutionChangeOwner: EvolutionChangeOwnerPort | undefined;
-  let evalRepairOutcomeService: EvalRepairOutcomeService | undefined;
-  registerMicroduckLocalOwnerRuntime({ repoRoot: findMonorepoRoot(process.cwd()) });
-  const evolutionProgramAdapterRegistry = new ProgramAdapterRegistry();
-  const microduckRuntimeAdapter = createMicroduckRuntimeAdapter({
-    proposalResolver: createMicroduckProposalResolver(reevalClosureEventLog),
-    approvalResolver: createMicroduckApprovalResolver(reevalClosureEventLog),
-  });
-  evolutionProgramAdapterRegistry.register(microduckRuntimeAdapter);
-  evolutionProgramAdapterRegistry.register(
-    createDuckCapabilityPublicAdapter({ repoRoot: findMonorepoRoot(process.cwd()) }),
-  );
-  const requestReviewRepoRoot = findMonorepoRoot(process.cwd());
-  const requestReviewOwnerPort = createRequestReviewOwnerPort({ repoRoot: requestReviewRepoRoot });
-  const harnessHistoryOwner = redis
-    ? new HarnessHistoryPublicationOwner({
-        store: new RedisHarnessHistoryPublicationStore(redis),
-        source: createHarnessHistoryGitSource({ repoRoot: requestReviewRepoRoot }),
-      })
-    : undefined;
-  const catCafeSkillsSource = await resolveCatCafeSkillsSource();
-  const requestReviewOwnerLedger = redis ? new RedisRequestReviewOwnerLedger(redis) : undefined;
-  const requestReviewVersionReader = createRequestReviewCurrentVersionReader(requestReviewOwnerPort);
-  const f266CaseActionResolver = reevalClosureEventLog
-    ? new EvalRepairCaseActionResolver(evalHarnessFeedbackRoot, reevalClosureEventLog)
-    : undefined;
-  const requestReviewLineage = f266CaseActionResolver
-    ? new RequestReviewLineageBindingResolver({
-        readBindings: async () => (await loadRequestReviewEvalRepairOwnerBinding(repoRoot)).lineageBindings,
-        resolveCaseAction: f266CaseActionResolver.resolve.bind(f266CaseActionResolver),
-        versionReader: requestReviewVersionReader,
-      })
-    : undefined;
-  const requestReviewUseReceipts = requestReviewOwnerLedger
-    ? new RequestReviewUseReceiptService({
-        ledger: requestReviewOwnerLedger,
-        messageStore,
-        invocationRegistry: registry,
-        versionAttestor: createRequestReviewVersionAttestor({
-          async resolveMount(invocationId) {
-            const invocation = await registry.peekRecord(invocationId);
-            if (!invocation) return null;
-            const clientId = catRegistry.tryGet(invocation.catId)?.config.clientId;
-            const mountPoint = clientId ? requestReviewMountPointForClient(clientId) : null;
-            if (!mountPoint) return null;
-            const thread = await threadStore.get(invocation.threadId);
-            const projectRoot = thread?.projectPath ?? requestReviewRepoRoot;
-            const mountRules = await readMountRules(projectRoot, requestReviewRepoRoot);
-            const target = buildSkillMountTargets(projectRoot, homedir(), mountRules).find(
-              (candidate) => candidate.id === mountPoint,
-            );
-            if (!target) return null;
-            return {
-              mountRoots: target.candidates,
-              expectedSkillsRoot: join(projectRoot, 'cat-cafe-skills'),
-              fallbackSkillsRoot: catCafeSkillsSource,
-            };
-          },
-        }),
-      })
-    : undefined;
-  const requestReviewOwnerReceipts =
-    requestReviewOwnerLedger && reevalClosureEventLog && requestReviewLineage
-      ? new RequestReviewOwnerReceiptService({
-          eventLog: reevalClosureEventLog,
-          ledger: requestReviewOwnerLedger,
-          lineageBindingResolver: requestReviewLineage,
-          versionVerifier: createRequestReviewCommitVersionVerifier(requestReviewOwnerPort),
-          releaseTruth: evalReleaseTruth,
-        })
-      : undefined;
-  const requestReviewOwnerFactAuthority =
-    reevalClosureEventLog && actionSuccessorLeaseStore && requestReviewLineage
-      ? new RequestReviewOwnerFactAuthority({
-          eventLog: reevalClosureEventLog,
-          taskStore,
-          leaseStore: actionSuccessorLeaseStore,
-          invocationRegistry: registry,
-          lineageBindingResolver: requestReviewLineage,
-        })
-      : undefined;
-  let requestReviewOwnerActions: ReturnType<typeof createRequestReviewOwnerActions> | undefined;
-  const requestReviewOwnerAdapter = createRequestReviewOwnerAdapter({
-    port: requestReviewOwnerPort,
-    ...(harnessHistoryOwner ? { historyReader: harnessHistoryOwner.read.bind(harnessHistoryOwner) } : {}),
-    ...(requestReviewOwnerLedger ? { ledger: requestReviewOwnerLedger } : {}),
-    resolveActions: () => requestReviewOwnerActions,
-  });
-  evolutionProgramAdapterRegistry.register(requestReviewOwnerAdapter);
-  const evolutionProgramService = redis
-    ? await (async () => {
-        const [
-          { EvolutionProgramService },
-          { RedisEvolutionProgramEventLog },
-          { ProgramJoinValidator },
-          { createProgramEvidenceProofResolver },
-          { createProgramEvaluationOwnerResolver },
-          { createFileMeasurementDecisionProofResolver },
-          { createGitCapabilityEvolutionMeasurementBindingResolver },
-          { createEvolutionOwnerSurfaceResolvers },
-          { createEvolutionProgramTriggerRegistrationProvider },
-          { resolveCanonicalInvocationTrajectory },
-        ] = await Promise.all([
-          import('./infrastructure/capability-evolution/program-service.js'),
-          import('./infrastructure/capability-evolution/program-event-log.js'),
-          import('./infrastructure/capability-evolution/program-join-validator.js'),
-          import('./infrastructure/capability-evolution/program-evidence-proof-resolver.js'),
-          import('./infrastructure/capability-evolution/program-evaluation-owner-resolver.js'),
-          import('./infrastructure/harness-eval/measurement/measurement-decision-proof-resolver.js'),
-          import(
-            './infrastructure/harness-eval/measurement/capability-evolution/capability-evolution-measurement-binding-resolver.js'
-          ),
-          import('./infrastructure/capability-evolution/program-owner-surface-resolvers.js'),
-          import('./infrastructure/capability-evolution/program-trigger-bridge.js'),
-          import('./domains/cats/services/session/CanonicalInvocationTrajectoryResolver.js'),
-        ]);
-        const decisionProofResolver = createFileMeasurementDecisionProofResolver({
-          repoRoot: findMonorepoRoot(process.cwd()),
-        });
-        const joinValidator = new ProgramJoinValidator({
-          trajectoryResolver: async ({ ownerUserId, invocationId }) => {
-            const result = await resolveCanonicalInvocationTrajectory(
-              { userId: ownerUserId, invocationId },
-              {
-                invocationRecordStore,
-                turnExecutionStore,
-                sessionChainStore,
-                threadStore,
-                readInvocationEvents: (sessions, targetInvocationId, signal) =>
-                  transcriptReader.readInvocationEventsForSessions(sessions, targetInvocationId, signal),
-              },
-            );
-            return result.status === 200
-              ? { status: 'resolved' as const, ...result.body }
-              : { status: 'missing' as const };
-          },
-          sourceResolvers: createEvolutionOwnerSurfaceResolvers({
-            pawFeelEventLog: pawFeelDispositionEventLog,
-            humanDispositionLedger: humanDispositionLedger ?? undefined,
-            messageStore,
-            threadStore,
-          }),
-          evidenceProofResolver: createProgramEvidenceProofResolver({
-            decisionProofResolver,
-          }),
-        });
-        const triggerRegistration = createEvolutionProgramTriggerRegistrationProvider({
-          harnessFeedbackRoot: evalHarnessFeedbackRoot,
-        });
-        return new EvolutionProgramService({
-          eventLog: new RedisEvolutionProgramEventLog(redis),
-          joinValidator,
-          // Phase 3 evaluation reads owner truth from the same canonical F267 decision proofs.
-          evaluationOwnerResolver: createProgramEvaluationOwnerResolver({ decisionProofResolver }),
-          measurementConstitutionResolver: createGitCapabilityEvolutionMeasurementBindingResolver({
-            repoRoot: findMonorepoRoot(process.cwd()),
-          }),
-          resolveChangeOwner: () => evolutionChangeOwner,
-          triggerRegistration: () => (evolutionObservationDispatch ? triggerRegistration() : undefined),
-          dispatchObservationTrigger: (input) => {
-            if (!evolutionObservationDispatch) {
-              throw new Error('F192 capability-evolution threshold dispatch is unavailable');
-            }
-            return evolutionObservationDispatch(input);
-          },
-          // A round opens only if F192 says it opened. The Program must never start one on its own
-          // authority, so an unwired dispatcher reports `unavailable` rather than pretending.
-          dispatchEvaluationTrigger: async (context: { programId: string }) => {
-            if (!evolutionRoundDispatch) return { outcome: 'unavailable', dedupeKey: '' };
-            return evolutionRoundDispatch(context);
-          },
-        });
-      })()
-    : undefined;
-  if (evolutionProgramService) {
-    registerMicroduckEvalRepairOwnerRuntime({
-      registration: evalRepairOwnerRuntimeRegistration,
-      ownerUserId: privateUserId,
-      programReader: evolutionProgramService,
-      invocationRegistry: registry,
-      adapter: microduckRuntimeAdapter,
-    });
-    registerF311E0EvalRepairOwnerRuntime({
-      registration: evalRepairOwnerRuntimeRegistration,
-      repoRoot: findMonorepoRoot(process.cwd()),
-      ownerUserId: privateUserId,
-      programReader: evolutionProgramService,
-      invocationRegistry: registry,
-      connectEvolutionOwner(owner) {
-        evolutionChangeOwner = owner;
-      },
-      connectOutcomeService(service) {
-        evalRepairOutcomeService = service;
-      },
-    });
-  }
-  const capabilityEvolutionMeasurementIssuer = evolutionProgramService
-    ? (
-        await import(
-          './infrastructure/harness-eval/measurement/capability-evolution/capability-evolution-measurement-issuer.js'
-        )
-      ).createCapabilityEvolutionMeasurementIssuer({
-        repoRoot,
-        programReader: evolutionProgramService,
-        gitPublisher: capabilityEvolutionMeasurementGitPublisher,
-      })
-    : undefined;
-  const evolutionProgramPreparationService =
-    redis && evolutionProgramService
-      ? new (
-          await import('./infrastructure/capability-evolution/program-preparation-service.js')
-        ).EvolutionProgramPreparationService({
-          projectProgram: (events) => evolutionProgramService.project(events),
-          eventLog: new (
-            await import('./infrastructure/capability-evolution/program-event-log.js')
-          ).RedisEvolutionProgramEventLog(redis),
-          dependencies: {
-            messageStore,
-            threadStore,
-            invocationReader: registry,
-            publishMessage: (message) => {
-              const invocationId = message.extra?.stream?.invocationId;
-              if (!message.catId || !invocationId || !socketManager) return;
-              socketManager.broadcastAgentMessage(
-                {
-                  type: 'text',
-                  catId: message.catId,
-                  content: message.content,
-                  origin: 'callback',
-                  messageId: message.id,
-                  invocationId,
-                  turnInvocationId: message.extra?.stream?.turnInvocationId ?? invocationId,
-                  extra: {
-                    isExplicitPost: true,
-                    ...(message.extra?.causal ? { causal: message.extra.causal } : {}),
-                  },
-                  ...(message.replyTo ? { replyTo: message.replyTo } : {}),
-                  timestamp: message.timestamp,
-                },
-                message.threadId,
-              );
-            },
-          },
-        })
-      : undefined;
-  await app.register(harnessHistoryRoutes, {
-    service:
-      harnessHistoryOwner && evolutionProgramService
-        ? new HarnessHistoryPublicationService({
-            owner: harnessHistoryOwner,
-            service: evolutionProgramService,
-            adapterRegistry: evolutionProgramAdapterRegistry,
-            dependencies: { threadStore, invocationReader: registry },
-          })
-        : undefined,
-    callbackRegistry: registry,
-    agentKeyRegistry,
-  });
-  await app.register(capabilityEvolutionProgramRoutes, {
-    service: evolutionProgramService,
-    preparationService: evolutionProgramPreparationService,
-    measurementIssuer: capabilityEvolutionMeasurementIssuer,
-    callbackRegistry: registry,
-    agentKeyRegistry,
-    adapterRegistry: evolutionProgramAdapterRegistry,
-    resolveOrigin: redis
-      ? (
-          await import('./infrastructure/capability-evolution/read-model/program-origin.js')
-        ).createEvolutionProgramOriginResolver({
-          eventLog: new (
-            await import('./infrastructure/capability-evolution/program-event-log.js')
-          ).RedisEvolutionProgramEventLog(redis),
-          threadStore,
-        })
-      : undefined,
-  });
-  if (evalReleaseTruth.loadedRuntimeHead) {
-    app.log.info(`[api] F266: release truth frozen at runtime HEAD ${evalReleaseTruth.loadedRuntimeHead}`);
-  } else {
-    app.log.warn('[api] F266: Git release truth unavailable; release-fact writes will fail closed');
-  }
-  await app.register(pawFeelDispositionRoutes, {
-    ...(pawFeelDispositionReadModel ? { readModel: pawFeelDispositionReadModel } : {}),
-    ...(pawFeelDispositionService ? { dispositionService: pawFeelDispositionService } : {}),
-    ...(pawFeelCaptureService ? { captureService: pawFeelCaptureService } : {}),
-    ...(pawFeelCaptureIntentSidecar ? { captureIntentSidecar: pawFeelCaptureIntentSidecar } : {}),
-    ...(pawFeelDutyConfigStore ? { dutyConfigStore: pawFeelDutyConfigStore } : {}),
-    ...(pawFeelDutyReceiptService ? { dutyReceiptService: pawFeelDutyReceiptService } : {}),
-    callbackRegistry: registry,
-    agentKeyRegistry,
-  });
-  await app.register(pawFeelInboxAuditScanRoutes, {
-    ...(pawFeelInboxAuditScanService ? { auditScanService: pawFeelInboxAuditScanService } : {}),
-    callbackRegistry: registry,
-    agentKeyRegistry,
-  });
-  await app.register(pawFeelLegacyCensusRoutes, {
-    ...(pawFeelLegacyCensusService ? { censusService: pawFeelLegacyCensusService } : {}),
-    callbackRegistry: registry,
-    agentKeyRegistry,
-  });
-  // AC-G13: Cancel burst detector (in-memory, per-process)
-  const { buildProposalRejectSignal } = await import(
-    './infrastructure/harness-eval/task-outcome/task-outcome-signal-builder.js'
-  );
-  const { appendMagicWordRefToEpisode, appendPrLifecycleEvidenceToEpisode } = await import(
-    './infrastructure/harness-eval/task-outcome/task-outcome-signal-wiring.js'
-  );
-  const { taskOutcomeRoutes } = await import('./routes/task-outcome.js');
-  await app.register(taskOutcomeRoutes, { store: taskOutcomeStore });
 
   // F153: Prompt X-Ray debug routes
   const { promptCaptureRoutes } = await import('./routes/prompt-captures.js');
   await app.register(promptCaptureRoutes);
 
-  // F075 Phase B+C: Game + Achievement stores
-  const { GameStore } = await import('./domains/leaderboard/game-store.js');
-  const { AchievementStore } = await import('./domains/leaderboard/achievement-store.js');
-  const gameStore = new GameStore();
-  const achievementStore = new AchievementStore();
-  await app.register(leaderboardRoutes, { messageStore, gameStore, achievementStore });
-  await app.register(leaderboardEventsRoutes, { gameStore, achievementStore });
   await app.register(bootcampRoutes, { threadStore });
   await app.register(firstRunQuestRoutes, { threadStore });
 
@@ -4434,7 +3376,7 @@ async function main(): Promise<void> {
   const conciergeThreadServiceShared = new ConciergeThreadService({
     threadStore,
     redis: redis ?? undefined,
-    conciergeConfigStore: conciergeConfigStoreShared,
+    companionSettings,
   });
   // F229 PR-A3b: relay + confirmation stores
   const { RedisConciergeRelayStore, MemoryConciergeRelayStore } = await import(
@@ -4448,14 +3390,40 @@ async function main(): Promise<void> {
     ? new RedisConciergeConfirmationStore(redis)
     : new MemoryConciergeConfirmationStore();
   // F229 Phase B: triage plan store — already created above for AgentRouter, reuse here
+  const { evidenceSearchResultSchema } = await import('@clowder-ai/plugin-memory-contract/search');
   await app.register(conciergeRoutes, {
+    supportsLiveCarrier,
     conciergeConfigStore: conciergeConfigStoreShared,
+    companionSettings,
     conciergeThreadService: conciergeThreadServiceShared,
     conciergeRelayStore,
     conciergeConfirmationStore,
     conciergeTriagePlanStore,
     conciergeInvestigationJobStore,
-    evidenceStore: memoryServices?.evidenceStore,
+    readInvestigationEvidence: async (query, userId) => {
+      if (!memoryProvider.isReady()) return [];
+      const result = await callMemoryOwner(
+        memoryProvider,
+        {
+          operation: 'search.evidence',
+          input: {
+            query,
+            options: {
+              limit: 10,
+              scope: 'all',
+              mode: 'hybrid',
+              depth: 'raw',
+              dimension: 'project',
+              includeExpansion: false,
+            },
+          },
+        },
+        evidenceSearchResultSchema,
+        userId,
+        { ownerAuthProvenance: 'strict' },
+      );
+      return result.results;
+    },
     messageStore,
     withLiveConfigChange: createLiveConfigChange({
       store: conciergeConfigStoreShared,
@@ -4466,6 +3434,150 @@ async function main(): Promise<void> {
       },
     }),
     isLiveConfigChangePending: (userId) => liveCompanionSessions.isChangingPreferences(userId),
+  });
+  const { watcherPanelMemberSupported } = await import('./domains/concierge/watcher/panel/watcher-panel-member.js');
+  const watcherMemberService = (catId: string) => router.getStrategyDeps().services[catId];
+  const watcherSingleCapability = (catId: string) =>
+    watcherMemberService(catId)?.watcherModes?.bounded
+      ? router.boundedWatcherSessionCapability(catId)
+      : ({ supported: false, reason: '此成员暂未启用支持有界守望的 Codex 插件' } as const);
+  await app.register((await import('./routes/watcher.js')).watcherRoutes, {
+    configStore: conciergeConfigStoreShared,
+    threadStore,
+    labelStore,
+    turnExecutionStore,
+    capability: watcherSingleCapability,
+    panelCapability: (catId) => watcherPanelMemberSupported(catId, watcherMemberService(catId)),
+    runtimeReady: () => watcherSupervisor?.isReady() ?? false,
+    controlChanged: (threadId) => watcherSupervisor?.controlChanged(threadId),
+  });
+  const { effectiveWatcherState, readWatcherPreferences } = await import(
+    './domains/concierge/watcher/watcher-controls.js'
+  );
+  const { readWatcherOutputFence } = await import('./domains/concierge/watcher/watcher-output-fence.js');
+  const watcherOutputFence = (userId: string, threadId: string, catId: string) =>
+    readWatcherOutputFence(
+      { configs: conciergeConfigStoreShared, threads: threadStore, labels: labelStore },
+      userId,
+      threadId,
+      catId,
+    );
+  const watcherMaySpeak = async (userId: string, threadId: string, catId: string) => {
+    const [preferences, thread] = await Promise.all([
+      readWatcherPreferences(conciergeConfigStoreShared, labelStore, userId),
+      threadStore.get(threadId),
+    ]);
+    return (
+      preferences.config.memberCatId === catId &&
+      !!thread &&
+      !thread.deletedAt &&
+      effectiveWatcherState(preferences.config, thread, preferences.quietLabels).maySpeak
+    );
+  };
+  await app.register((await import('./routes/watcher-callbacks.js')).watcherCallbackRoutes, {
+    registry,
+    executions: turnExecutionStore,
+    sessions: sessionChainStore,
+    messages: messageStore,
+    queue: invocationQueue,
+    maySpeak: watcherMaySpeak,
+    outputFence: watcherOutputFence,
+    panelNudge: (input) => watcherPanel.acceptNudge(input),
+    afterNudge: async (input) =>
+      watcherReceipts?.nudge({
+        ...input,
+        targetName:
+          catRegistry.tryGet(input.targetCatId)?.config.nickname ??
+          catRegistry.tryGet(input.targetCatId)?.config.displayName ??
+          input.targetCatId,
+      }),
+    publish: (message) => {
+      if (message.from?.kind === 'agent')
+        socketManager?.broadcastAgentMessage(
+          {
+            type: 'text',
+            catId: message.from.catId as CatId,
+            content: message.content,
+            origin: 'callback',
+            messageId: message.id,
+            invocationId: message.id,
+            extra: { ...message.extra, isExplicitPost: true },
+            timestamp: message.timestamp,
+          },
+          message.threadId,
+        );
+    },
+  });
+  // F335 panel: off until the owner turns it on in Settings; the ledger is durable (TTL=0).
+  const { InMemoryWatcherPanelLedger, RedisWatcherPanelLedger } = await import(
+    './domains/concierge/watcher/panel/watcher-panel-ledger.js'
+  );
+  const watcherPanelLedger = redis ? new RedisWatcherPanelLedger(redis) : new InMemoryWatcherPanelLedger();
+  const { WatcherPanelRunner } = await import('./domains/concierge/watcher/panel/watcher-panel-runner.js');
+  const watcherPanel = new WatcherPanelRunner({
+    readOpeningIdentity: profileMemory.readOpeningIdentity,
+    userId: privateUserId,
+    configs: conciergeConfigStoreShared,
+    labels: labelStore,
+    ledger: watcherPanelLedger,
+    registry,
+    executions: turnExecutionStore,
+    sessions: sessionChainStore,
+    messages: messageStore,
+    threads: threadStore,
+    transcript: transcriptWriter,
+    apiUrl: `http://127.0.0.1:${PORT}`,
+    service: watcherMemberService,
+    queue: invocationQueue,
+    publish: (stored) =>
+      socketManager?.broadcastToRoom(`thread:${stored.threadId}`, 'connector_message', {
+        threadId: stored.threadId,
+        message: {
+          id: stored.id,
+          from: stored.from,
+          type: 'connector',
+          content: stored.content,
+          source: stored.source,
+          timestamp: stored.timestamp,
+        },
+      }),
+    report: (error, threadId) =>
+      app.log.warn({ err: error, threadId }, 'Watcher panel round failed; ordinary work remains independent'),
+  });
+  await app.register((await import('./routes/watcher-panel.js')).watcherPanelRoutes, {
+    ledger: watcherPanelLedger,
+    turnExecutionStore,
+  });
+  // Always on: the settings switch (default: only threads the owner picks) decides what is watched.
+  const { WatcherSupervisor } = await import('./domains/concierge/watcher/WatcherSupervisor.js');
+  watcherSupervisor = new WatcherSupervisor({
+    panel: watcherPanel,
+    maySpeak: watcherMaySpeak,
+    userId: privateUserId,
+    configs: conciergeConfigStoreShared,
+    labels: labelStore,
+    registry,
+    executions: turnExecutionStore,
+    sessions: sessionChainStore,
+    messages: messageStore,
+    threads: threadStore,
+    transcript: transcriptWriter,
+    apiUrl: `http://127.0.0.1:${PORT}`,
+    service: (catId) => {
+      const service = watcherMemberService(catId);
+      return service?.watcherModes?.bounded ? service : undefined;
+    },
+    capability: watcherSingleCapability,
+    report: (error, threadId) =>
+      app.log.warn({ err: error, threadId }, 'Watcher invocation failed; ordinary work remains independent'),
+  });
+  app.addHook('onReady', async () => {
+    void watcherSupervisor!
+      .start()
+      .catch((error) => app.log.warn({ err: error }, 'Watcher startup failed; ordinary work remains independent'));
+  });
+  app.addHook('onClose', async () => {
+    await watcherSupervisor?.stop();
   });
   const { companionDecisionRoutes } = await import('./routes/companion-decision-routes.js');
   const { readIgnoredItemPreferences } = await import('./config/user-preferences-ignored-items.js');
@@ -4487,7 +3599,7 @@ async function main(): Promise<void> {
       socketManager?.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', { ownerUserId }),
   });
   let homeHub: import('./domains/concierge/live/host/home/home-hub-delivery.js').HomeHubDelivery | undefined;
-  const artifactWorkLineageHolder: import('./domains/video-studio/content-owner/global-artifact-work-lineage.js').GlobalArtifactWorkLineageResolverHolder =
+  const artifactWorkLineageHolder: import('./domains/content-owner/global-artifact-work-lineage.js').GlobalArtifactWorkLineageResolverHolder =
     {};
   const acceptedWorkspaceArtifactsHolder: import('./domains/collaborative-content/modification/accepted-workspace-artifacts.js').AcceptedWorkspaceArtifactReaderHolder =
     {};
@@ -4588,7 +3700,8 @@ async function main(): Promise<void> {
     }
     const { conciergeLiveRoutes } = await import('./routes/concierge-live.js');
     await app.register(conciergeLiveRoutes, {
-      configStore: conciergeConfigStoreShared,
+      supportsLiveCarrier,
+      companionSettings,
       ownerUserId: privateUserId,
       sessions: liveCompanionSessions,
       pageActionOwner,
@@ -4601,7 +3714,7 @@ async function main(): Promise<void> {
         approvals: { listSettled: (...args) => approvalProducerRegistry.listSettled(...args) },
         epochs: contextEpochStore,
       },
-      mcpDistDir: join(findMonorepoRoot(), 'packages/mcp-server/dist'),
+      mcpDistDir: join(runtimeEntrypointRoot, 'packages/mcp-server/dist'),
       // Keep native meeting exposure off until this package's Host/MCP/native lifecycle cut is verified together.
       meetingToolsEnabled: false,
       desktopRoot: join(findMonorepoRoot(), 'desktop/companion-live'),
@@ -4645,7 +3758,7 @@ async function main(): Promise<void> {
           service: pageActionOwner,
           messages: messageStore,
           threadService: conciergeThreadServiceShared,
-          mcpDistDir: join(findMonorepoRoot(), 'packages/mcp-server/dist'),
+          mcpDistDir: join(runtimeEntrypointRoot, 'packages/mcp-server/dist'),
           allowedDirectories: [join(resolveActiveProjectRoot(), 'docs')],
           apiUrl: `http://127.0.0.1:${PORT}`,
         });
@@ -4779,6 +3892,7 @@ async function main(): Promise<void> {
   const callbackAuthNotifier = new CallbackAuthSystemMessageNotifier({ messageStore, socketManager });
 
   const namedCatContentHolder: import('./routes/callback-content-editor-routes.js').NamedCatContentHolder = {};
+  const catCafeSkillsSource = await resolveCatCafeSkillsSource();
   const skillConsumptionReceipts = new SkillConsumptionReceiptService({
     skillSourceRoot: catCafeSkillsSource,
     auditLog: getEventAuditLog(),
@@ -4800,6 +3914,7 @@ async function main(): Promise<void> {
 
   const callbackOpts = {
     ordinaryTaskHandoffs,
+    taskRecovery: taskRecoveryReadModel,
     ...(routingContextRuntime ? { routingSelection: routingContextRuntime.selectionService } : {}),
     proposalProjectRoot: resolveActiveProjectRoot(),
     companionCollectiveAccountability: readCollectiveAttention,
@@ -4841,22 +3956,6 @@ async function main(): Promise<void> {
     agentKeyRegistry,
     cloudReturnBindingSigner,
     cloudReturnGrantStore,
-    admitDotAsk: async (input) => {
-      if (!dotAskService) throw new Error('dot_ask_unavailable');
-      return dotAskService.admit(input);
-    },
-    dotReplyTarget: (source) => dotAskService?.replyTarget(source) ?? Promise.resolve(false),
-    admitDotReturn: async (input: {
-      agentKeyId: string;
-      userId: string;
-      threadId: string;
-      sourceMessageId: string;
-      eventId: string;
-      content: string;
-    }) => {
-      if (!dotReturnService) throw new Error('dot_connection_unavailable');
-      return dotReturnService.admitReturn(input);
-    },
     messageStore,
     threadExecutionSituationSource,
     socketManager,
@@ -4865,42 +3964,23 @@ async function main(): Promise<void> {
     ownedWaitStatusReader,
     backlogStore,
     threadStore,
-    conciergeConfigStore: conciergeConfigStoreShared,
+    companionSettings,
     sessionChainStore,
     runtimeSessionStore,
     proposalStore,
     handoffProposalStore,
-    profileUpdateProposalStore,
+    profileProposalProvider: memoryProvider,
 
     namedCatContentHolder,
-    ...(personMemoryStore
-      ? {
-          personMemoryStore,
-          workspacePersonResolver,
-          ...(deferredPersonMemoryReceiptStore ? { deferredPersonMemoryReceiptStore } : {}),
-          ...(writeOpportunityDeliveryStore ? { writeOpportunityDeliveryStore } : {}),
-          ...(writeOpportunityTerminalLedger ? { writeOpportunityTerminalLedger } : {}),
-          ...(proactiveCandidateRegistryResolver ? { proactiveCandidateRegistryResolver } : {}),
-        }
-      : {}),
-    memoryCueDeps,
+    memoryCueProvider: memoryProvider,
+    matterRouteProvider,
     skillConsumptionDeps: {
       receipts: skillConsumptionReceipts,
-      ...(requestReviewUseReceipts ? { requestReviewReceipts: requestReviewUseReceipts } : {}),
     },
-    ...(requestReviewOwnerReceipts && requestReviewOwnerFactAuthority
-      ? {
-          requestReviewOwnerDeps: {
-            ownerUserId: privateUserId,
-            receipts: requestReviewOwnerReceipts,
-            factAuthority: requestReviewOwnerFactAuthority,
-            resolveOutcomeService: () => evalRepairOutcomeService,
-          },
-        }
-      : {}),
     approvalIngress,
-    profileRepository,
-    profileReadEvidenceDb: memoryServices.store.getDb(),
+    profileRelationshipKey,
+    profileMemory,
+    profileReadUsageProvider: memoryProvider,
     agentRegistry,
     router,
     invocationRecordStore,
@@ -4920,14 +4000,15 @@ async function main(): Promise<void> {
     ...(actionSuccessorAdmissionService ? { actionSuccessorAdmissionService } : {}),
     ...(actionSuccessorLeaseStore ? { actionSuccessorLeaseStore } : {}),
     ...(taskActionSuccessorOrphanRecovery ? { taskActionSuccessorOrphanRecovery } : {}),
-    indexBuilder: memoryServices.indexBuilder as
-      | { markThreadDirty(threadId: string): void; flushDirtyThreads?(): number | Promise<number> }
-      | undefined,
+    observeThreadIndex,
     messageSearchAnswerService,
     messageSearchService,
-    evidenceStore: memoryServices.evidenceStore,
-    markerQueue: memoryServices.markerQueue,
-    reflectionService: memoryServices.reflectionService,
+    peopleProposalProvider: {
+      provider: memoryProvider,
+      ownerDisplayName: (userId) => (userId === privateUserId ? getCoCreatorConfig().name || userId : userId),
+    },
+    documentSearch: memoryProvider,
+    reflectMemory: memoryProvider.reflect.bind(memoryProvider),
     limbRegistry,
     limbPairingStore,
     limbEmbodimentBindingStore,
@@ -4980,6 +4061,7 @@ async function main(): Promise<void> {
   // members (iCode), authenticated per invocation against the live registry.
   registerMemberMcpRoutes(app, {
     registry,
+    resolveMcpSchemaDelivery: (catId) => registeredSessionServices.get(catId)?.mcpSchemaDelivery,
     resolveMemberToolFamilies: ({ catId, sharedContext }) =>
       resolveMemberToolFamiliesForCat(
         sharedContext?.capabilityRoot ?? resolveActiveProjectRoot(),
@@ -5020,10 +4102,14 @@ async function main(): Promise<void> {
 
   await app.register(threadsRoutes, {
     threadStore,
+    archiveAvailable: async (userId) =>
+      userId === privateUserId &&
+      Boolean(threadStorageLifecycle) &&
+      (await storageGovernanceEnabled('conversation-lifecycle')),
+    ...(threadStorageLifecycle ? { threadStorageLifecycle, threadStorageLifecycleOwner: privateUserId } : {}),
     presenceSource: sidebarPresenceSource,
     messageStore,
     taskStore,
-    memoryStore,
     sessionChainStore,
     transcriptWriter,
     artifactWorkLineage: artifactWorkLineageHolder,
@@ -5039,9 +4125,7 @@ async function main(): Promise<void> {
     ...(readStateStore ? { readStateStore } : {}),
     guideSessionStore,
     labelStore,
-    indexBuilder: memoryServices.indexBuilder as
-      | { markThreadDirty(threadId: string): void; flushDirtyThreads?(): number | Promise<number> }
-      | undefined,
+    observeThreadIndex,
     conciergeThreadService: conciergeThreadServiceShared,
   });
   await app.register(routingPreviewRoutes, { threadStore, router });
@@ -5055,35 +4139,6 @@ async function main(): Promise<void> {
   await app.register(threadMemberStrategyRoutes, { threadStore }); // #921
   await app.register(threadMemberEffortRoutes, { threadStore }); // F262
   await app.register(threadMemberSpeedRoutes, { threadStore }); // F291
-  // F192: Shared callback — record proposal rejection as task outcome A2 signal.
-  // Covers both F128 (thread proposal) and F225 (session handoff proposal) rejections.
-  const onProposalReject = (input: {
-    proposalId: string;
-    proposalType: 'thread' | 'session_handoff';
-    catId: string;
-    threadId: string;
-    proposalTitle?: string;
-    rejectionReason?: string;
-  }) => {
-    try {
-      const record = buildProposalRejectSignal(input);
-      const episode =
-        taskOutcomeStore.getActiveEpisodeByAttribution({
-          attribution: 'unmanaged_not_applicable',
-          threadId: input.threadId,
-        }) ??
-        taskOutcomeStore.createEpisode({
-          trigger: 'cat_initiated',
-          threadId: input.threadId,
-          participants: input.catId ? [input.catId] : [],
-          attribution: 'unmanaged_not_applicable',
-        });
-      taskOutcomeStore.appendSignal(episode.episodeId, { category: 'a2', record });
-    } catch {
-      // Best-effort: eval signal recording must not break the rejection flow
-    }
-  };
-
   await app.register(proposalRoutes, {
     projectRoot: resolveActiveProjectRoot(),
     proposalStore,
@@ -5092,22 +4147,9 @@ async function main(): Promise<void> {
     socketManager,
     router,
     invocationQueue,
-    onProposalReject: (input) => onProposalReject({ ...input, proposalType: 'thread' }),
   });
-  // F231 Phase C: profile-update approve/reject (user-auth; locked critical section in service)
-  registerProfileUpdateDecisionRoutes(app, {
-    store: profileUpdateProposalStore,
-    lock: profileUpdateLock,
-    repository: profileRepository,
-    socketManager,
-    refreshProfileCollectionIndex:
-      memoryServices.catalog && memoryServices.collectionStores
-        ? (userId: string) =>
-            refreshCanonicalProfileIndex(memoryServices.collectionStores!, memoryServices.catalog!, {
-              dataDir: memoryServices.dataDir!,
-              userId,
-            })
-        : undefined,
+  registerProfileProposalPluginDecisions(app, memoryProvider, (userId, proposal) => {
+    socketManager?.emitToUser(userId, 'proposal_updated', proposal);
   });
   // F225: cat-initiated session handoff approve/reject (user-auth commit-point dispatcher)
   await app.register(sessionHandoffApproveRoutes, {
@@ -5117,7 +4159,6 @@ async function main(): Promise<void> {
     invocationQueue,
     queueProcessor,
     socketManager,
-    onProposalReject: (input) => onProposalReject({ ...input, proposalType: 'session_handoff' }),
   });
   // Shared generic binding index: plugin thread lookup, thread cats and the legacy connector path
   // must observe one truth while the legacy path still exists during cutover.
@@ -5169,11 +4210,24 @@ async function main(): Promise<void> {
       await deliveryThreadMeta(threadId),
     );
   const { DesktopWindowComponent } = await import('./domains/plugin/desktop-window-runtime/desktop-component.js');
+  const { companionContractHas } = await import('./domains/plugin/desktop-window-runtime/published-companion-v2.js');
   const { ElectronDesktopWindowExecutor } = await import(
     './domains/plugin/desktop-window-runtime/electron-executor.js'
   );
   const { CompanionHostBridge } = await import('./domains/concierge/live/CompanionHostBridge.js');
   const { CompanionAppAssistOwner } = await import('./domains/concierge/live/host/companion-app-assist-owner.js');
+  const { CompanionDeskOwner } = await import('./domains/concierge/live/host/companion-desk-owner.js');
+  const { createDeskAvatarReader } = await import('./domains/concierge/live/host/companion-desk-avatar.js');
+  const deskAvatarReader = createDeskAvatarReader(
+    createHostMediaPathResolver(
+      hostMediaPathRootsFromEnv(process.env, getDefaultConnectorMediaDir(process.env.CONNECTOR_MEDIA_DIR)),
+    ),
+  );
+  // F335 交付三：set once the suggestions integration exists (below). Desktops open only after the Host listens (resume
+  // waits for `hostListening`, a fresh start comes over HTTP), so a desk-capable window always gets its desk owner.
+  const suggestionDeskHolder: {
+    current?: import('./domains/suggestions/desk-delivery.js').SuggestionDesk;
+  } = {};
   const { CompanionWorkOverview } = await import('./domains/concierge/live/work/companion-work-overview.js');
   const { resolveCompanionWorkPublication } = await import(
     './domains/concierge/live/host/home/companion-work-publication.js'
@@ -5186,10 +4240,6 @@ async function main(): Promise<void> {
     desktopRoot: companionDesktopRoot,
     cacheRoot: join(resolveActiveProjectRoot(), '.cat-cafe', 'components', 'desktop-window'),
   });
-  const { DotConnectionService } = await import('./domains/cats/services/cloud-bridge/dot/DotConnectionService.js');
-  const { DotConnectionRuntime } = await import('./domains/cats/services/cloud-bridge/dot/DotConnectionRuntime.js');
-  let dotConnectionService: InstanceType<typeof DotConnectionService> | undefined;
-  let dotRoundTripVerified = async () => false;
   const preparedArtifactReader = new F232PreparedArtifactReader({
     messages: messageStore,
   });
@@ -5197,7 +4247,167 @@ async function main(): Promise<void> {
     {};
   const collectiveArtifactOwnerHolder: import('./domains/plugin/host-surface/collective-artifact-owner.js').CollectiveArtifactOwnerHolder =
     {};
+  const [codexV2, { createAgentAdapterRemoteTransportResolver }] = await Promise.all([
+    import('./config/native-accounts/codex-app-server-session.js'),
+    import('./domains/plugin/declared/agent-adapter/agent-adapter-remote-transport.js'),
+  ]);
+  const resolveCodexV2Transport = codexV2.createCodexAppServerTransport();
+  const cliRawArchiveDir = resolve(process.env.CLI_RAW_ARCHIVE_DIR ?? './data/cli-raw-archive');
+  const protectedNativeReadRoots = [
+    transcriptDataDir,
+    cliRawArchiveDir,
+    LOG_DIR_PATH,
+    resolve(process.env.AUDIT_LOG_DIR ?? './data/audit-logs'),
+    getDefaultUploadDir(process.env.UPLOAD_DIR),
+    resolve(process.env.EVIDENCE_DB ?? resolve(repoRoot, 'evidence.sqlite')),
+    memoryData.dataDir,
+  ].filter((path): path is string => Boolean(path && path !== ':memory:'));
+  const resolveRemoteAdapterTransport = createAgentAdapterRemoteTransportResolver({
+    resolveRoleBinding(roleId) {
+      const config = catRegistry.tryGet(roleId)?.config;
+      if (!config || !isCatAvailable(roleId)) return;
+      const acp =
+        config.carrier === 'acp'
+          ? getRegisteredAcpConfig(roleId, resolveActiveProjectRoot(), { persistMigrations: false })
+          : undefined;
+      return resolveRuntimeMemberSessionRef(config, sessionContractSettings.bindings.get(roleId), acp?.agentProvider);
+    },
+    resolveRoleEndpoint(roleId) {
+      const url = process.env[`CAT_${roleId.toUpperCase()}_A2A_URL`];
+      if (url) return { url };
+    },
+  });
+  const { memoryCurationProxyRoutes } = await import('./routes/memory/curation-routes.js');
+  const { ensureOwnerSystemThread, ownerSystemThreadId } = await import(
+    './domains/plugin/host-surface/conversation/owner-system-thread.js'
+  );
+  const operationsThreadId = ownerSystemThreadId(privateUserId, 'memory_ops');
+  await app.register(memoryCurationProxyRoutes, {
+    ownerUserId: privateUserId,
+    operationsThreadId,
+    provider: memoryProvider,
+  });
+  const { createScheduledCodexBackgroundProvider } = await import(
+    './domains/plugin/member-sessions/detached/scheduled-codex-background-provider.js'
+  );
+  const scheduledMemberProvider = createScheduledCodexBackgroundProvider({
+    projectRoot: resolveActiveProjectRoot(),
+    agents: agentRegistry,
+    executions: canonicalTurnExecutionStore,
+    auditThreadId: (ownerUserId) => ownerSystemThreadId(ownerUserId, 'memory_ops'),
+  });
+  const { preflightRoutingDispatch } = await import('./domains/routing-context/RoutingDispatchPreflightPort.js');
+  const eligible = createWorkspaceIndependentMemberEligibility({
+    agentRegistry,
+    getConfig: (catId) => catRegistry.tryGet(catId)?.config,
+  });
+  const operationsDelivery = createRoutedManagedMemberDelivery({
+    channel: 'operations',
+    idempotencyNamespace: 'deferred-person-memory:',
+    candidates: () =>
+      Object.entries(getRoster())
+        .filter(([, member]) => member.available)
+        .map(([catId, member]) => ({
+          catId,
+          roles: [...member.roles],
+          lead: member.lead,
+          scarce: dossierProfiles.get(catId)?.engagementPolicy?.quota === 'weekly_subscription_scarce',
+        })),
+    eligible,
+    async admitRoute(catId) {
+      if (!routingContextRuntime) return false;
+      const routing = await preflightRoutingDispatch(routingContextRuntime.dispatchPreflight, {
+        ownerId: privateUserId,
+        targetCatIds: [catId],
+      });
+      return routing.targets[0]?.disposition === 'allowed';
+    },
+  });
+  const managedMemberGrants = new Map([
+    [
+      MEMORY_PLUGIN_ID,
+      {
+        packageName: MEMORY_PACKAGE_NAME,
+        channels: new Map([['operations', operationsDelivery]]),
+        effects: new Set(['memberRuns', 'managedThreads', 'documentEncoder'] as const),
+      },
+    ],
+  ]);
   const pluginRuntime = cloudConversations.createRuntime({
+    protectedNativeReadRoots,
+    memberRuns: (pkg) => {
+      const { memberRuns: schedules } = admitDeclaredManagedMemberSchedules(pkg, managedMemberGrants);
+      return schedules.size > 0 ? { ...scheduledMemberProvider, schedules } : undefined;
+    },
+    managedThreads: (pkg) => {
+      const { schedules, scheduledMembers } = admitDeclaredManagedMemberSchedules(pkg, managedMemberGrants);
+      return schedules.size > 0
+        ? {
+            schedules,
+            scheduledMembers,
+            channels: new Map([
+              [
+                'operations',
+                {
+                  threadId: operationsThreadId,
+                  ensure: async () => {
+                    await ensureOwnerSystemThread(threadStore, privateUserId, 'memory_ops', '记忆整理');
+                  },
+                },
+              ],
+            ]),
+            authorizeOwnerEnsure: (channel, caller) =>
+              caller.catId === 'user' && caller.managedThreadChannel === channel,
+          }
+        : undefined;
+    },
+    documentEncoder: (pkg) => {
+      const { documentEncoder: schedules } = admitDeclaredManagedMemberSchedules(pkg, managedMemberGrants);
+      return schedules.size > 0
+        ? {
+            schedules,
+            getService: documentEmbeddingClient.getService,
+          }
+        : undefined;
+    },
+    lifecycleHooks,
+    onRichAttachmentPublished: (message) => {
+      if (socketManager) emitStoredMessageUpdated(socketManager, message.userId, message);
+    },
+    scheduleTimeZone: () => getCoCreatorConfig().timeZone ?? 'UTC',
+    resolveAgentAdapterV2Transport: (...args) =>
+      resolveCodexV2Transport(...args) ?? resolveRemoteAdapterTransport(...args),
+    agentSessionImplementations: sessionImplementations,
+    memory: {
+      provider: memoryProvider,
+      evidenceDbPath,
+      legacyPendingActionsPath: legacyPendingActions?.path,
+      legacyLibraryWritersRetired: true,
+      data: {
+        ...memoryData,
+        tasteProjectRoot,
+        tasteOwnerUserId: privateUserId,
+        diaryOwnerUserId: privateUserId,
+        globalKnowledge: {
+          ownerUserId: privateUserId,
+          skillsRoot: join(homedir(), '.claude', 'skills'),
+          memoryRoot: join(homedir(), '.claude', 'projects'),
+        },
+        tastePublisherName: `${deploymentDefaults.brand.name} Taste Publisher`,
+        projectIndex: {
+          homeProjectPath: resolveActiveProjectRoot(),
+          docsRoot,
+          displayName: `${deploymentDefaults.brand.displayName} Project`,
+          ownerUserId: privateUserId,
+          publishedRoot: publishedProjectRoot,
+          transcriptDataDir,
+        },
+      },
+      getSearchEmbedding: () =>
+        documentEmbeddingClient.getMode() === 'on' ? documentEmbeddingClient.getService() : undefined,
+      getRetainedSearchEmbedding: documentEmbeddingClient.getRetained,
+    },
+    ...(invocationRecordStore instanceof RedisInvocationRecordStore ? { invocationRecordStore } : {}),
     agentSessionProviders: (packages, configuration) =>
       declaredAgentSessionProviders({
         configuration,
@@ -5207,24 +4417,23 @@ async function main(): Promise<void> {
         registry: sessionImplementations,
         services: registeredSessionServices,
         createProvider: (declaration, { catId }) =>
-          createRefreshingAcpSessionProvider({
-            catId,
-            scope: acpPoolRegistry,
-            revision: () => sessionConfigurationRevision,
-            createService: () => {
+          createDeclaredAcpMember(
+            () => {
               const config = catRegistry.getAllConfigs()[catId];
               if (!config) throw new Error('Plugin ACP member unavailable');
-              return createAcpServiceForConfig({
+              return {
                 projectRoot: resolveActiveProjectRoot(),
-                profileId: catId,
                 config,
-                effectiveModel: getCatModel(catId),
+                model: getCatModel(catId),
                 acpConfig: declaration.acp,
-                poolRegistry: acpPoolRegistry,
-                log: app.log,
-              });
+              };
             },
-          }),
+            (member) => {
+              const previous = configuredAcpMembers.get(catId);
+              if (previous !== member) member.deferAcquireUntil(retireAcpMember(catId, previous));
+              configuredAcpMembers.set(catId, member);
+            },
+          ),
       }),
     collectiveArtifactOwner: collectiveArtifactOwnerHolder,
     collectiveMaterialSource: collectiveMaterialSourceHolder,
@@ -5234,18 +4443,15 @@ async function main(): Promise<void> {
       registerPostStart: (task) => taskRunnerV2.registerPostStart(task),
       unregister: (taskId) => taskRunnerV2.unregister(taskId),
     },
-    builtinRuntimes: new Map([
-      [
-        'official.chatgpt-dot',
-        new DotConnectionRuntime(
-          () => dotConnectionService,
-          () => dotRoundTripVerified(),
-        ),
-      ],
-    ]),
     projectRoot: pluginProjectRoot,
+    stateClient: pluginStateClient,
     capabilityProjectRoot: pluginCapabilityRoot,
     binaryProjectRoot: runtimeEntrypointRoot,
+    externalRequestLoopbackOrigin: `http://127.0.0.1:${PORT}`,
+    sharedPublicEndpoint: process.env.CAT_CAFE_REMOTE_PUBLIC_BASE_URL?.trim()
+      ? new URL('/mcp', process.env.CAT_CAFE_REMOTE_PUBLIC_BASE_URL).href
+      : '/mcp',
+    sharedAgentKeys: agentKeyRegistry,
     editorParentOrigin: new URL(resolveFrontendBaseUrl(process.env, app.log)).origin,
     desktopExecutor: {
       prepare: async () => {
@@ -5342,8 +4548,22 @@ async function main(): Promise<void> {
             },
           }
         : undefined;
+      const suggestionDesk = suggestionDeskHolder.current;
       return new CompanionHostBridge({
-        ...(companionContract === '0.1.0-beta.29'
+        supportsLiveCarrier,
+        ...(suggestionDesk
+          ? {
+              desk: new CompanionDeskOwner({
+                desk: suggestionDesk,
+                ownerUserId: privateUserId,
+                assertCurrent: assertWorkCurrent,
+                messages: messageStore,
+                readAvatar: deskAvatarReader,
+                openCard: (destination) => decisions.openDecision(destination),
+              }),
+            }
+          : {}),
+        ...(companionContractHas(companionContract, 'appAssist')
           ? {
               appAssist: new CompanionAppAssistOwner({
                 store: redis ? conciergeConfigStoreShared : undefined,
@@ -5372,6 +4592,7 @@ async function main(): Promise<void> {
     },
     messageStore,
     lifecyclePresentation: (threadId, catId) => deliveryPresentation(threadId, { kind: 'cat', id: catId }),
+    readMessageTargets,
     // P1.3: a v2 subscription's started names the message the invocation answers (origin, else A2A).
     lifecycleTriggerMessageId: async (invocationId) => {
       const record = await registry.getRecord(invocationId);
@@ -5383,14 +4604,18 @@ async function main(): Promise<void> {
     taskStore,
     ...(redis ? { redis } : {}),
     invokeTrigger: createPluginConversationDelivery({ messageStore, queue: invocationQueue, router }),
+    ...(rootMemberSessions ? { memberSessions: rootMemberSessions.forInstance } : {}),
     socketManager: { broadcastToRoom: (room, event, data) => socketManager?.broadcastToRoom(room, event, data) },
     threadStore,
     threadBindingStore: connectorBindingStore,
     threadOwnerUserId: privateUserId,
-    onTaskDataChanged: (task) => {
+    onTaskDataChanged: (task, reason) => {
       socketManager?.broadcastToRoom(`thread:${task.threadId}`, 'task_updated', task);
       if (task.userId)
-        socketManager?.emitToUser(task.userId, 'entrusted_work_projection_invalidated', { ownerUserId: task.userId });
+        socketManager?.emitToUser(task.userId, 'entrusted_work_projection_invalidated', {
+          ownerUserId: task.userId,
+          ...(reason ? { reason } : {}),
+        });
     },
     members: {
       listCats: () =>
@@ -5398,6 +4623,7 @@ async function main(): Promise<void> {
           catId: cat.id,
           displayName: cat.displayName,
           defaultModel: cat.defaultModel,
+          ...(cat.relationshipKey === undefined ? {} : { relationshipKey: cat.relationshipKey }),
           ...(cat.nickname === undefined ? {} : { nickname: cat.nickname }),
           ...(cat.variantLabel === undefined ? {} : { variantLabel: cat.variantLabel }),
           ...(cat.roleDescription === undefined ? {} : { roleDescription: cat.roleDescription }),
@@ -5405,12 +4631,69 @@ async function main(): Promise<void> {
         })),
       publicAvatar: (value) =>
         publicParticipantAvatar(value, {
-          avatars: join(findMonorepoRoot(), 'packages/web/public/avatars'),
+          avatars: join(runtimeEntrypointRoot, 'packages/web/public/avatars'),
           uploads: getDefaultUploadDir(process.env.UPLOAD_DIR),
         }),
       isCatAvailable,
     },
+    isolatedText: {
+      listMemberIds: () => Object.keys(catRegistry.getAllConfigs()).filter((catId) => isCatAvailable(catId)),
+      prepare: (catId) =>
+        isCatAvailable(catId) && agentRegistry.has(catId)
+          ? agentRegistry.get(catId).prepareIsolatedText?.()
+          : undefined,
+    },
     threadDeepLinkUrl: createThreadDeepLinkUrl(frontendBaseUrl),
+    worktreeRetention: createWorktreeRetentionFactory({
+      scriptRoot: runtimeEntrypointRoot,
+      repoRoots: worktreeRepos,
+      readOwnerState: readWorktreeOwnerState,
+      ...(worktreePolicy ? { policy: worktreePolicy, policyUserId: privateUserId } : {}),
+    }),
+    conversationStorage: createConversationStorageSourceReader({
+      ownerUserId: privateUserId,
+      threads: threadStore,
+      messages: messageStore,
+      sessions: sessionChainStore,
+      transcriptDir: transcriptDataDir,
+      transcriptQuarantineDir: transcriptTrash.quarantineRoot,
+      ...(threadStorageLifecycle ? { retainedTranscriptPath: threadStorageLifecycle.retainedTranscriptPath } : {}),
+      uploadDir: getDefaultUploadDir(process.env.UPLOAD_DIR),
+      connectorMediaDir: getDefaultConnectorMediaDir(process.env.CONNECTOR_MEDIA_DIR),
+      dataDir: process.env.CAT_CAFE_DATA_DIR ?? join(resolveActiveProjectRoot(), '.cat-cafe'),
+      ...(process.env.CAT_CAFE_DESKTOP_STARTUP_ID && process.env.CAT_CAFE_RUNTIME_ROOT
+        ? { installationDir: join(process.env.CAT_CAFE_RUNTIME_ROOT, 'desktop-dist') }
+        : {}),
+      workspaceRoot: resolveActiveProjectRoot(),
+      logDir: LOG_DIR_PATH,
+      nativeHomes: configuredNativeStorageHomes(),
+      nativeHistoryRoot: join(homedir(), 'native-history'),
+      databasePaths: [
+        process.env.EVIDENCE_DB ?? resolve(repoRoot, 'evidence.sqlite'),
+        process.env.GLOBAL_KNOWLEDGE_DB ??
+          join(
+            process.env.CAT_CAFE_DATA_DIR ?? join(resolveActiveProjectRoot(), '.cat-cafe'),
+            'global_knowledge.sqlite',
+          ),
+      ],
+      cliArchiveDir: resolve(process.env.CLI_RAW_ARCHIVE_DIR ?? './data/cli-raw-archive'),
+      tempDir: conversationStorageTempDir(),
+    }),
+    ...(threadStorageLifecycle ? { threadStorageLifecycle } : {}),
+    runtimeInfo: () => ({
+      version: runtimeDeploymentRevision ?? 'unknown',
+      platform: platform(),
+      architecture: arch(),
+      nodeVersion: process.versions.node,
+      projectRoot: resolveActiveProjectRoot(),
+      logDirectory: LOG_DIR_PATH,
+    }),
+    threadInvocationSource: {
+      invocations: invocationRecordStore,
+      turns: turnExecutionStore,
+      epochs: contextEpochStore,
+    },
+    threadArchiveSource: { dataDir: transcriptDataDir, sessions: sessionChainStore },
     threadProjections: {
       backlogStore,
       cats: {
@@ -5422,14 +4705,42 @@ async function main(): Promise<void> {
       },
     },
   });
+  storageGovernanceEnabled = async (capability) => {
+    const authority = await pluginRuntime.inventoryStore
+      .readCurrentAuthority('official.storage-governance')
+      .catch(() => undefined);
+    return Boolean(
+      authority?.instance.lifecycleState === 'installed' &&
+        authority.instance.activationState === 'enabled' &&
+        authority.instance.configReadiness === 'ready' &&
+        authority.packageRecord?.manifest?.contributions?.some(
+          (item) => item.type === 'webhook' && item.id === `storage-governance.${capability}`,
+        ),
+    );
+  };
+  if (pluginRuntime.sharedExtension) {
+    const { pluginSharedExtensionRoutes } = await import('./routes/plugin/plugin-shared-extension-routes.js');
+    await app.register(pluginSharedExtensionRoutes, { service: pluginRuntime.sharedExtension });
+  }
   trustedImagePathResolver = (hmrId) => pluginRuntime.mediaLedger.resolveTrustedBlobPath(hmrId);
   await app.register(mediaRoutes, { ledger: pluginRuntime.mediaLedger, ownerUserId: privateUserId });
   subscriptionDrainScheduler.attach(pluginRuntime.subscriptionDelivery);
   const { registerConciergeDesktopRoutes } = await import('./routes/concierge-desktop.js');
   registerConciergeDesktopRoutes(app, { ownerUserId: privateUserId, desktop: pluginRuntime.ownerDesktop });
   const { registerPluginRuntimeShutdown } = await import('./routes/plugin-runtime-shutdown.js');
-  registerPluginRuntimeShutdown(app, pluginRuntime);
-  const { OFFICIAL_BUNDLED_MANIFESTS } = await import('./domains/plugin/official-catalog.js');
+  const initialPluginController = new AbortController();
+  let waitForInitialPluginSetup = () => Promise.resolve();
+  registerPluginRuntimeShutdown(app, pluginRuntime, async () => {
+    initialPluginController.abort();
+    const results = await Promise.allSettled([
+      pluginRuntime.supervisor.stopAll('api_shutdown'),
+      waitForInitialPluginSetup(),
+    ]);
+    const failures = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
+    if (failures.length) throw new AggregateError(failures, 'Initial plugin shutdown failed');
+  });
+  const { OFFICIAL_BUNDLED_DEFAULTS, OFFICIAL_BUNDLED_LOCAL_ARCHIVE_MIGRATIONS, OFFICIAL_BUNDLED_MANIFESTS } =
+    await import('./domains/plugin/official-catalog.js');
   const { createHostOfficialPluginCatalog } = await import('./domains/plugin/manager/host-official-catalog.js');
   const { GitMarketplaceRepository } = await import(
     './domains/plugin/manager/marketplace/git-marketplace-repository.js'
@@ -5448,18 +4759,25 @@ async function main(): Promise<void> {
     validateCatalog: validMarketplacePackages,
     environment: process.env.PLUGIN_GIT_MARKETPLACE,
   });
-  const pluginManagerCatalog = createHostOfficialPluginCatalog();
+  const pluginManagerCatalog = createHostOfficialPluginCatalog(undefined, undefined, initialPluginController.signal);
+  // Read-only compatibility for images already published in historical gpt-dot messages.
+  // The dot plugin and its migration were retired on 2026-12-06; these files are only read.
+  const { DotLegacySourceReader, dotLegacySourcePaths } = await import(
+    './domains/plugin/migration/dot-legacy-source-reader.js'
+  );
+  const { FileDotLegacyMigrationAuditStore } = await import(
+    './domains/plugin/migration/dot-legacy-migration-audit-store.js'
+  );
+  const dotLegacySource = new DotLegacySourceReader(dotLegacySourcePaths(pluginProjectRoot));
+  const dotMigrationAudit = new FileDotLegacyMigrationAuditStore(
+    resolve(pluginHostRoot(pluginProjectRoot), PLUGIN_HOST_ENTRIES.dotMigrationAudit),
+  );
   const { FilesystemBuiltinPluginPackageMaterializer } = await import(
     './domains/plugin/manager/package-assets/builtin-package-materializer.js'
   );
-  const { DotPluginStateProjection } = await import(
-    './domains/cats/services/cloud-bridge/dot/DotPluginStateProjection.js'
-  );
   const pluginManagerRuntime = createPluginManagerRuntimeComposition({
-    additionalStateProjection: new DotPluginStateProjection(
-      () => dotConnectionService,
-      () => dotRoundTripVerified(),
-    ),
+    pluginOperationChanged: (pluginId) =>
+      socketManager?.emitToUser(privateUserId, 'plugin_operation_changed', { pluginId }),
     runtime: pluginRuntime,
     catalogProvider: pluginManagerCatalog,
     marketplaces: { sources: marketplaceSources, repository: marketplaceRepository },
@@ -5468,6 +4786,18 @@ async function main(): Promise<void> {
       await companionDesktopComponent.prepare();
     },
     catalogManifests: OFFICIAL_BUNDLED_MANIFESTS,
+    threads: threadStore,
+  });
+  router.addressedPlugins = pluginManagerRuntime.addressedTargets;
+  const { AddressedPluginQueueDelivery } = await import(
+    './domains/plugin/manager/addressing/addressed-plugin-queue-delivery.js'
+  );
+  queueProcessor.addressedDelivery = new AddressedPluginQueueDelivery({
+    targets: pluginManagerRuntime.addressedTargets,
+    manager: pluginManagerRuntime.manager,
+    queue: invocationQueue,
+    messageStore,
+    entitlements: pluginRuntime.mediaEntitlements,
   });
   const { InstalledPluginOperations, pluginOperationRoutes } = await import(
     './domains/plugin/operations/plugin-operation-routes.js'
@@ -5523,6 +4853,7 @@ async function main(): Promise<void> {
   );
   const { pluginNativeActionRoutes } = await import('./routes/plugin-native-action-routes.js');
   await app.register(pluginNativeActionRoutes, {
+    ...(rootMemberSessions ? { assertMemberSessionCurrent: rootMemberSessions.assertCallback } : {}),
     actions: pluginRuntime.supervisor.nativeActions,
     registry,
     threadStore,
@@ -5538,53 +4869,124 @@ async function main(): Promise<void> {
     apiBaseUrl: `http://127.0.0.1:${PORT}`,
     deploymentId: sharedMcpDeploymentId(`http://127.0.0.1:${PORT}`),
   });
-  const { prepareHostInitialPlugins } = await import('./domains/plugin/manager/initial-plugin-installation.js');
-  let initialPlugins: Awaited<ReturnType<typeof prepareHostInitialPlugins>> | undefined;
-  try {
-    initialPlugins = await prepareHostInitialPlugins({
-      runtime: pluginRuntime,
-      managerRuntime: pluginManagerRuntime,
-      catalog: pluginManagerCatalog,
-      onFailure: (pluginId, error) => app.log.warn({ pluginId, err: error }, '[api] Initial plugin setup pending'),
-    });
-  } catch (error) {
-    // Offline discovery must not prevent the Host from opening. The durable journal retries
-    // unfinished entries on restart; completed entries (including user uninstalls) stay completed.
-    app.log.warn({ err: error }, '[api] Initial plugin installation deferred until next startup');
-  }
-  // Released once app.listen resolves. A resumed desktop window's bridge calls
-  // app.inject; before Fastify has booted that breaks the remaining app.register
-  // calls (AVV_ERR_ROOT_PLG_BOOTED). Other plugins resume immediately.
+  // F333: one shared, thread-scoped browser instead of a Playwright process per cat session.
+  const { registerBrowserMcpRoutes } = await import('./routes/browser-mcp.js');
+  const { BrowserProcess } = await import('./domains/browser/BrowserProcess.js');
+  const sharedBrowser = new BrowserProcess();
+  app.addHook('onClose', async () => sharedBrowser.stop());
+  registerBrowserMcpRoutes(app, {
+    registry,
+    deploymentId: sharedMcpDeploymentId(`http://127.0.0.1:${PORT}`),
+    browser: sharedBrowser,
+  });
+  const { BUNDLED_AGENT_BINDINGS } = await import('./domains/plugin/bundled-plugin-definitions.js');
+  const { createInitialPluginWaiter, isBundledArchivePromotion, prepareHostInitialPlugins } = await import(
+    './domains/plugin/manager/initial-plugin-installation.js'
+  );
+  const { createInitialPluginSetup } = await import('./domains/plugin/manager/initial-plugin-setup.js');
+  // Discovery/downloads are optional startup work. Like desktop window
+  // recovery, they must wait for listening rather than hold HTTP readiness.
   let releaseHostListening = () => {};
   const hostListening = new Promise<void>((resolve) => {
     releaseHostListening = resolve;
   });
+  const priorityAgentBundledIds = new Set(BUNDLED_AGENT_BINDINGS.map(({ pluginId }) => pluginId));
+  let bundledAgentsSettled = false;
+  let resolveBundledAgents: (outcome: 'ready' | 'failed') => void = () => {};
+  const bundledAgentsReady = new Promise<'ready' | 'failed'>((resolve) => {
+    resolveBundledAgents = resolve;
+  });
+  const settleBundledAgents = (outcome: 'ready' | 'failed') => {
+    if (bundledAgentsSettled) return;
+    bundledAgentsSettled = true;
+    resolveBundledAgents(outcome);
+  };
+  const initialPluginSetup = createInitialPluginSetup({
+    signal: initialPluginController.signal,
+    async run(progress) {
+      try {
+        const prepared = await prepareHostInitialPlugins({
+          hostListening,
+          signal: initialPluginController.signal,
+          runtime: pluginRuntime,
+          managerRuntime: pluginManagerRuntime,
+          catalog: pluginManagerCatalog,
+          bundledDefaults: OFFICIAL_BUNDLED_DEFAULTS,
+          priorityBundledIds: priorityAgentBundledIds,
+          onPriorityBundledSettled: settleBundledAgents,
+          bundledLocalArchiveMigrations: OFFICIAL_BUNDLED_LOCAL_ARCHIVE_MIGRATIONS,
+          progress,
+          onFailure: (pluginId, error) => {
+            app.log.warn(
+              { pluginId, err: error },
+              '[api] Initial plugin setup pending. For proxy access, set NODE_USE_ENV_PROXY=1 and HTTPS_PROXY.',
+            );
+          },
+        });
+        await prepared.activate();
+      } finally {
+        if (!initialPluginController.signal.aborted) settleBundledAgents('failed');
+      }
+    },
+    onFailure: (error) => {
+      app.log.warn(
+        { err: error },
+        '[api] Initial plugin discovery failed. For proxy access, set NODE_USE_ENV_PROXY=1 and HTTPS_PROXY.',
+      );
+    },
+  });
+  waitForInitialPluginSetup = initialPluginSetup.waitForActive;
+  initialPluginSetup.retry();
   const { pluginManagerUploadRoutes, registerPluginManagerRoutes } = await import('./routes/plugin-manager-routes.js');
   const { registerPluginMarketplaceRoutes } = await import('./routes/plugin-marketplace-routes.js');
   const { registerAgentClientLibraryRoutes } = await import('./routes/agent-client-library-routes.js');
+  const { readAcpModelCatalog } = await import('./routes/runtime-catalog-probe.js');
+  const { createRuntimeModelCatalog } = await import('./domains/plugin/declared/agent-adapter/agent-model-catalog.js');
+  const runtimeModelCatalog = createRuntimeModelCatalog(pluginRuntime.agentAdaptersV2);
+  const { registerAgentAccessRoutes } = await import('./routes/agent-adapters/agent-access-routes.js');
+  const { createAgentRoleRead, createAgentRoleWrite } = await import('./routes/agent-adapters/member-role-routes.js');
+  const agentRoleRead = createAgentRoleRead();
+  const agentRoleWrite = createAgentRoleWrite(
+    pluginRuntime.inventoryStore,
+    { isDeclaredAgentProviderAvailable: (ref) => sessionImplementations.has(ref) },
+    (command) => dshDesktopOnboardingOwned(command),
+  );
+  const {
+    readLegacyNativeRuntimes,
+    readDetection: readAgentAccessDetection,
+    readDshAdapterDesktop,
+    dshDesktopOnboardingOwned,
+    readDshConnectionGeneration,
+  } = registerAgentAccessRoutes(app, {
+    // F-first-run: readiness settles as soon as priority bundled adapters
+    // finish activating, never blocked by deferred feature plugins or remote
+    // catalog downloads/retries.
+    initialPluginsStarting: () => !bundledAgentsSettled,
+    inventory: pluginRuntime.inventoryStore,
+    agentAdaptersV2: pluginRuntime.agentAdaptersV2,
+    waitForInitialPlugins: createInitialPluginWaiter(bundledAgentsReady),
+  });
   registerAgentClientLibraryRoutes(app, {
     inventory: pluginRuntime.inventoryStore,
     packages: pluginRuntime.packages,
     registry: sessionImplementations,
-    configuration: {
-      readConfig: async (instanceId, key) => {
-        const snapshot = await pluginRuntime.inventoryStore.snapshot();
-        const instance = snapshot.instances.find((instance) => instance.pluginInstanceId === instanceId);
-        if (!instance) return undefined;
-        return (await pluginManagerRuntime.configuration.readActionInput(instance.pluginId))[key];
-      },
-    },
+    configuration: pluginRuntime.configuration,
+    agentAdaptersV2: pluginRuntime.agentAdaptersV2,
+    probe: readAcpModelCatalog,
   });
   registerPluginMarketplaceRoutes(app, marketplaceSources);
   const { PluginManagerBindings } = await import('./domains/plugin/manager/plugin-manager-bindings.js');
   await app.register(async (managerApp) => {
     registerPluginManagerRoutes(managerApp, {
       manager: pluginManagerRuntime.manager,
+      initialSetup: initialPluginSetup,
+      addressedTargets: pluginManagerRuntime.addressedTargets,
       bindings: new PluginManagerBindings(connectorBindingStore, threadStore),
       contributions: pluginRuntime.supervisor,
       asset: pluginManagerRuntime.assets,
       documentation: pluginManagerRuntime.assets,
       callbackRegistry: registry,
+      threadStore,
     });
   });
   await app.register(pluginManagerUploadRoutes, { manager: pluginManagerRuntime.manager });
@@ -5593,6 +4995,7 @@ async function main(): Promise<void> {
   );
   const { registerCollaborativeContentRoutes } = await import('./routes/collaborative-content-routes.js');
   const { registerWorkspaceContentEditorRoutes } = await import('./routes/workspace-content-editor-routes.js');
+  const { registerWorkspaceContentPreviewRoutes } = await import('./routes/workspace-content-preview-routes.js');
   let projectCatGrants:
     | import('./domains/collaborative-content/workspace-review/project-message/cat-grants.js').ProjectMessageCatGrants
     | undefined;
@@ -5636,6 +5039,10 @@ async function main(): Promise<void> {
   namedCatContentHolder.current = collaborativeContent.namedCats;
   registerCollaborativeContentRoutes(app, { ...collaborativeContent, ownerUserId: privateUserId });
   registerWorkspaceContentEditorRoutes(app, { workspace: collaborativeContent.workspace, ownerUserId: privateUserId });
+  registerWorkspaceContentPreviewRoutes(app, {
+    workspace: collaborativeContent.workspacePreview,
+    ownerUserId: privateUserId,
+  });
   const { createWorkspaceContentReviewComposition } = await import(
     './domains/collaborative-content/workspace-review/composition.js'
   );
@@ -5650,165 +5057,29 @@ async function main(): Promise<void> {
     fileQuotes: { source: workspaceContentReviews.source, messages: messageStore, threads: threadStore },
     changed: (ownerUserId, reviewId) => socketManager?.emitToUser(ownerUserId, 'artifact_review_changed', { reviewId }),
   });
-  const { DotConnectionStore } = await import('./domains/cats/services/cloud-bridge/dot/DotConnectionStore.js');
-  const { ensureDotIdentity } = await import('./domains/cats/services/cloud-bridge/dot/dot-identity.js');
-  const { registerDotConnectionRoutes } = await import('./routes/chatgpt-dot-connection-routes.js');
-  const { createDotWebhookSender } = await import('./domains/cats/services/cloud-bridge/dot/dot-webhook.js');
-  const dotWebhookSender = createDotWebhookSender(process.env.CAT_CAFE_DOT_WEBHOOK_PROXY_URL);
-  dotConnectionService = new DotConnectionService({
-    sendWebhook: dotWebhookSender,
-    store: new DotConnectionStore(resolve(pluginHostRoot(pluginProjectRoot), PLUGIN_HOST_ENTRIES.dotConnection)),
-    keys: agentKeyRegistry,
-    ensureIdentity: async () => {
-      if (ensureDotIdentity(pluginProjectRoot)) {
-        await syncAgentRegistry(reconcileCatRegistry(pluginProjectRoot, new Set()));
-        await configEventBus.emitChangeAsync({
-          source: 'cat-config',
-          scope: 'domain',
-          changedKeys: ['gpt-dot'],
-          changeSetId: `dot-identity:${Date.now()}`,
-          timestamp: Date.now(),
-        });
-      }
-    },
-    authority: async () => {
-      const inventory = await pluginRuntime.inventoryStore.snapshot();
-      const instance = inventory.instances.find(
-        (candidate) => candidate.pluginId === 'official.chatgpt-dot' && candidate.lifecycleState === 'installed',
-      );
-      return instance ? { ownerUserId: privateUserId, pluginInstanceId: instance.pluginInstanceId } : null;
-    },
-  });
-  registerDotConnectionRoutes(app, {
-    connection: dotConnectionService,
-    publicBaseUrl: () => process.env.CAT_CAFE_REMOTE_PUBLIC_BASE_URL,
-  });
-  const { DotDispatchStore } = await import('./domains/cats/services/cloud-bridge/dot/DotDispatchStore.js');
-  const { DotEventsBridge } = await import('./domains/cats/services/cloud-bridge/dot/DotEventsBridge.js');
-  const { DotReturnService } = await import('./domains/cats/services/cloud-bridge/dot/DotReturnService.js');
-  const { DotImageService } = await import('./domains/cats/services/cloud-bridge/dot/DotImageService.js');
-  const dotDispatches = new DotDispatchStore(
-    resolve(pluginHostRoot(pluginProjectRoot), PLUGIN_HOST_ENTRIES.dotDispatches),
-  );
-  dotRoundTripVerified = async () => {
-    const state = await dotConnectionService?.current();
-    if (!state || state.testEventIds.length !== 2) return false;
-    const records = await Promise.all(state.testEventIds.map((id) => dotDispatches.read(id)));
-    return records.every(
-      (record) =>
-        record?.attemptId === state.attemptId &&
-        record.agentKeyId === state.agentKeyId &&
-        record.connectionTest &&
-        !!record.sourceReadAt &&
-        !!record.replyMessageId,
-    );
-  };
-  const dotEnabled = async () =>
-    (await pluginRuntime.inventoryStore.snapshot()).instances.some(
-      (instance) =>
-        instance.pluginId === 'official.chatgpt-dot' &&
-        instance.lifecycleState === 'installed' &&
-        instance.activationState === 'enabled',
-    );
-  const { DotAskService } = await import('./domains/cats/services/cloud-bridge/dot/DotAskService.js');
-  dotAskService = new DotAskService({
-    connection: dotConnectionService,
-    messages: messageStore,
-    threads: threadStore,
-    enabled: dotEnabled,
-    post: async (secret, payload) => {
-      const result = await app.inject({
-        method: 'POST',
-        url: '/api/callbacks/post-message',
-        headers: { 'x-agent-key-secret': secret },
-        payload,
-      });
-      const body = result.json() as { messageId?: string; kind?: string };
-      if (result.statusCode !== 200 || !body.messageId)
-        throw new Error(
-          body.kind === 'dot_ask_idempotency_conflict' || body.kind === 'dot_ask_delivery_pending'
-            ? body.kind
-            : 'dot_ask_not_persisted',
-        );
-      return body;
-    },
-  });
-  dotEventsBridge = new DotEventsBridge({
-    sendWebhook: dotWebhookSender,
-    connection: dotConnectionService,
-    dispatches: dotDispatches,
-    messageStore,
-    threadStore,
-    enabled: dotEnabled,
-  });
-  dotReturnService = new DotReturnService({
-    connection: dotConnectionService,
-    dispatches: dotDispatches,
-    messages: messageStore,
-    threads: threadStore,
-    enabled: dotEnabled,
-    postReply: async ({ secret, eventId, threadId, sourceMessageId, content }) => {
-      const result = await app.inject({
-        method: 'POST',
-        url: '/api/callbacks/post-message',
-        headers: { 'x-agent-key-secret': secret, 'x-cat-cafe-dot-event-id': eventId },
-        payload: { threadId, replyTo: sourceMessageId, content },
-      });
-      const body = result.json() as { messageId?: string };
-      if (result.statusCode !== 200 || !body.messageId) throw new Error('dot_reply_not_persisted');
-      return { messageId: body.messageId };
-    },
-  });
-  const dotImages = new DotImageService({
-    directory: resolve(pluginHostRoot(pluginProjectRoot), PLUGIN_HOST_ENTRIES.dotImages),
-    returns: dotReturnService,
-    connection: dotConnectionService,
-    dispatches: dotDispatches,
-    messages: messageStore,
-    threads: threadStore,
-    emit: ({ threadId, messageId, block }) => {
-      socketManager?.broadcastAgentMessage(
-        {
-          type: 'system_info',
-          catId: createCatId('gpt-dot'),
-          content: JSON.stringify({ type: 'rich_block', block, messageId }),
-          invocationId: messageId,
-          timestamp: Date.now(),
-        },
-        threadId,
-      );
-    },
-  });
-  const { registerDotMcpRoutes } = await import('./routes/chatgpt-dot-mcp-routes.js');
+  const { DotLegacyImageReader } = await import('./domains/plugin/migration/dot-legacy-image-reader.js');
+  const { pluginExternalRequestRoutes } = await import('./routes/plugin/plugin-external-request-routes.js');
   const { registerDotImageRoutes } = await import('./routes/chatgpt-dot-image-routes.js');
-  registerDotMcpRoutes(app, {
-    connection: dotConnectionService,
-    returns: dotReturnService,
-    ask: (secret, input) => dotAskService!.ask(secret, input),
-    publishImage: (secret, input) => dotImages.publish(secret, input),
-  });
-  registerDotImageRoutes(app, dotImages);
-  const { registerDotTestRoutes } = await import('./routes/chatgpt-dot-test-routes.js');
-  const { DotConnectionTestService } = await import(
-    './domains/cats/services/cloud-bridge/dot/DotConnectionTestService.js'
-  );
-  const dotConnectionTests = new DotConnectionTestService({
-    connection: dotConnectionService,
-    dispatches: dotDispatches,
-    bridge: dotEventsBridge,
+  const migratedDotImages = new DotLegacyImageReader({
+    audit: dotMigrationAudit,
+    ledger: pluginRuntime.mediaLedger,
     messages: messageStore,
     threads: threadStore,
-    grants: cloudReturnGrantStore,
-    projectPath: pluginProjectRoot,
+    source: dotLegacySource,
   });
-  registerDotTestRoutes(app, {
-    connection: dotConnectionService,
-    dispatches: dotDispatches,
-    threads: threadStore,
-    startTest: (ownerUserId) => dotConnectionTests.run(ownerUserId),
+  registerDotImageRoutes(app, migratedDotImages);
+  await app.register(pluginExternalRequestRoutes, { external: pluginRuntime.externalAccess });
+  // Package runtimes resume only after migration and compatibility readers are composed.
+  const bundledUpgradeTargets = new Map(
+    OFFICIAL_BUNDLED_DEFAULTS.filter(({ pluginId }) => OFFICIAL_BUNDLED_LOCAL_ARCHIVE_MIGRATIONS.has(pluginId)).map(
+      (entry) => [entry.pluginId, entry],
+    ),
+  );
+  const externalPluginRecovery = await pluginRuntime.recoverAfterRestart({
+    desktopWindowsAfter: hostListening,
+    skipResume: (installed) => isBundledArchivePromotion(bundledUpgradeTargets.get(installed.pluginId), installed),
   });
-  // Dot resume consumes its persisted connection and source proofs, composed above.
-  const externalPluginRecovery = await pluginRuntime.recoverAfterRestart({ desktopWindowsAfter: hostListening });
+  await diaryRecovery;
   app.log.info(
     `[api] K-2 plugin runtime recovered ` +
       `(sessions=${externalPluginRecovery.brokerSessions}, instances=${externalPluginRecovery.inventoryInstances}, ` +
@@ -5822,115 +5093,19 @@ async function main(): Promise<void> {
   const { pluginWebhookForwardingRoutes } = await import('./routes/plugin/plugin-webhook-forwarding-routes.js');
   await app.register(pluginWebhookForwardingRoutes, { webhooks: pluginRuntime.supervisor });
 
-  // F246/F313: one registry and one renderer projection. The F266 writer stays
-  // fenced until an owner-backed resolver/dispatcher and a v1_active epoch are
-  // supplied by an explicit production migration.
-  const f266ApprovalAdapter = new F266ApprovalAdapter(reevalClosureEventLog);
-  const f266EpochAuthority = redis ? new RedisApprovalLifecycleEpochAuthority(redis) : undefined;
-  if (
-    evolutionProgramService &&
-    reevalClosureEventLog &&
-    requestReviewOwnerLedger &&
-    requestReviewOwnerReceipts &&
-    actionSuccessorLeaseStore &&
-    f266CaseActionResolver &&
-    requestReviewLineage
-  ) {
-    const ownerTruthOptions = {
-      programReader: evolutionProgramService,
-      versionReader: requestReviewVersionReader,
-    };
-    const requestReviewDispatcher = new RequestReviewCanonicalRepairDispatcher({
-      eventLog: reevalClosureEventLog,
-      ledger: requestReviewOwnerLedger,
-      taskStore,
-      leaseStore: actionSuccessorLeaseStore,
-      lineageBindingResolver: requestReviewLineage,
-      resolveCurrentSnapshot: () => resolveRequestReviewCurrentOwnerSnapshot(ownerTruthOptions),
-    });
-    requestReviewOwnerActions = createRequestReviewOwnerActions({
-      resolveCurrentSnapshot: () => resolveRequestReviewCurrentOwnerSnapshot(ownerTruthOptions),
-      dispatcher: requestReviewDispatcher,
-      versionVerifier: createRequestReviewCommitVersionVerifier(requestReviewOwnerPort),
-      receipts: requestReviewOwnerReceipts,
-    });
-    evalRepairOwnerRuntimeRegistration.registerBindingProvider(
-      createRequestReviewEvalRepairOwnerBindingProvider({
-        ownerUserId: privateUserId,
-        ...ownerTruthOptions,
-        invocationRegistry: registry,
-        lineageBindingResolver: requestReviewLineage,
-        canonicalRepairDispatcher: requestReviewDispatcher,
-        interventionReceiptOwner: {
-          resolve: requestReviewOwnerReceipts.resolveIntervention.bind(requestReviewOwnerReceipts),
-        },
-        freshOutcomeOwner: {
-          resolve: requestReviewOwnerReceipts.resolveFreshOutcome.bind(requestReviewOwnerReceipts),
-        },
-        decisionOwner: createRequestReviewDecisionOwner({
-          eventLog: reevalClosureEventLog,
-          ledger: requestReviewOwnerLedger,
-          lineageBindingResolver: requestReviewLineage,
-        }),
-      }),
-    );
-  }
-  const f266OwnerRuntime = await createEvalRepairOwnerRuntime({
-    lifecycleVersion: 1,
-    loaderVersion: 1,
-    routeVersion: 1,
-    materializerVersion: 1,
-    ...(reevalClosureEventLog ? { eventLog: reevalClosureEventLog } : {}),
-    approvalIngress,
-    approvalAdapter: f266ApprovalAdapter,
-    ...(f266EpochAuthority ? { epochAuthority: f266EpochAuthority } : {}),
-    ...(f266CaseActionResolver
-      ? { caseActionResolver: f266CaseActionResolver.resolve.bind(f266CaseActionResolver) }
-      : {}),
-    releaseTruth: evalReleaseTruth,
-    registration: evalRepairOwnerRuntimeRegistration,
-  });
-  const f266Cutover = f266OwnerRuntime.status === 'active' ? f266OwnerRuntime.cutover : f266OwnerRuntime;
-  if (f266OwnerRuntime.status === 'dormant') {
-    app.log.info(
-      { missing: f266OwnerRuntime.missing },
-      '[api] F313 Phase D: eval repair owner runtime remains fail-closed',
-    );
-  }
-
   // F246: Approval Hub — unified operator approval center.
   const approvalProducerRegistry = new ApprovalProducerRegistry({
     F128: bindLegacyApprovalProducer(new F128ApprovalAdapter(proposalStore, (id) => threadStore.get(id))),
     F139: bindLegacyApprovalProducer(new F139ApprovalAdapter(scheduleMutationProposalStore)),
     F193: bindLegacyApprovalProducer(new F193ApprovalAdapter(dispatchProposalStore)),
-    F221: bindLegacyApprovalProducer(new F221ApprovalAdapter(tasteProposalStore)),
+    F221: bindLegacyApprovalProducer(createMemoryApprovalAdapter('F221', memoryProvider)),
     F225: bindLegacyApprovalProducer(new F225ApprovalAdapter(handoffProposalStore)),
-    F231: bindLegacyApprovalProducer(new F231ApprovalAdapter(profileUpdateProposalStore)),
-    F276: bindLegacyApprovalProducer(new F276ApprovalAdapter(personMemoryStore)),
+    F231: bindLegacyApprovalProducer(createMemoryApprovalAdapter('F231', memoryProvider)),
+    F276: bindLegacyApprovalProducer(createMemoryApprovalAdapter('F276', memoryProvider)),
 
     F306: bindLegacyApprovalProducer(new F306ApprovalAdapter(runtimeInteractionRuntime.store)),
-    F321: bindLegacyApprovalProducer(new F321ApprovalAdapter(eventMemoryCorrectionProposalStore)),
-    F260: bindLegacyApprovalProducer(
-      new F260ApprovalAdapter(
-        entityProposalStore,
-        (proposal) => {
-          if (!memoryServices.evidenceStore.inspectEntityConflict) {
-            throw new Error('F260: evidenceStore.inspectEntityConflict not available — Hub projection blocked');
-          }
-          return memoryServices.evidenceStore.inspectEntityConflict(
-            buildEntityRecord(proposal, proposal.ownerUserId),
-            proposal.ownerUserId,
-          );
-        },
-        (proposal) =>
-          memoryServices.evidenceStore.getEntityProposalEffectProof?.(
-            proposal.entityId,
-            proposal.proposalId,
-            proposal.ownerUserId,
-          ) ?? null,
-      ),
-    ),
-    F266: bindV1ApprovalProducer(f266ApprovalAdapter),
+    F321: bindLegacyApprovalProducer(createMemoryApprovalAdapter('F321', memoryProvider)),
+    F260: bindLegacyApprovalProducer(createMemoryApprovalAdapter('F260', memoryProvider)),
   });
   approvalDecisionReceipts = new ApprovalDecisionReceiptService({
     registry: approvalProducerRegistry,
@@ -5940,29 +5115,24 @@ async function main(): Promise<void> {
     logger: app.log,
   });
   const { createArtifactReviewIntegration } = await import('./domains/growing/artifact-review-composition.js');
-  const { createProgramContentMediaPort } = await import(
-    './infrastructure/capability-evolution/read-model/program-content-media-port.js'
-  );
   const { registerArtifactReviewRoutes } = await import('./routes/artifact-review-routes.js');
   const { registerCallbackArtifactReviewRoutes } = await import('./routes/callback-artifact-review-routes.js');
   const artifactReview = createArtifactReviewIntegration({
     dataDir: process.env.CAT_CAFE_DATA_DIR ?? join(resolveActiveProjectRoot(), '.cat-cafe'),
     uploadDir: getDefaultUploadDir(process.env.UPLOAD_DIR),
-    readPrivateMessageImage: async (id, principal) => (await dotImages.read(id, principal.userId)).bytes,
+    readPrivateMessageImage: async (id, principal) => {
+      const image = await migratedDotImages.read(id, principal.userId);
+      if ('bytes' in image) return image.bytes;
+      const chunks: Buffer[] = [];
+      for await (const chunk of image.stream) chunks.push(Buffer.from(chunk));
+      return Buffer.concat(chunks);
+    },
     owner: collaborativeContent.owner,
     projects: collaborativeContent.projects,
     screenings: collaborativeContent.screenings,
     projectMessageAuthority,
     publications: preparedArtifactReader,
     workspace: workspaceContentReviews.source,
-    ...(evolutionProgramService
-      ? {
-          evolution: createProgramContentMediaPort({
-            service: evolutionProgramService,
-            adapterRegistry: evolutionProgramAdapterRegistry,
-          }),
-        }
-      : {}),
     ...(routingContextRuntime ? { routing: routingContextRuntime.dispatchPreflight } : {}),
     tasks: taskStore,
     threads: threadStore,
@@ -6033,9 +5203,7 @@ async function main(): Promise<void> {
   const { createWorkResponseAuthority } = await import(
     './domains/collaborative-content/works/review-response-authority.js'
   );
-  const { withContentTask: withWorkResponseTask } = await import(
-    './domains/video-studio/content-owner/published-media-access.js'
-  );
+  const { withContentTask: withWorkResponseTask } = await import('./domains/content-owner/published-media-access.js');
   const workResponses = new WorkReviewResponseService({
     owner: collaborativeContent.owner,
     store: artifactReview.store,
@@ -6062,8 +5230,12 @@ async function main(): Promise<void> {
     }),
   );
   const livingWorks = new LivingWorkService({
-    changed: (ownerUserId) =>
-      socketManager?.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', { ownerUserId }),
+    changed: (ownerUserId, threadId) =>
+      socketManager?.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', {
+        ownerUserId,
+        threadId,
+        reason: 'works_changed',
+      }),
     responses: workResponses,
     owner: collaborativeContent.owner,
     versions: artifactReview.store.works,
@@ -6125,7 +5297,7 @@ async function main(): Promise<void> {
   const { VideoProjectAssetIndex } = await import('./domains/video-studio/project/asset-index.js');
   const { resolveWorkspaceContentRoot } = await import('./domains/workspace/workspace-content-source-factory.js');
   const canonAssetIndex = new VideoProjectAssetIndex({ resolveRoot: resolveWorkspaceContentRoot });
-  const { MediaOwnerError } = await import('./domains/video-studio/content-owner/media-errors.js');
+  const { MediaOwnerError } = await import('./domains/content-owner/media-errors.js');
   const { AssetCanonService } = await import('./domains/collaborative-content/asset-canon/service.js');
   const { MemberCanonService } = await import('./domains/collaborative-content/asset-canon/member-service.js');
   const { getResolvedCats } = await import('./config/resolved-cats.js');
@@ -6143,7 +5315,10 @@ async function main(): Promise<void> {
       if (principal.actor.kind === 'human') {
         if (principal.actor.actorId !== privateUserId || principal.invocationId)
           throw new MediaOwnerError('access_denied');
-      } else await producerAuthorizer({ principal, permission: 'read' });
+      } else {
+        // Canon's shared admission also guards independent asset mutations; retain its production boundary.
+        await producerAuthorizer({ principal, permission: 'write' });
+      }
     },
     authorizeWork: (reference, principal, permission) =>
       livingWorks.authorizeVersion(
@@ -6183,12 +5358,68 @@ async function main(): Promise<void> {
     },
   });
   memberCanonService = new MemberCanonService(assetCanonService, privateUserId);
+  const { WorkCoverService } = await import('./domains/collaborative-content/works/cover/cover-service.js');
+  const { locateUploadedFile } = await import('./domains/collaborative-content/works/cover/cover-upload-locator.js');
+  const { readPublishedMessageItem } = await import(
+    './domains/content-owner/published-media/published-message-media.js'
+  );
+  const { listWorktrees: listCoverRoots } = await import('./domains/workspace/workspace-security.js');
+  // A person's card has no thread of its own; the owner checks the work's original thread instead.
+  type CoverPrincipal = import('./domains/collaborative-content/works/types.js').WorkPrincipal;
+  const coverPrincipal = (
+    reference: { contentRef: string; ownerRevision: number },
+    principal: CoverPrincipal,
+  ): CoverPrincipal =>
+    principal.actor.kind === 'human' && !principal.threadId
+      ? {
+          ...principal,
+          threadId:
+            artifactReview.store.works.get(principal.userId, reference.contentRef, reference.ownerRevision)?.threadId ??
+            '',
+        }
+      : principal;
+  const coverLocator = (locator: { rootId: string; path: string }, principal: CoverPrincipal) =>
+    workspaceContentReviews.source.resolveFileLocator({
+      principal: { userId: principal.userId },
+      locator: { worktreeId: locator.rootId, path: locator.path },
+    });
+  const workCovers = new WorkCoverService({
+    store: artifactReview.store.works.covers,
+    authorize: (reference, principal, permission) =>
+      livingWorks.authorizeVersion(reference, coverPrincipal(reference, principal), permission),
+    mediaType: async (reference, principal) =>
+      (await livingWorks.read(reference, coverPrincipal(reference, principal))).description.mediaType,
+    readContext: (reference, principal, metadataRevision) => workContexts.read(reference, principal, metadataRevision),
+    authorizeThread: (threadId, principal) =>
+      artifactReview.media.access.authorizeThread(threadId, workMediaPrincipal(principal)),
+    readMessageItem: (source, principal) =>
+      readPublishedMessageItem(messageStore, source, workMediaPrincipal(principal)),
+    locateUpload: (fileName, principal) =>
+      locateUploadedFile(fileName, {
+        uploadDir: getDefaultUploadDir(process.env.UPLOAD_DIR),
+        roots: () => listCoverRoots(process.env.CAT_CAFE_WORKSPACE_ROOT),
+        resolve: (locator) =>
+          workspaceContentReviews.source.resolveFileLocator({ principal: { userId: principal.userId }, locator }),
+      }),
+    inspect: async (locator, principal) => {
+      const current = await coverLocator(locator, principal);
+      return canonAssetIndex.inspect({ kind: 'workspace', rootId: current.worktreeId, path: current.path });
+    },
+    open: (version) => canonAssetIndex.open(version),
+    threadOf: (reference, principal) => coverPrincipal(reference, principal).threadId,
+    changed: (ownerUserId) =>
+      socketManager?.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', { ownerUserId }),
+  });
+  livingWorks.attachCovers(workCovers);
   await registerLivingWorkRoutes(app, {
     service: livingWorks,
     registry,
     contexts: workContexts,
     assets: assetCanonService,
+    covers: workCovers,
   });
+  const { registerWorkCoverRoutes } = await import('./routes/work-cover-routes.js');
+  await registerWorkCoverRoutes(app, { covers: workCovers });
   registerWorkVideoAssetRoutes(app, { contexts: workContexts, assets: canonAssetIndex });
   const { registerAssetCanonRoutes } = await import('./routes/asset-canon-routes.js');
   registerAssetCanonRoutes(app, assetCanonService, canonAssetIndex);
@@ -6204,6 +5435,91 @@ async function main(): Promise<void> {
     reviews: artifactReview.ledgers,
     namespace: 'publication',
     changed: (ownerUserId, reviewId) => socketManager?.emitToUser(ownerUserId, 'artifact_review_changed', { reviewId }),
+  });
+  // F335 交付二：回话下面那一排（一键提议 + 原地回执）。动作表 `suggestionActions` 也给线 1 登记暂停 / 关闭的撤销。
+  const { createSuggestionIntegration } = await import('./domains/suggestions/composition.js');
+  const { createScheduledTaskSuggestionAction } = await import(
+    './domains/suggestions/actions/scheduled-task-action.js'
+  );
+  const { createVideoCommentsSuggestionAction } = await import(
+    './domains/suggestions/actions/video-comments-action.js'
+  );
+  const { registerSuggestionRoutes } = await import('./routes/suggestion-routes.js');
+  const suggestions = createSuggestionIntegration({
+    redis,
+    messageStore,
+    invocationTracker,
+    socketManager,
+    watcherOutputFence: (actor) => watcherOutputFence(actor.userId, actor.threadId, actor.catId),
+    threadTitle: async (threadId) => (await threadStore.get(threadId))?.title ?? undefined,
+    richBlocks: (await import('./domains/cats/services/agents/invocation/RichBlockBuffer.js')).getRichBlockBuffer(),
+  });
+  watcherReceipts = (await import('./domains/concierge/watcher/watcher-receipts.js')).createWatcherReceipts({
+    threads: threadStore,
+    executions: turnExecutionStore,
+    messages: messageStore,
+    ...suggestions,
+    changed: (threadId) => watcherSupervisor?.controlChanged(threadId),
+  });
+  suggestionDeskHolder.current = suggestions.desk;
+  // F335 交付三：a brought work reaches the desk once its reply (with the work card) is complete. A cat's reply
+  // becomes complete through its terminal commit, not an append, so the desk listens where messages publish.
+  const { deskMessage } = await import('./domains/suggestions/composition.js');
+  const priorPublished = messagePublishedListener as ((message: StoredMessage) => void) | null;
+  messagePublishedListener = (message) => {
+    priorPublished?.(message);
+    suggestions.desk.observeMessage(deskMessage(message));
+  };
+  const priorDeskTimeline = messageStore.onTimelineChanged;
+  messageStore.onTimelineChanged = (message) => {
+    priorDeskTimeline?.(message);
+    suggestions.desk.observeMessage(deskMessage(message));
+  };
+  suggestions.registry.register(
+    createVideoCommentsSuggestionAction({
+      reviews: artifactReview.ledgers,
+      publications: artifactReview.publicationReads.media,
+      changed: (ownerUserId, reviewId) =>
+        socketManager?.emitToUser(ownerUserId, 'artifact_review_changed', { reviewId }),
+    }),
+  );
+  suggestions.registry.register(
+    createScheduledTaskSuggestionAction({
+      ownerUserId: privateUserId,
+      templateRegistry,
+      packTemplateStore,
+      dynamicTaskStore,
+      commit: { taskRunner: taskRunnerV2, scheduleMutationProposalStore, notifyLifecycle: schedulerLifecycleToast },
+    }),
+  );
+  await app.register(async (scope) => {
+    registerSuggestionRoutes(scope, {
+      service: suggestions.service,
+      desk: suggestions.desk,
+      callbackRegistry: registry,
+      agentKeyRegistry,
+      resolveByline: async (actor) => {
+        const execution = actor.invocationId ? await turnExecutionStore.get(actor.invocationId) : null;
+        return execution?.executionKind === 'watcher' &&
+          execution.userId === actor.userId &&
+          execution.threadId === actor.threadId &&
+          execution.catId === actor.catId
+          ? 'watcher'
+          : 'cat';
+      },
+      authorizeActor: async (actor, operation) => {
+        const record = actor.invocationId ? await registry.peekRecord(actor.invocationId) : null;
+        if (record?.toolExecutionPolicy?.mode === 'watcher_panel')
+          return (
+            actor.byline === 'watcher' && (operation === 'facts' || (await watcherPanel.maySpeak(record.invocationId)))
+          );
+        if (record?.toolExecutionPolicy?.mode !== 'watcher') return true;
+        return (
+          actor.byline === 'watcher' &&
+          (operation === 'facts' || (await watcherMaySpeak(actor.userId, actor.threadId, actor.catId)))
+        );
+      },
+    });
   });
   const { createContentModificationIntegration } = await import(
     './domains/collaborative-content/modification/composition.js'
@@ -6224,8 +5540,11 @@ async function main(): Promise<void> {
       socketManager?.emitToUser(ownerUserId, 'content_modification_source_saved', { threadId, messageId }),
     receiptChanged: (ownerUserId, threadId, messageId) =>
       socketManager?.emitToUser(ownerUserId, 'content_modification_source_saved', { threadId, messageId }),
-    changed: (ownerUserId) =>
-      socketManager?.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', { ownerUserId }),
+    changed: (ownerUserId, reason) =>
+      socketManager?.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', {
+        ownerUserId,
+        ...(reason ? { reason } : {}),
+      }),
     onError: (error) => app.log.warn({ err: error }, '[content-modification] request remains pending'),
   });
   acceptedWorkspaceArtifactsHolder.current = modifications.workspaceArtifacts;
@@ -6293,7 +5612,7 @@ async function main(): Promise<void> {
     './infrastructure/scheduler/development-return/DevelopmentReturnService.js'
   );
   const { readRecordedRequestReview } = await import(
-    './infrastructure/capability-evolution/adapters/request-review/request-review-provenance.js'
+    './infrastructure/scheduler/development-return/recorded-review-provenance.js'
   );
   const { registerCallbackDevelopmentReturnRoutes } = await import('./routes/callback-development-return-routes.js');
   const developmentReturns = new DevelopmentReturnService({
@@ -6310,11 +5629,7 @@ async function main(): Promise<void> {
     messages: messageStore,
     proposals: proposalStore,
     ...(actionSuccessorLeaseStore ? { actionSuccessors: actionSuccessorLeaseStore } : {}),
-    ...(requestReviewOwnerLedger
-      ? {
-          readReviewProvenance: (query) => readRecordedRequestReview(requestReviewOwnerLedger, messageStore, query),
-        }
-      : {}),
+    ...(redis ? { readReviewProvenance: (query) => readRecordedRequestReview(redis, messageStore, query) } : {}),
   });
   templateRegistry.register(developmentReturns.template);
   const { createAlphaBrowserTemplate, supportsAlphaBrowserVerification } = await import(
@@ -6326,6 +5641,8 @@ async function main(): Promise<void> {
         repoRoot,
         ownerUserId: privateUserId,
         tasks: taskStore,
+        messages: messageStore,
+        queue: invocationQueue,
         resolveCat: (mention) => {
           const candidates = Object.entries(catRegistry.getAllConfigs()).filter(
             ([id, config]) =>
@@ -6356,7 +5673,7 @@ async function main(): Promise<void> {
   let custodyOpportunityRuntime: InstanceType<typeof CustodyOpportunityRuntime> | null = null;
   try {
     custodyOpportunityRuntime = new CustodyOpportunityRuntime({
-      cohorts: new CustodyOpportunityCohortStore(memoryServices.store.getDb()),
+      cohorts: new CustodyOpportunityCohortStore(schedulerDb),
       messages: messageStore,
       tasks: taskStore,
       policyVersion: await custodyRecognitionPolicyVersion(repoRoot),
@@ -6383,8 +5700,11 @@ async function main(): Promise<void> {
     tracker: invocationTracker,
     ...(taskApprovedDelegateProvider ? { taskApprovedDelegateProvider } : {}),
   });
-  const invalidateEntrustedWorkProjection = (ownerUserId: string) =>
-    socketManager?.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', { ownerUserId });
+  const invalidateEntrustedWorkProjection = (ownerUserId: string, reason?: EntrustedWorkChangeReason) =>
+    socketManager?.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', {
+      ownerUserId,
+      ...(reason ? { reason } : {}),
+    });
   const entrustedWorkHumanTerminal = new EntrustedWorkHumanTerminalService({
     tasks: taskStore,
     lifecycle: new EntrustedWorkLifecycleService(taskStore, {
@@ -6420,82 +5740,25 @@ async function main(): Promise<void> {
   await app.register(approvalHubRoutes, {
     registry: approvalProducerRegistry,
   });
-  await app.register(evalRepairApprovalRoutes, {
-    callbackRegistry: registry,
-    ...(f266Cutover.status === 'active' ? { service: f266Cutover.service } : {}),
-  });
-  await app.register(evalRepairOutcomeRoutes, {
-    callbackRegistry: registry,
-    ownerUserId: privateUserId,
-    ...(evalRepairOutcomeService ? { service: evalRepairOutcomeService } : {}),
-  });
-  if (personMemoryStore) {
-    registerPersonMemoryDecisionRoutes(app, { store: personMemoryStore, socketManager });
-  }
-  registerHumanDispositionFeedbackRoutes(app, { ledger: humanDispositionLedger });
+  registerPeopleProposalDecisions(app, memoryProvider, (owner, status) =>
+    socketManager?.emitToUser(owner, 'proposal_updated', status),
+  );
+  registerHumanDispositionFeedbackRoutes(app, { ledger: humanDispositionLedger, peopleProvider: memoryProvider });
   registerWaitTerminationRoutes(app, { service: waitTerminationService });
-  // F260 Phase A: entity proposal approve/reject (user-auth; one-shot pending→settled)
-  registerEntityProposalDecisionRoutes(app, {
-    store: entityProposalStore,
-    upsertEntities: (entities, context) => {
-      if (!memoryServices.evidenceStore.upsertEntities) {
-        throw new Error('F260: evidenceStore.upsertEntities not available — entity registration blocked');
-      }
-      return memoryServices.evidenceStore.upsertEntities(entities, context);
-    },
-    inspectEntityConflict: (incoming, viewerUserId) => {
-      if (!memoryServices.evidenceStore.inspectEntityConflict) {
-        throw new Error('F260: evidenceStore.inspectEntityConflict not available — conflict preview blocked');
-      }
-      return memoryServices.evidenceStore.inspectEntityConflict(incoming, viewerUserId);
-    },
-    resolveEntityConflict: (incoming, resolution, context) => {
-      if (!memoryServices.evidenceStore.resolveEntityConflict) {
-        throw new Error('F260: evidenceStore.resolveEntityConflict not available — conflict resolution blocked');
-      }
-      return memoryServices.evidenceStore.resolveEntityConflict(incoming, resolution, context);
-    },
-    socketManager,
-  });
-  // F260 Phase A: callback route for cat_cafe_propose_entity tool (cat-auth)
-  // Must use app.register() — Fastify encapsulation scopes the callback auth
-  // preHandler hook to this plugin. Plain function call on top-level app would
-  // skip the hook → 401 unknown_invocation (bug fix, 2026-07-10).
-  await app.register(callbackProposeEntityRoutes, {
+  await app.register(entityProposalPluginRoutes, {
+    provider: memoryProvider,
     registry,
-    entityProposalStore,
-    socketManager,
-    messageStore,
-    approvalIngress,
+    notifyDecision: (owner, decision) => socketManager?.emitToUser(owner, 'proposal_updated', decision),
   });
-  // F221 Phase B: taste proposal approve/reject (user-auth; two-phase CAS approve)
-  registerTasteProposalDecisionRoutes(app, {
-    tasteProposalStore,
-    socketManager,
-    writeVignette: tasteProposalWriter,
-    approvalCoordinator: tasteApprovalCoordinator,
-  });
-  // F221 Phase B: callback route for cat_cafe_propose_taste tool (cat-auth)
-  await app.register(callbackProposeTasteRoutes, {
+  await app.register(tasteProposalPluginRoutes, {
+    provider: memoryProvider,
     registry,
-    tasteProposalStore,
-    socketManager,
-    messageStore,
-    approvalIngress,
-    tasteRepository,
-    lifecycleStore: tasteMemoryLifecycleStore,
+    notifyDecision: (owner, decision) => socketManager?.emitToUser(owner, 'proposal_updated', decision),
   });
-  registerEventMemoryCorrectionDecisionRoutes(app, {
-    store: eventMemoryCorrectionProposalStore,
-    lifecycle: eventMemoryLifecycleService,
-    socketManager,
-  });
-  await app.register(callbackProposeEventMemoryCorrectionRoutes, {
+  await app.register(eventCorrectionPluginRoutes, {
+    provider: memoryProvider,
     registry,
-    eventMemoryStore: memoryServices.eventMemoryStore,
-    proposalStore: eventMemoryCorrectionProposalStore,
-    approvalIngress,
-    sourceReaders: eventMemorySourceReaders,
+    notifyDecision: (owner, decision) => socketManager?.emitToUser(owner, 'proposal_updated', decision),
   });
   // F246 Phase B: dispatch proposal approve/reject endpoints
   await app.register(dispatchProposalRoutes, {
@@ -6612,11 +5875,14 @@ async function main(): Promise<void> {
   await app.register(tasksRoutes, {
     ordinaryTaskHandoffs,
     messageStore,
+    invocationQueue,
+    queueProcessor,
     taskStore,
     threadStore,
     socketManager,
     deploymentWaitLifecycleHolder,
     humanTerminal: entrustedWorkHumanTerminal,
+    taskRecovery: taskRecoveryReadModel,
   });
   registerDeploymentWaitProjectionRoutes(app, {
     threadStore,
@@ -6642,9 +5908,6 @@ async function main(): Promise<void> {
         : null,
   });
 
-  // F093: World Engine — routes (store + coordinator initialized above, before AgentRouter)
-  await app.register(worldRoutes, { worldStore, coordinator: worldCoordinator });
-
   await app.register(backlogRoutes, { backlogStore, threadStore, messageStore });
 
   // F233 Phase C C2b: feat trajectory query routes (Hub UI + 轨迹下钻)
@@ -6658,7 +5921,7 @@ async function main(): Promise<void> {
     : new InMemoryFeatTrajectoryStore();
   // Cloud round 3 P2 fix: pass callback auth registry so MCP / callback paths
   // get request.callbackPrincipal populated (Fastify encapsulation: sibling
-  // plugin hooks don't reach us; events.ts / eval-hub / schedule all follow
+  // plugin hooks don't reach us; events.ts and schedule all follow
   // this same pattern).
   await app.register(featTrajectoryRoutes, {
     featTrajectoryStore,
@@ -6692,7 +5955,7 @@ async function main(): Promise<void> {
   const { buildCatIdentityAliases } = await import('./domains/story/content-sanitizer.js');
   const exportStore = new StoryExportStore(annotationDataDir); // shares data/stories/ root
   // Build identity alias map from breeds config for Class D redaction coverage
-  const exportCatConfig = bootstrapDefaultCatCatalog();
+  const exportCatConfig = loadRuntimeCatConfig();
   const catIdentityAliases = buildCatIdentityAliases(
     exportCatConfig.breeds.map((b) => ({
       catId: b.catId,
@@ -6765,24 +6028,6 @@ async function main(): Promise<void> {
     agentKeyRegistry,
   });
 
-  // F076: External projects + Need Audit
-  const { ExternalProjectStore } = await import('./domains/projects/external-project-store.js');
-  const { IntentCardStore } = await import('./domains/projects/intent-card-store.js');
-  const { NeedAuditFrameStore } = await import('./domains/projects/need-audit-frame-store.js');
-  const externalProjectStore = new ExternalProjectStore(redis);
-  const intentCardStore = new IntentCardStore();
-  const needAuditFrameStore = new NeedAuditFrameStore();
-  const { ResolutionStore } = await import('./domains/projects/resolution-store.js');
-  const { SliceStore } = await import('./domains/projects/slice-store.js');
-  const { RefluxPatternStore } = await import('./domains/projects/reflux-pattern-store.js');
-  const resolutionStore = new ResolutionStore();
-  const sliceStore = new SliceStore();
-  const refluxPatternStore = new RefluxPatternStore();
-  await app.register(externalProjectRoutes, { externalProjectStore, needAuditFrameStore, backlogStore });
-  await app.register(intentCardRoutes, { externalProjectStore, intentCardStore });
-  await app.register(resolutionRoutes, { externalProjectStore, resolutionStore });
-  await app.register(sliceRoutes, { externalProjectStore, sliceStore });
-  await app.register(refluxRoutes, { externalProjectStore, refluxPatternStore });
   await app.register(executionDigestRoutes, { executionDigestStore });
   if (workflowSopStore) {
     await app.register(workflowSopRoutes, { workflowSopStore, backlogStore });
@@ -6793,63 +6038,56 @@ async function main(): Promise<void> {
   await app.register(agentHooksRoutes);
   await app.register(governanceStatusRoute);
   await app.register(projectSetupRoute, {
-    memoryBootstrapService: expeditionBootstrapService as { bootstrap: (p: string, o?: unknown) => Promise<unknown> },
+    memoryBootstrapService: expeditionBootstrapService,
     socketManager: socketManager ?? undefined,
   });
   await app.register(projectsBootstrapRoutes, {
     stateManager: indexStateManager,
     bootstrapService: expeditionBootstrapService,
+    isMemoryReady,
     socketManager: socketManager!,
     getFingerprint,
   });
   await app.register(exportRoutes, { messageStore, threadStore });
   await app.register(debugInvocationExportRoutes, { projectRoot: findMonorepoRoot(process.cwd()) });
-  await app.register(configRoutes, { threadStore });
+  await app.register(configRoutes, {
+    threadStore,
+    builtinThemesRoot: join(runtimeEntrypointRoot, 'packages/web/public/pdl/themes'),
+  });
   await app.register(configSecretsRoutes);
   await app.register(rulesRoutes);
   await app.register(promptInjectionRoutes);
-  await app.register(promptInjectionManifestRoutes);
-  await app.register(promptInjectionPreviewRoutes);
+  await app.register(promptInjectionManifestRoutes, { lifecycleHooks });
+  await app.register(promptInjectionPreviewRoutes, { readOpeningIdentity: profileMemory.readOpeningIdentity });
   await app.register(servicesRoutes, {
     lifecycle: {
       autoStartEnabled: true,
-      onServiceReady: async ({ service, operator, reason }) => {
-        if (service.id !== 'embedding-model' || !memoryServices.indexBuilder) return;
+      onServiceReady: async ({ service, operator, reason, configuredModel }) => {
+        if (service.id !== 'embedding-model') return;
         const activationMode = resolvedEmbedMode === 'shadow' ? 'shadow' : 'on';
-        const activation = await memoryServices.embeddingLifecycle.activate(activationMode);
-        if (!activation.ok) {
-          const detail = activation.reason ?? activation.status;
-          appendServiceLog(service.id, `[start] memory embedding activation degraded: ${detail}\n`);
-          app.log.warn(
-            { serviceId: service.id, operator, reason, activation },
-            '[api] F102: embedding service ready but memory activation degraded',
-          );
+        if (!memoryProvider.canMaintainVectors()) {
+          pendingEmbeddingActivation = { mode: activationMode, rebuildLegacyModel: configuredModel };
           return;
         }
-        appendServiceLog(service.id, `[start] embedding service ready (${reason}); scheduling vector catch-up\n`);
-        app.log.info(
-          { serviceId: service.id, operator, reason },
-          '[api] F102: embedding service ready; scheduling vector catch-up',
-        );
-        const startedAt = Date.now();
+        pendingEmbeddingActivation = undefined;
         try {
-          const result = await memoryServices.embeddingLifecycle.catchUpAfterReady();
-          const elapsedMs = Date.now() - startedAt;
+          const ready = await activateDocumentEncoding(activationMode, configuredModel);
           appendServiceLog(
             service.id,
-            `[start] vector catch-up completed: ${result.docsEmbedded} embedded (${elapsedMs}ms)\n`,
+            ready
+              ? `[start] embedding service ready (${reason}); private vector catch-up queued\n`
+              : '[start] embedding model not ready\n',
           );
-          app.log.info(
-            `[api] F102: embedding service vector catch-up completed - ${result.docsEmbedded} embedded (${elapsedMs}ms)`,
-          );
+          app.log.info({ serviceId: service.id, operator, reason, ready }, '[api] Document encoder activation');
         } catch (error) {
-          appendServiceLog(service.id, `[start] vector catch-up failed: ${String(error)}\n`);
-          app.log.warn({ err: error, serviceId: service.id }, '[api] F102: embedding service vector catch-up failed');
+          appendServiceLog(service.id, '[start] private vector catch-up could not be scheduled\n');
+          app.log.warn({ err: error, serviceId: service.id }, '[api] Document encoder activation failed');
         }
       },
       onServiceUnavailable: ({ service, operator, reason }) => {
         if (service.id !== 'embedding-model') return;
-        memoryServices.embeddingLifecycle.deactivate();
+        pendingEmbeddingActivation = undefined;
+        documentEmbeddingClient.deactivate();
         appendServiceLog(service.id, `[${reason}] memory embedding dependencies deactivated\n`);
         app.log.info(
           { serviceId: service.id, operator, reason },
@@ -6859,7 +6097,23 @@ async function main(): Promise<void> {
     },
   });
   await app.register(featureDocDetailRoutes);
-  await app.register(accountsRoutes);
+  const { createCodexTerminalLoginDriver } = await import('./config/codex-login-driver.js');
+
+  await app.register(accountsRoutes, {
+    agentRoleWrite,
+    loginDriver: createCodexTerminalLoginDriver({
+      planLogin: (signal) => pluginRuntime.agentAdaptersV2.loginPlan(codexAdapter, { catalog: codexAdapter, signal }),
+    }),
+    agentQuotaAccess: pluginRuntime.agentAdaptersV2,
+    kimiQuotaDispatch: {
+      async resolve() {
+        const selection = await pluginRuntime.agentAdaptersV2.quotaAdapter(kimiAdapter);
+        if (!selection) throw new Error('kimi_quota_adapter_unavailable');
+        return selection;
+      },
+      quota: pluginRuntime.agentAdaptersV2.quota,
+    },
+  });
   await app.register(claudeRescueRoutes);
   await app.register(auditRoutes, { threadStore });
   await app.register(capabilitiesRoutes, {
@@ -6869,9 +6123,6 @@ async function main(): Promise<void> {
 
   {
     const { createAdapterRegistry, deduplicateInFlightCapabilitySource } = await import('./marketplace/index.js');
-    const { selectCodexCapabilitySourceService } = await import(
-      './domains/cats/services/agents/providers/CodexAppServerCapabilitySource.js'
-    );
     const { loadClaudeCatalog, loadOpenClawCatalog, loadAntigravityCatalog } = await import(
       './marketplace/catalog-loaders.js'
     );
@@ -6879,13 +6130,18 @@ async function main(): Promise<void> {
       claude: { catalogLoader: loadClaudeCatalog },
       codex: {
         sourceLoader: deduplicateInFlightCapabilitySource(async () => {
-          const codexCapabilityService = selectCodexCapabilitySourceService(agentRegistry.getAllEntries().values());
+          const selected = [...agentRegistry.getAllEntries()].find(([, service]) => {
+            const capability = service.freshnessCarrierCapability?.();
+            return (
+              capability?.provider === 'openai_codex' &&
+              capability.carrier === 'codex_app_server' &&
+              service.requestNativeCapabilitySource
+            );
+          });
+          const [selectedCatId, codexCapabilityService] = selected ?? [];
           if (!codexCapabilityService?.requestNativeCapabilitySource) {
             throw new Error('Codex provider source unavailable');
           }
-          const selectedCatId = [...agentRegistry.getAllEntries()].find(
-            ([, service]) => service === codexCapabilityService,
-          )?.[0];
           if (!selectedCatId) throw new Error('Codex provider source owner unavailable');
           const projectRoot = resolveActiveProjectRoot(process.cwd());
           const catConfig = catRegistry.tryGet(selectedCatId)?.config;
@@ -6917,10 +6173,11 @@ async function main(): Promise<void> {
   await app.register(workspaceRoutes, {
     callbackRegistry: registry,
     agentKeyRegistry,
+    socketEmitToUser: (userId, event, data) => socketManager?.emitToUser(userId, event, data),
     threadStore,
     skillConsumptionReceipts,
-    socketEmit: (event, data, room) => {
-      socketManager?.broadcastToRoom(room, event, data);
+    socketEmit: (event, data, room, options) => {
+      socketManager?.broadcastToRoom(room, event, data, options);
     },
     socketEmitWithAck: async (event, data, room) =>
       socketManager ? socketManager.broadcastToRoomWithAck(room, event, data) : [],
@@ -6952,89 +6209,189 @@ async function main(): Promise<void> {
   await app.register((await import('./routes/skills-drift.js')).skillsDriftRoutes);
   await app.register((await import('./routes/mcp-drift.js')).mcpDriftRoutes);
   await app.register((await import('./routes/drift.js')).unifiedDriftRoutes);
-  await app.register(memoryRoutes, { memoryStore, threadStore });
+  const { createMemoryRouteProvider } = await import('./routes/memory-route-provider.js');
+  await app.register(memoryRoutes, {
+    memoryStore: createMemoryRouteProvider(memoryProvider),
+    threadStore,
+    deploymentOwnerUserId: privateUserId,
+  });
 
-  const resolveLocalCodexReader = (catId: string) => {
-    const catConfig = catRegistry.tryGet(catId)?.config;
+  const resolveLocalSessionScope = (catConfig: CatConfig) => {
+    const { clientId, id } = catConfig;
+    const cwd = resolveActiveProjectRoot();
+    const accountClient = resolveBuiltinClientForProvider(clientId);
+    const account = accountClient ? resolveCatRuntimeAccount(cwd, id, accountClient, catConfig) : undefined;
     if (
-      !catConfig?.cli ||
-      catId === 'gpt-pro' ||
-      catConfig.provider === 'openai-chatgpt-pro' ||
-      catConfig.clientId !== 'openai' ||
-      !agentRegistry.has(catId)
+      !account &&
+      (catConfig.accountRef?.trim() || (clientId === 'openai' && !usesNativeToolConfiguration(catConfig)))
     )
-      throw new Error('Session tool unavailable');
-    const projectRoot = resolveActiveProjectRoot();
-    const account = resolveCatRuntimeAccount(projectRoot, catId, 'openai', catConfig);
-    if (!account && !usesNativeToolConfiguration(catConfig)) throw new Error('Codex account unavailable');
-    const accountError = account && validateRuntimeProviderBinding('openai', account, catConfig.defaultModel);
+      throw new Error('Local session account unavailable');
+    const accountError = account && validateRuntimeProviderBinding(clientId, account, catConfig.defaultModel);
     if (accountError) throw new Error(accountError);
     return {
-      service: agentRegistry.get(catId),
       ...(account ? { account } : {}),
       cliConfigArgs: catConfig.cliConfigArgs,
-      cwd: projectRoot,
+      cwd,
+      invocationId: `local-session-read:${randomUUID()}`,
+      timeoutMs: 8_000,
     };
   };
-  const inspectLocalSession = async (catId: string, sessionId: string) => {
-    const catConfig = catRegistry.tryGet(catId)?.config;
-    if (!catConfig?.cli || catId === 'gpt-pro' || catConfig.provider === 'openai-chatgpt-pro')
-      throw new Error('This member does not use a local command-line tool');
-    if (catConfig.clientId === 'opencode') {
-      const { readOpenCodeImport } = await import(
-        './domains/cats/services/session/import/OpenCodeLocalSessionReader.js'
-      );
-      const metadata = (await readOpenCodeImport({ sessionId })).sessions[0];
-      const { realpath } = await import('node:fs/promises');
-      return { ...metadata, projectPath: await realpath(metadata.projectPath) };
-    }
-    if (catConfig?.clientId === 'anthropic') {
-      const { inspectClaudeLocalSession } = await import(
-        './domains/cats/services/session/import/LocalSessionInspection.js'
-      );
-      const metadata = await inspectClaudeLocalSession(sessionId);
-      const { realpath } = await import('node:fs/promises');
-      return { ...metadata, projectPath: await realpath(metadata.projectPath) };
-    }
-    const { service, ...configuration } = resolveLocalCodexReader(catId);
-    if (!service.inspectLocalSession) throw new Error('This Codex member cannot inspect native sessions');
-    const metadata = await service.inspectLocalSession({
-      ...configuration,
-      sessionId,
-      invocationId: 'local-session-import:' + randomUUID(),
-      timeoutMs: 8_000,
+  const usesLegacyCodexGateway = (
+    config: CatConfig | undefined,
+    account: ReturnType<typeof resolveCatRuntimeAccount> | undefined,
+  ) =>
+    process.platform === 'win32' &&
+    matchesRuntimeOfficialAgentProvider(config?.agentProvider, codexV2F322RoleRef) &&
+    account?.authType === 'api_key' &&
+    Boolean(account.baseUrl) &&
+    !codexApiSharesConversationState(account.authType, account.baseUrl);
+  const captureLocalImportBinding = async (input: { catId: CatId; threadId: string; userId: string }) => {
+    const { captureImportedSessionBinding } = await import(
+      './domains/cats/services/agents/invocation/import-execution-boundary.js'
+    );
+    return captureImportedSessionBinding(router.getStrategyDeps().invocationDeps, {
+      ...input,
+      service: agentRegistry.get(input.catId),
     });
-    const { realpath } = await import('node:fs/promises');
-    return { ...metadata, projectPath: await realpath(metadata.projectPath) };
+  };
+  const inspectHistorySnapshot =
+    (catId: string): InspectHistorySnapshot =>
+    async (snapshot) => {
+      const service = agentRegistry.get(catId);
+      if (!service.inspectLocalSession) throw new Error('Native history inspection is unavailable');
+      return service.inspectLocalSession({
+        ...snapshot,
+        invocationId: `local-session-snapshot:${randomUUID()}`,
+        timeoutMs: 8_000,
+      });
+    };
+
+  const inspectLocalSession = async (
+    catId: string,
+    sessionId: string,
+    owner: { userId: string; threadId?: string },
+  ) => {
+    const catConfig = catRegistry.tryGet(catId)?.config;
+    if (!catConfig || catId === 'gpt-pro' || catConfig.provider === 'openai-chatgpt-pro')
+      throw new Error('This member does not use a local command-line tool');
+    const service = agentRegistry.has(catId) ? agentRegistry.get(catId) : undefined;
+    const inspect = service?.inspectLocalSession?.bind(service);
+    if (!inspect && !catConfig.cli) throw new Error('This member does not support local session inspection');
+    const scope = inspect || catConfig.clientId === 'openai' ? resolveLocalSessionScope(catConfig) : undefined;
+    const legacyGateway = catConfig.clientId === 'openai' && usesLegacyCodexGateway(catConfig, scope?.account);
+    if (inspect && scope && !(owner.threadId && legacyGateway)) {
+      const metadata = await inspect({
+        ...scope,
+        sessionId,
+        ...(process.platform === 'win32' && owner.threadId && { forImport: true as const }),
+      });
+      const { realpath } = await import('node:fs/promises');
+      return { ...metadata, projectPath: await realpath(metadata.projectPath) };
+    }
+    if (legacyGateway) {
+      const { resolveCodexV2F322Gateway } = await import('./routes/agent-adapters/legacy-native-history-import.js');
+      const ref = resolveRuntimeMemberSessionRef(catConfig);
+      const layout = ref && 'pluginId' in ref && (await pluginRuntime.agentAdaptersV2.legacyHistoryLayout(ref));
+      if (!layout) throw new Error('Declared native history layout is unavailable');
+      const inspectSnapshot = inspectHistorySnapshot(catId);
+      if (owner.threadId) {
+        const binding = await captureLocalImportBinding({
+          catId: catConfig.id,
+          userId: owner.userId,
+          threadId: owner.threadId,
+        });
+        return inspectLegacyHistory(
+          await resolveCodexLegacyHistoryScope(resolveCodexV2F322Gateway(binding, sessionId)),
+          layout,
+          sessionId,
+          inspectSnapshot,
+        );
+      }
+      const [{ resolveDefaultThreadWorkspace }, { freezeExecutionAccountBinding }] = await Promise.all([
+        import('./domains/cats/services/agents/invocation/default-thread-workspace.js'),
+        import('./domains/cats/services/agents/invocation/execution-account-binding.js'),
+      ]);
+      const workspace = await resolveDefaultThreadWorkspace();
+      if (!workspace.ok) throw new Error('Default workspace unavailable');
+      const frozen = freezeExecutionAccountBinding({
+        catId,
+        catConfig,
+        workspace: { workingDirectory: workspace.path, usesDefaultWorkspace: true },
+      });
+      const binding = { ...frozen, implementation: agentRegistry.get(catId).implementationSnapshot?.() };
+      return inspectLegacyHistory(
+        await resolveCodexLegacyHistoryScope(resolveCodexV2F322Gateway(binding, sessionId)),
+        layout,
+        sessionId,
+        inspectSnapshot,
+      );
+    }
+    throw new Error('Session tool unavailable');
   };
 
   const listLocalSessions = async (catId: string, limit: number) => {
     const catConfig = catRegistry.tryGet(catId)?.config;
-    if (catConfig?.cli && catConfig.clientId === 'opencode') {
-      const { readOpenCodeImport } = await import(
-        './domains/cats/services/session/import/OpenCodeLocalSessionReader.js'
+    if (!catConfig || catId === 'gpt-pro' || catConfig.provider === 'openai-chatgpt-pro')
+      throw new Error('Session tool unavailable');
+    const service = agentRegistry.has(catId) ? agentRegistry.get(catId) : undefined;
+    const list = service?.listLocalSessions?.bind(service);
+    if (!list && !catConfig.cli) throw new Error('Session tool unavailable');
+    if (!list) throw new Error('Session tool unavailable');
+    const scope = resolveLocalSessionScope(catConfig);
+    if (usesLegacyCodexGateway(catConfig, scope.account)) {
+      const { resolveDefaultThreadWorkspace } = await import(
+        './domains/cats/services/agents/invocation/default-thread-workspace.js'
       );
-      return readOpenCodeImport({ limit });
+      const workspace = await resolveDefaultThreadWorkspace();
+      if (!workspace.ok) throw new Error('Default workspace unavailable');
+      scope.cwd = workspace.path;
     }
-    if (catConfig?.cli && catConfig.clientId === 'anthropic') {
-      const { readClaudeRecentSessionIndex } = await import(
-        './domains/cats/services/session/import/ClaudeRecentSessionIndex.js'
-      );
-      return readClaudeRecentSessionIndex(limit, process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'));
-    }
-    const { service, ...configuration } = resolveLocalCodexReader(catId);
-    if (!service.listLocalSessions) throw new Error('This Codex member cannot list native sessions');
-    return service.listLocalSessions({
-      ...configuration,
-      limit,
-      invocationId: 'local-session-list:' + randomUUID(),
-      timeoutMs: 8_000,
-    });
+    return list({ ...scope, limit });
   };
 
   // Session chain (F24)
   await app.register(sessionChainRoutes, {
     inspectLocalSession,
+    supportsLocalSessionRead: (catId, operation) =>
+      agentRegistry.has(catId) && typeof agentRegistry.get(catId)[operation] === 'function',
+    localSessionIdPattern: async (catId) => {
+      if (!agentRegistry.has(catId)) return null;
+      const implementation = agentRegistry.get(catId).implementationSnapshot?.();
+      const ref = implementation && parsePluginAgentRef(implementation.key);
+      return ref ? pluginRuntime.agentAdaptersV2.sessionIdPattern(ref) : null;
+    },
+    canRecoverOrdinaryCodexHistory: async (record) => {
+      const { listPendingHoldWaits } = await import('./domains/ball-custody/hold-wait-projection.js');
+      const { canRecoverOrdinaryCodexHistory } = await import('./config/native-accounts/codex-ordinary-launch.js');
+      if (!(await canRecoverOrdinaryCodexHistory(record, await captureLocalImportBinding(record)))) return false;
+      return !listPendingHoldWaits(dynamicTaskStore.listHoldWaitCandidates()).some(
+        (wait) => wait.threadId === record.threadId && wait.catId === record.catId && wait.userId === record.userId,
+      );
+    },
+    resolveImportExecutionBoundary: async (input, metadata) => {
+      const binding = await captureLocalImportBinding(input);
+      const codexHistory =
+        process.platform === 'win32' && isCodexAppServerHistoryImport(binding.catConfig?.agentProvider, metadata);
+      if (
+        codexHistory &&
+        (usesLegacyCodexGateway(binding.catConfig, binding.resolvedAccount) ||
+          Object.hasOwn(metadata, inspectedLegacyHistorySource))
+      ) {
+        const { prepareCodexV2F322Import } = await import('./routes/agent-adapters/legacy-native-history-import.js');
+        return prepareCodexV2F322Import(
+          binding,
+          metadata,
+          () => agentRegistry.get(input.catId).implementationSnapshot?.(),
+          inspectHistorySnapshot(input.catId),
+        );
+      }
+      const { prepareDeclaredHistoryImport } = await import(
+        './domains/plugin/declared/agent-adapter/history/declared-history-snapshot.js'
+      );
+      return prepareDeclaredHistoryImport(binding, metadata, () =>
+        agentRegistry.get(input.catId).implementationSnapshot?.(),
+      );
+    },
     listLocalSessions,
     sessionChainStore,
     threadStore,
@@ -7049,17 +6406,19 @@ async function main(): Promise<void> {
     resolveSessionSealLiveness: (threadId, ownerUserId) =>
       activeExecutionService.resolveWorkingPresence(threadId, ownerUserId),
   });
+  const isNativeSessionBusy = (threadId: string, catId: string, userId: string) =>
+    (invocationTracker.has(threadId, catId) && invocationTracker.getUserId(threadId, catId) === userId) ||
+    queueProcessor.hasPendingForCat(threadId, userId, catId);
   const { nativeSessionControlRoutes } = await import('./routes/native-session-control-routes.js');
   await app.register(nativeSessionControlRoutes, {
+    readOpeningIdentity: profileMemory.readOpeningIdentity,
     enabled: process.env.CAT_CAFE_DEPLOYMENT_ID === 'alpha',
     sessionChainStore,
     threadStore,
     agentRegistry,
     contextEpochOwner,
     deliveryCursorStore,
-    isSessionBusy: (threadId, catId, userId) =>
-      (invocationTracker.has(threadId, catId) && invocationTracker.getUserId(threadId, catId) === userId) ||
-      queueProcessor.hasPendingForCat(threadId, userId, catId),
+    isSessionBusy: isNativeSessionBusy,
   });
   const { nativeThreadGoalRoutes } = await import('./routes/native-thread-goal-routes.js');
   await app.register(nativeThreadGoalRoutes, {
@@ -7067,9 +6426,7 @@ async function main(): Promise<void> {
     threadStore,
     messageStore,
     agentRegistry,
-    isSessionBusy: (threadId, catId, userId) =>
-      (invocationTracker.has(threadId, catId) && invocationTracker.getUserId(threadId, catId) === userId) ||
-      queueProcessor.hasPendingForCat(threadId, userId, catId),
+    isSessionBusy: isNativeSessionBusy,
     publishMessage: (threadId, stored) =>
       socketManager?.broadcastToRoom(`thread:${threadId}`, 'connector_message', {
         threadId,
@@ -7090,9 +6447,7 @@ async function main(): Promise<void> {
     threadStore,
     messageStore,
     agentRegistry,
-    isSessionBusy: (threadId, catId, userId) =>
-      (invocationTracker.has(threadId, catId) && invocationTracker.getUserId(threadId, catId) === userId) ||
-      queueProcessor.hasPendingForCat(threadId, userId, catId),
+    isSessionBusy: isNativeSessionBusy,
     publishMessage: (threadId, stored) =>
       socketManager?.broadcastToRoom(`thread:${threadId}`, 'connector_message', {
         threadId,
@@ -7112,6 +6467,7 @@ async function main(): Promise<void> {
     sessionChainStore,
     threadStore,
     agentRegistry,
+    isSessionBusy: isNativeSessionBusy,
   });
   const [{ nativeRealtimeCompanionRoutes }, { createRealtimeCompanionAudioSource }] = await Promise.all([
     import('./routes/native-realtime-companion-routes.js'),
@@ -7146,8 +6502,11 @@ async function main(): Promise<void> {
     transcriptWriter,
     messageStore,
     turnExecutionStore,
-    profileRepository,
-    memoryCueSourceReader: memoryCueRuntime.sourceReader,
+    readProfile: profileMemory.readForMember,
+    peopleSourceProvider: memoryProvider,
+    tasteSourceProvider: memoryProvider,
+    cueSourceProvider: memoryProvider,
+    readOwnedSeedAvailability: (input) => readOwnedSeedAvailability(autoDream.services.store, input),
   });
   await app.register(externalRuntimeSessionsRoutes, { sessionChainStore, runtimeSessionStore, threadStore });
   await app.register(sessionHooksRoutes, {
@@ -7179,156 +6538,85 @@ async function main(): Promise<void> {
   const { voteRoutes } = await import('./routes/votes.js');
   await app.register(voteRoutes, { threadStore, socketManager, messageStore });
 
-  // F188 Phase A: rebuild job tracker
-  const { RebuildJobTracker } = await import('./domains/memory/RebuildJobTracker.js');
-  const rebuildJobTracker = new RebuildJobTracker();
-
   // Evidence search (SQLite) + reindex endpoint (D-11) + F-4 federated search + F188 rebuild
   await app.register(evidenceRoutes, {
-    evidenceStore: memoryServices.evidenceStore,
+    callbackRegistry: registry,
+    evidenceSearchProvider: memoryProvider,
+    publishedOwnerUserId: privateUserId,
+    recordSearchExperiment: (input, signal) => memoryProvider.recordSearchExperiment(input, privateUserId, signal),
     messageSearchService,
-    getEmbeddingService: () => memoryServices.embeddingLifecycle.getService(),
-    indexBuilder: memoryServices.indexBuilder,
-    knowledgeResolver: memoryServices.knowledgeResolver,
-    rebuildJobTracker,
-    // F188 Phase K: enable docs_root_suspicious detector in /api/evidence/status.
-    ...(memoryServices.catalog ? { catalog: memoryServices.catalog } : {}),
+    messageNavigationSource: createMessageNavigationPluginReader(memoryProvider),
+    readIndexStatus: (options) =>
+      memoryProvider.readIndexStatus('g0', privateUserId, {
+        ...options,
+        generationSelection: documentEmbeddingClient.getGenerationSelection(),
+      }),
+    isProjectIndexAvailable: () => memoryProvider.hasProjectIndexWriter(),
+    getEmbeddingService: documentEmbeddingClient.getService,
   });
   // F227: Event Memory query route (GET /api/memory/events)
   await app.register(eventsRoutes, {
-    eventMemoryStore: memoryServices.eventMemoryStore,
-    lifecycleService: eventMemoryLifecycleService,
-    correctionProposalStore: eventMemoryCorrectionProposalStore,
+    ownerAction: { ownerUserId: privateUserId, provider: memoryProvider },
+    eventPageProvider: memoryProvider,
     socketEmit: (event, data, room) => {
       socketManager?.broadcastToRoom(room, event, data);
     },
     // F227 (砚砚 R2 P1): MCP callback auth for the cat_cafe_teleport callbackPost path.
     callbackRegistry: registry,
     agentKeyRegistry,
-    // F227 Task 7: corpus sources for the historical backfill route.
     threadStore,
-    messageStore,
   });
-  await app.register(perspectiveRoutes, {
-    repoRoot,
-    evidenceStore: memoryServices.evidenceStore,
-    knowledgeResolver: memoryServices.knowledgeResolver,
-    ...(memoryServices.catalog && memoryServices.collectionStores
-      ? { graphCatalog: memoryServices.catalog, graphStores: memoryServices.collectionStores }
-      : {}),
-  });
+  const { perspectivesPluginRoutes } = await import('./routes/memory/perspectives-plugin-routes.js');
+  await app.register(perspectivesPluginRoutes, { ownerUserId: privateUserId, provider: memoryProvider });
 
-  // F163: Knowledge promotion admin API (localhost-only)
-  const { f163AdminRoutes } = await import('./routes/f163-admin.js');
-  await app.register(f163AdminRoutes, {
-    evidenceStore: memoryServices.evidenceStore as unknown as Parameters<typeof f163AdminRoutes>[1]['evidenceStore'],
-  });
-
-  // F163 Phase C: Knowledge audit routes (contradiction check, flag-review, review-queue, health-report)
-  const { f163AuditRoutes } = await import('./routes/f163-audit-routes.js');
-  await app.register(f163AuditRoutes, {
-    evidenceStore: memoryServices.evidenceStore as unknown as Parameters<typeof f163AuditRoutes>[1]['evidenceStore'],
-    knowledgeResolver: memoryServices.knowledgeResolver,
-    markerQueue: memoryServices.markerQueue,
-    repoRoot,
-    docsRoot,
-  });
-
-  // F152 Phase C: Distillation routes (global lesson reflow)
-  if (memoryServices.globalStore) {
-    const { DistillationService } = await import('./domains/memory/distillation-service.js');
-    const distilledRoot = join(memoryServices.dataDir ?? join(homedir(), '.cat-cafe'), 'distilled-truths');
-    const distillationService = new DistillationService(memoryServices.store, memoryServices.globalStore, {
-      distilledRoot,
-    });
-    await distillationService.initialize();
-    await app.register(distillationRoutes, {
-      evidenceStore: memoryServices.evidenceStore,
-      distillationService,
-    });
-  }
-
-  // F129: Pack system routes (reuse shared packStore from above)
-  {
-    const { PackSecurityGuard } = await import('./domains/packs/PackSecurityGuard.js');
-    const { PackLoader } = await import('./domains/packs/PackLoader.js');
-    const packGuard = new PackSecurityGuard();
-    const packLoader = new PackLoader(packStore, packGuard);
-    const root = findMonorepoRoot(process.cwd());
-    await app.register(packsRoutes, {
-      packLoader,
-      catTemplatePath: join(root, 'cat-template.json'),
-      sharedRulesPath: join(root, 'cat-cafe-skills', 'refs', 'shared-rules.md'),
-      skillsManifestPath: join(root, 'cat-cafe-skills', 'manifest.yaml'),
-    });
-  }
-
-  // Reflect (SQLite-backed reflection)
-  await app.register(reflectRoutes, {
-    reflectionService: memoryServices.reflectionService,
-  });
-
-  // Phase H: Knowledge Emergence Feed API
-  await knowledgeFeedRoutes(app, {
+  const { f163GovernanceRoutes } = await import('./routes/memory/f163-governance-routes.js');
+  await app.register(f163GovernanceRoutes, {
     ownerUserId: privateUserId,
-    markerQueue: memoryServices.markerQueue,
-    db: memoryServices.store.getDb(),
-    materializationService: memoryServices.materializationService,
-    catalog: memoryServices.catalog,
-    collectionStores: memoryServices.collectionStores,
+    registry,
+    dispatch: memoryProvider.dispatchGovernance.bind(memoryProvider),
   });
 
-  // F186: Library catalog API (Phase D: includes external collections + dataDir for register endpoint)
-  if (memoryServices.catalog) {
-    const libraryStores =
-      memoryServices.collectionStores ?? new Map<string, import('./domains/memory/interfaces.js').IEvidenceStore>();
-    if (!libraryStores.has('project:cat-cafe')) libraryStores.set('project:cat-cafe', memoryServices.store);
-    if (memoryServices.globalStore && !libraryStores.has('global:methods'))
-      libraryStores.set('global:methods', memoryServices.globalStore);
-    const { memoryPageReadRoutes } = await import('./routes/memory-page-read.js');
-    await app.register(memoryPageReadRoutes, {
-      ownerUserId: privateUserId,
-      catalog: memoryServices.catalog,
-      stores: libraryStores,
-      searchSources: { tasteRepository, messageSearchService },
-      brakeSources: { eventMemoryStore: memoryServices.eventMemoryStore, threadStore, messageStore },
-      recallSources: {
-        ...recallOwnerMessageSources,
-        threadStore,
-        messageStore,
-        invocationRecordStore,
-        turnExecutionStore,
-        ...(personMemoryStore ? { personMemoryStore } : {}),
-        cueSourceReader: memoryCueRuntime.sourceReader,
-        profileMemoryStore: profileMemoryLifecycleStore,
-      },
-      evidenceDb: memoryServices.store.getDb(),
-      markerQueue: memoryServices.markerQueue,
-      repoRoot,
-      docsRoot,
-    });
-    await app.register(libraryRoutes, {
-      catalog: memoryServices.catalog,
-      stores: libraryStores,
-      dataDir: memoryServices.dataDir,
-      managedVaultBase: memoryServices.dataDir,
-      getEmbeddingService: () => memoryServices.embeddingLifecycle.getService(),
-      getEmbedMode: () => {
-        const mode = memoryServices.embeddingLifecycle.getMode();
-        return mode === 'off' ? undefined : mode;
-      },
-      privateOwnerUserId: privateUserId,
-      // F188 Phase F AC-F9: pass redis for tool-usage-metrics endpoint (砚砚 review P1-2)
-      ...(redisClient ? { redis: redisClient } : {}),
-      // AC-H1 P1 R3: runtime exclude updates for parent IndexBuilder
-      indexBuilder: memoryServices.indexBuilder as import('./domains/memory/IndexBuilder.js').IndexBuilder | undefined,
-      parentRoot: docsRoot,
-    });
-  }
+  const { distillationPluginRoutes } = await import('./routes/memory/distillation-plugin-routes.js');
+  await app.register(distillationPluginRoutes, {
+    ownerUserId: privateUserId,
+    run: (request, userId) =>
+      memoryProvider.dispatchGovernance(request, {
+        userId,
+        catId: 'user',
+        threadId: 'default',
+        invocationId: randomUUID(),
+        assertCurrent: async () => {},
+      }),
+  });
+  await app.register(reflectRoutes, { reflectMemory: memoryProvider.reflect.bind(memoryProvider) });
+
+  const { libraryReadProvider } = await import('./routes/memory/library-read-provider.js');
+  const readLibrary = libraryReadProvider(memoryProvider, privateUserId);
+
+  const { knowledgePluginRoutes } = await import('./routes/memory/knowledge-plugin-routes.js');
+  await app.register(knowledgePluginRoutes, { ownerUserId: privateUserId, run: readLibrary });
+
+  const { memoryPageReadRoutes } = await import('./routes/memory-page-read.js');
+  await app.register(memoryPageReadRoutes, {
+    ownerUserId: privateUserId,
+    readLibrary,
+    searchSources: { pageDocumentsProvider: memoryProvider, readLibrary, tasteBrowse, messageSearchService },
+    recallProvider: memoryProvider,
+    recallSources: { threadStore },
+    readRecallStats: (input) => memoryProvider.readRecallStats(input, privateUserId),
+    provider: memoryProvider,
+  });
+
+  await app.register(libraryRoutes, {
+    readLibrary,
+    libraryWriteProvider: memoryProvider,
+    recallUsageProvider: memoryProvider,
+    privateOwnerUserId: privateUserId,
+    ...(redisClient ? { redis: redisClient } : {}),
+  });
 
   // Memory governance (publish workflow)
-  const governanceStore = new MemoryGovernanceStore();
-  await app.register(memoryPublishRoutes, { governanceStore });
+  await app.register(memoryPublishRoutes, { provider: memoryProvider, registry });
 
   // F142-B: Build unified command registry at startup (AC-B5)
   const commandRegistry = new CommandRegistry(CORE_COMMANDS);
@@ -7351,38 +6639,10 @@ async function main(): Promise<void> {
     `[api] F142-B: CommandRegistry loaded (${commandRegistry.getAll().length} commands, ${skillCommandMap.size} skills)`,
   );
 
-  // Commands route needs the configured opus service for task extraction.
-  // Lazy-init: empty catalog (first-run) has no opus entry yet — defer until first use.
-  // 砚砚 Step-3 P1 re-review: invoke() must directly return AsyncIterable
-  // (not Promise<AsyncIterable>), otherwise `for await (... of svc.invoke())`
-  // crashes at runtime. Use sync generator wrapper that defers async setup
-  // to first yield.
-  let _opusService: AgentService | undefined;
-  const opusService: AgentService = {
-    invoke(prompt, options) {
-      // Sync return of AsyncGenerator — IS AsyncIterable. Lazy init happens
-      // before first yield, then delegates.
-      return (async function* opusLazyInvoke() {
-        if (!_opusService) {
-          const opusConfig = catRegistry.tryGet('opus')?.config;
-          if (opusConfig?.carrier === 'sdk') {
-            _opusService = new ClaudeSdkAgentService({ catId: 'opus' as CatId });
-          } else {
-            const { createClaudeAgentServiceForCanary } = await import(
-              './domains/cats/services/agents/providers/claude-carrier-factory.js'
-            );
-            _opusService = createClaudeAgentServiceForCanary('opus' as CatId);
-          }
-        }
-        yield* _opusService.invoke(prompt, options);
-      })();
-    },
-  };
   await app.register(commandsRoutes, {
     messageStore,
     taskStore,
     socketManager,
-    opusService,
     threadStore,
     registry: commandRegistry,
   });
@@ -7429,6 +6689,7 @@ async function main(): Promise<void> {
     ),
     speech: outboundSpeech,
     onPublished: subscriptionDrainScheduler.schedule,
+    onMessagePublished: (message) => messagePublishedListener?.(message),
     onPublishFailure: (error, messageId) => {
       app.log.error({ error, messageId }, '[messaging] outbound media publication failed; recovered at next start');
     },
@@ -7486,20 +6747,12 @@ async function main(): Promise<void> {
   // F-BLOAT: Progressive disclosure docs endpoints (no auth, static content)
   await app.register(registerCallbackDocsRoutes);
 
-  // F149 Phase C: graceful shutdown for ACP process pools
   app.addHook('onClose', async () => {
-    for (const pool of acpPoolRegistry.values()) {
-      await pool.closeAll();
-    }
-    acpPoolRegistry.clear();
-  });
-
-  // F254: graceful shutdown for pooled Codex app-server hosts and Unix sockets.
-  app.addHook('onClose', async () => {
-    for (const pool of codexAppServerPoolRegistry.values()) {
-      await pool.closeAll();
-    }
-    codexAppServerPoolRegistry.clear();
+    const results = await Promise.allSettled([...configuredAcpMembers.values()].map((member) => member.stop()));
+    configuredAcpMembers.clear();
+    catalogAcpMembers.clear();
+    const failed = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
+    if (failed.length) throw new AggregateError(failed, 'ACP member shutdown failed');
   });
 
   app.addHook('onClose', async () => {
@@ -7522,23 +6775,10 @@ async function main(): Promise<void> {
     }
   });
 
-  // F167 S.1-c: the sweep timer is created after listen (it needs invokeTrigger), but
-  // Fastify rejects addHook once listening — so register the cleanup hook here and
-  // late-bind the timer handle.
-  let managedCommandWakeRecoveryTimer: ReturnType<typeof setInterval> | null = null;
-  app.addHook('onClose', async () => {
-    if (managedCommandWakeRecoveryTimer) {
-      clearInterval(managedCommandWakeRecoveryTimer);
-      managedCommandWakeRecoveryTimer = null;
-    }
-  });
-
-  // F192 Phase I: the observer is created after listen alongside the scheduler
-  // delivery boundary, so register cleanup now and late-bind its handle below.
-  let designGateThresholdObserver: { close(): void } | null = null;
-  app.addHook('onClose', async () => designGateThresholdObserver?.close());
   let processCpuCapture: { close(): Promise<void> } | undefined;
   app.addHook('onClose', async () => processCpuCapture?.close());
+  let detachManagedWaitEvents: (() => void) | undefined;
+  app.addHook('onClose', async () => detachManagedWaitEvents?.());
 
   // New managed HTTP launches must never race their persistent stdio migration.
   const migratedCodexServers = await migrateStartupCodexMcpConfig(process.cwd());
@@ -7590,50 +6830,50 @@ async function main(): Promise<void> {
           logger: app.log,
         });
         releaseHostListening();
-        await initialPlugins?.activate();
         return listening;
       },
       recover: async () => {
         if (!redis) return;
-        const authRecovery = await turnExecutionStore.reconcileStartup({ processStartedAt: PROCESS_START_AT });
-        const liveExecutionOwners = await cliExecutionOwnerService.listLive();
-        const childReconciler = new TurnExecutionStartupReconciler({
-          store: turnExecutionStore,
+        const {
+          authRecovery,
+          liveOwnersComplete,
+          childRecovery,
+          startupRecovery,
+          windowsJobTeardowns,
+          windowsJobEvidence,
+        } = await recoverPriorProcessExecutions({
+          processStartedAt: PROCESS_START_AT,
+          turnExecutionStore,
+          listLiveExecutionOwners: () => cliExecutionOwnerService.listLive(),
           settleEndedTurnResponse: (turn) => settleTurnResponse(turn, responseOutcomeForEndedTurn(turn)),
+          windowsJobDataDir: process.env.CAT_CAFE_DATA_DIR,
+          orphans: {
+            invocationRecordStore,
+            taskProgressStore,
+            log: app.log,
+            messageStore,
+            socketManager: socketManager ?? undefined,
+            invocationQueue,
+            ...(ballCustodyIngest ? { ballCustody: ballCustodyIngest } : {}),
+          },
+          markStartupRecoveryComplete: () => registry.markStartupRecoveryComplete(),
         });
-        const childRecovery = liveExecutionOwners.complete
-          ? await childReconciler.reconcile({
-              processStartedAt: PROCESS_START_AT,
-              protectedInvocationIds: liveExecutionOwners.owners.map((owner) => owner.invocationId),
-            })
-          : {
-              interruptedCount: 0,
-              invocationIds: [],
-              // Ended turns have no owner left to wait for; running ones keep their unknown owners.
-              ...(await childReconciler.settleEndedTurnResponses({ processStartedAt: PROCESS_START_AT })),
-              reconciledAt: Date.now(),
-              skippedReason: 'cli_execution_owner_snapshot_incomplete',
-            };
-        if (!liveExecutionOwners.complete) {
+        if (windowsJobTeardowns.preserved.length > 0) {
+          app.log.warn(
+            { windowsJobStopEvidence: windowsJobTeardowns.preserved },
+            '[api] Preserved Windows provider executions whose stop could not be verified',
+          );
+        }
+        if (!liveOwnersComplete) {
           app.log.warn(
             { callbackAuthLifecycle: { kind: 'live_execution_owner_snapshot_incomplete' } },
             '[api] Preserved prior running TurnExecutions because external process liveness was unknown',
           );
         }
-        const { StartupReconciler } = await import('./domains/cats/services/agents/invocation/StartupReconciler.js');
-        const reconciler = new StartupReconciler({
-          invocationRecordStore,
-          turnExecutionStore,
-          taskProgressStore,
-          log: app.log,
-          processStartAt: PROCESS_START_AT,
-          messageStore,
-          socketManager: socketManager ?? undefined,
-          invocationQueue,
-          ...(ballCustodyIngest ? { ballCustody: ballCustodyIngest } : {}),
-        });
-        const startupRecovery = await reconciler.reconcileOrphans();
-        registry.markStartupRecoveryComplete();
+        // History-only Append outcomes must recover even when no Queue row remains.
+        for (const threadId of await messageStore.listUnresolvedAppendThreadIds()) {
+          void queueProcessor.reconcileAppendDeliveries(threadId);
+        }
         for (const scope of startupRecovery.queueResumeScopes) {
           try {
             await queueProcessor.requestDrain(scope.threadId);
@@ -7644,8 +6884,34 @@ async function main(): Promise<void> {
             );
           }
         }
+        // F048 Phase C: after the Queue resumed, wake each cat this restart cut off, once, in its thread.
+        const restartContinuation = await continueRestartInterruptedCats(
+          {
+            turns: turnExecutionStore,
+            messages: messageStore,
+            queue: invocationQueue,
+            deliver: schedulerDeliver,
+            log: app.log,
+          },
+          childRecovery.invocationIds,
+        );
+        // F337: continuations still owed — sleeps promised before this restart, and turns the previous
+        // stop cut off — recovered from the durable owed set (delivery is idempotent and skips cats
+        // that already ran again).
+        const owedContinuation = await recoverOwedContinuations({
+          turns: turnExecutionStore,
+          scheduler: hostSleepContinuation,
+          log: app.log,
+        }).catch((error: unknown) => ({ error: String(error) }));
         app.log.info(
-          { authRecovery, childRecovery, startupRecovery },
+          {
+            authRecovery,
+            childRecovery,
+            startupRecovery,
+            restartContinuation,
+            owedContinuation,
+            windowsJobRecovery: { released: windowsJobTeardowns.released, ...windowsJobEvidence },
+          },
           '[api] F298 callback auth + TurnExecution + Queue/History startup recovery completed',
         );
       },
@@ -7677,7 +6943,6 @@ async function main(): Promise<void> {
   }
   app.log.info(`[api] Server running on ${address}`);
   app.log.info(`[ws] WebSocket server ready`);
-  memoryServices.indexBuilder?.startPassageEmbeddingWarmup();
 
   // F156: Friendly hint for private network access
   if (HOST === '0.0.0.0' && process.env.CORS_ALLOW_PRIVATE_NETWORK !== 'true') {
@@ -7718,17 +6983,9 @@ async function main(): Promise<void> {
     10,
   );
   try {
-    const startupRuntimeReaper = await runtimeSessionSealReaper.runOnce();
-    if (
-      startupRuntimeReaper.sealed > 0 ||
-      startupRuntimeReaper.pending > 0 ||
-      startupRuntimeReaper.skippedMaxRetries > 0 ||
-      startupRuntimeReaper.failed > 0
-    ) {
-      app.log.info({ result: startupRuntimeReaper }, '[api] F211 runtime session seal reaper startup sweep completed');
-    }
+    await runtimeSessionSealReaper.runOnce();
   } catch (err) {
-    app.log.warn(`[api] F211 runtime session seal reaper startup sweep failed (best-effort): ${String(err)}`);
+    app.log.warn({ err }, '[api] F211 runtime session seal reaper startup sweep failed (best-effort)');
   }
   runtimeSessionSealReaperTimer = startSerializedRuntimeSessionSealReaperInterval({
     runtimeSessionSealReaper,
@@ -7736,13 +6993,8 @@ async function main(): Promise<void> {
       Number.isSafeInteger(RUNTIME_SESSION_SEAL_REAPER_INTERVAL_MS) && RUNTIME_SESSION_SEAL_REAPER_INTERVAL_MS > 0
         ? RUNTIME_SESSION_SEAL_REAPER_INTERVAL_MS
         : 30_000,
-    onResult: (result) => {
-      if (result.sealed > 0 || result.failed > 0) {
-        app.log.info({ result }, '[api] F211 runtime session seal reaper sweep completed');
-      }
-    },
-    onError: () => {
-      // best-effort periodic reaper
+    onError: (err) => {
+      app.log.warn({ err }, '[api] F211 runtime session seal recovery failed');
     },
   });
   runtimeSessionSealReaperTimer.unref();
@@ -7752,21 +7004,15 @@ async function main(): Promise<void> {
   // reaper would never visit (e.g., threads with no subsequent invocations).
   const GLOBAL_REAPER_INTERVAL_MS = 5 * 60_000;
   try {
-    const startupReaped = await sessionSealer.reconcileAllStuck();
-    if (startupReaped > 0) {
-      app.log.info(`[api] F118 global reaper: reconciled ${startupReaped} stuck sealing session(s) at startup`);
-    }
+    await sessionSealer.reconcileAllStuck();
   } catch (err) {
-    app.log.warn(`[api] F118 global reaper startup sweep failed (best-effort): ${String(err)}`);
+    app.log.warn({ err }, '[api] F118 global reaper startup sweep failed (best-effort)');
   }
   const globalReaperTimer = setInterval(async () => {
     try {
-      const reaped = await sessionSealer.reconcileAllStuck();
-      if (reaped > 0) {
-        app.log.info(`[api] F118 global reaper: reconciled ${reaped} stuck sealing session(s)`);
-      }
-    } catch {
-      // best-effort periodic reaper
+      await sessionSealer.reconcileAllStuck();
+    } catch (err) {
+      app.log.warn({ err }, '[api] F118 global session recovery failed');
     }
   }, GLOBAL_REAPER_INTERVAL_MS);
   globalReaperTimer.unref();
@@ -7905,6 +7151,10 @@ async function main(): Promise<void> {
       actionSuccessorLeaseStore,
       admitWake: admitManagedWake,
       isCommandRunnerActive: isManagedWakeRunnerActive,
+      canNotifyOwner: async ({ threadId, userId, catId }) => {
+        const thread = await threadStore.get(threadId);
+        return !!thread && !thread.deletedAt && thread.createdBy === userId && !!catRegistry.tryGet(catId);
+      },
       ...createManagedCommandWakeCarrierAdapter({
         messageStore,
         invocationRecordStore,
@@ -7912,42 +7162,26 @@ async function main(): Promise<void> {
       }),
     });
     managedCommandWakeRecovery = recovery;
+    const { attachManagedCommandWaitLifecycleEvents } = await import(
+      './domains/ball-custody/managed-command-wait-lifecycle-events.js'
+    );
+    detachManagedWaitEvents = attachManagedCommandWaitLifecycleEvents(
+      messageStore,
+      (message) => recovery.onMessageLifecycleChanged(message),
+      { warn: (context, message) => app.log.warn(context, message) },
+    );
     (callbackOpts.holdBallDeps as unknown as Record<string, unknown>).managedCommandWakeRecovery = recovery;
     taskRunnerV2.setManagedCommandWakeRecovery((taskId) => recovery.recordFallbackDue(taskId));
 
-    let managedCommandRecoveryTickInFlight = false;
-    const runManagedCommandWakeRecovery = (): void => {
-      if (managedCommandRecoveryTickInFlight) return;
-      managedCommandRecoveryTickInFlight = true;
-      const sweepStarted = performance.now();
-      void recovery
-        .runOnce()
-        .then((stats) => {
-          const elapsedMs = performance.now() - sweepStarted;
-          if (stats.scanned > 0 || elapsedMs >= 200) {
-            app.log.info({ ...stats, elapsedMs }, 'F167 S.1-c managed-command wake recovery sweep');
-          }
-        })
-        .catch((err: unknown) => {
-          app.log.warn({ err }, 'F167 S.1-c managed-command wake recovery sweep failed');
-        })
-        .finally(() => {
-          managedCommandRecoveryTickInFlight = false;
-        });
-    };
-    runManagedCommandWakeRecovery();
-    managedCommandWakeRecoveryTimer = setInterval(runManagedCommandWakeRecovery, 30_000);
-    managedCommandWakeRecoveryTimer.unref();
+    taskRunnerV2.registerRecoveryLoop({
+      id: 'managed-command-wake',
+      intervalMs: 30_000,
+      observe: observeRecoveryLoop,
+      runOnce: async () => ({ ...(await recovery.runOnce()) }),
+    });
   }
 
   // F139 Phase 4b: late-bind invokeTrigger so templates can wake cats
-
-  // F192 OQ-21: late-bind invokeTrigger for manual eval trigger endpoint.
-  // eval-hub routes registered at line ~1543 (before invokeTrigger existed);
-  // the holder pattern lets `POST /api/eval-domains/:domainId/trigger-now`
-  // resolve the live trigger at request time. Without this bind, the route
-  // returns 503 instead of waking the eval cat.
-  invokeTriggerHolder.current = persistedQueueDelivery;
 
   // F167 Phase M: late-bind busy checker for pre-fire defer (hold_ball activation).
   // Same thread-busy signal as delivery-batch-done (messages.ts:1822 /
@@ -8044,377 +7278,9 @@ async function main(): Promise<void> {
   const hydrated = taskRunnerV2.hydrateDynamic(dynamicTaskStore, templateRegistry);
   if (hydrated > 0) app.log.info(`[api] F139: hydrated ${hydrated} dynamic task(s)`);
 
-  // F192 livefix OQ-17: Register daily + weekly eval domain tasks (reads eval-domains/*.yaml, triggers eval cats)
-  const { createEvalDomainDailySpec, createEvalDomainWeeklySpec } = await import(
-    './infrastructure/harness-eval/domain/eval-domain-daily.js'
-  );
-  // N-day factory is in its own module (split from eval-domain-daily for file-size limit)
-  const { createEvalDomainNDaySpec } = await import('./infrastructure/harness-eval/domain/eval-domain-nday.js');
-  const { getOwnerUserId } = await import('./config/cat-config-loader.js');
-  // cloud R6 P2 (PR-2) + memory wire-up: mirror the same wired set the
-  // eval-hub.ts route computes (Object.keys(verdictGenerators)). Bootstrap-time
-  // invariant:
-  //   eval:a2a always wired;
-  //   eval:capability-wakeup wired iff toolEventLog + skillLoadEventLog exist;
-  //   eval:memory wired iff memoryServices.markerQueue exists (always-present in
-  //     production but gated for parity with test/edge configs).
-  // This gates scheduled daily/weekly invocations' publish instructions on actual runtime support
-  // — without this, scheduled eval would tell cat to publish even when no Redis/markers →
-  // handler 501 → wasted run. Mirrors the eval-hub.ts route-layer gating.
-  const wiredPublishDomains = new Set<EvalDomainId>(['eval:a2a']);
-  wiredPublishDomains.add('eval:external-case-closure');
-  wiredPublishDomains.add('eval:task-outcome');
-  // eval:sop has no runtime dependencies (unlike cw needing toolEventLog or memory
-  // needing markerQueue) — unconditionally wired like eval:a2a and eval:task-outcome.
-  wiredPublishDomains.add('eval:sop');
-  // F245 PR1b: eval:friction provider is unconditionally wired (pure ctor; embedding
-  // optional). Mirror task-outcome — unconditional add (must match the verdictGenerators
-  // map above, else split-brain: scheduled fire would 501).
-  wiredPublishDomains.add('eval:friction');
-  // F236 Track-2: eval:anchor-first provider is unconditionally wired (pure ctor,
-  // no store deps — wraps in-memory getAnchorTelemetryRollup). Same rationale as friction.
-  wiredPublishDomains.add('eval:anchor-first');
-  // F253 Phase C: eval:qc provider is unconditionally wired (pure ctor, zero-baseline
-  // metrics, no runtime deps). Phase C bootstrap → keep_observe verdicts.
-  wiredPublishDomains.add('eval:qc');
-  wiredPublishDomains.add('eval:design-gate');
-  wiredPublishDomains.add('eval:trajectory-inspector');
-  wiredPublishDomains.add('eval:freshness');
-  if (toolEventLog && skillLoadEventLog) {
-    wiredPublishDomains.add('eval:capability-wakeup');
-  }
-  if (memoryServices.markerQueue) {
-    wiredPublishDomains.add('eval:memory');
-  }
-  // Direction B (clowder-ai#923 fix): per-domain publish-prereq probe.
-  // wiredPublishDomains answers "is the generator registered?" but a stale runtime can
-  // have the generator AND lack the sourceRefs validator that current eval cats expect.
-  // This probe runs once per (domain, cron fire) — its first call dynamically imports
-  // the adapter and caches the result; the cached value answers all subsequent calls.
-  // Unknown domains pass through (true) — only domains with a registered probe can fail
-  // closed. Adding a domain to the switch is opt-in defense; omitting one is no-op.
-  const publishPrereqCache = new Map<string, boolean>();
-  const publishPrereqProbe = async (domainId: EvalDomainId): Promise<boolean> => {
-    const cached = publishPrereqCache.get(domainId);
-    if (cached !== undefined) return cached;
-    let ok: boolean;
-    try {
-      if (domainId === 'eval:a2a') {
-        // 砚砚 R1 P1 fix: `isA2aSourceRefs` is exported from `validation.ts`, not from
-        // `a2a-generator-adapter.ts` (the adapter imports + calls it but does not re-export).
-        // Probing the adapter's namespace would always miss the symbol → probe would mark
-        // a healthy runtime as "missing prereq" → eval:a2a skipped forever (P1).
-        const mod = await import('./infrastructure/harness-eval/publish-verdict/validation.js');
-        // isA2aSourceRefs is the post-fix validator; absence on a stale runtime means
-        // the publish flow will throw infra blockers when the cat calls publish_verdict.
-        ok = typeof (mod as { isA2aSourceRefs?: unknown }).isA2aSourceRefs === 'function';
-      } else {
-        ok = true; // Future per-domain probes plug in here.
-      }
-    } catch {
-      ok = false;
-    }
-    publishPrereqCache.set(domainId, ok);
-    return ok;
-  };
-  const evalScheduleOpts = {
-    harnessFeedbackRoot: resolve(repoRoot, 'docs', 'harness-feedback'),
-    threadStore,
-    defaultUserId: getOwnerUserId(),
-    listDynamicTasks: () => dynamicTaskStore.getAll(),
-    redis: redisClient ?? undefined,
-    wiredPublishDomains,
-    publishPrereqProbe,
-    triggerStore: redisClient
-      ? new (
-          await import('./infrastructure/harness-eval/domain/eval-domain-trigger-store.js')
-        ).RedisEvalDomainTriggerStore(redisClient)
-      : undefined,
-  };
-  taskRunnerV2.register(createEvalDomainDailySpec(evalScheduleOpts));
-  taskRunnerV2.register(createEvalDomainWeeklySpec(evalScheduleOpts));
-  // F245 PR2: N-day cadence — eval:friction runs every-3d (not weekly)
-  taskRunnerV2.register(createEvalDomainNDaySpec(evalScheduleOpts));
-
-  // F192 Phase I: replay the current F303 cumulative source map at startup and observe
-  // later durable YAML revisions through the same dispatcher/receipt plane as weekly cron.
-  // A missed/degraded watch is recovered by startup replay and the weekly time fallback.
-  const designGateTriggerProvider = designGateEpisodeSourceProvider;
-  const evalDomainTriggerStore = evalScheduleOpts.triggerStore;
-  if (evalDomainTriggerStore) {
-    const { dispatchEvolutionProgramThresholdTrigger } = await import(
-      './infrastructure/capability-evolution/program-trigger-bridge.js'
-    );
-    const { dispatchEvolutionProgramRoundTrigger } = await import(
-      './infrastructure/capability-evolution/program-trigger-bridge.js'
-    );
-    evolutionRoundDispatch = (context) =>
-      dispatchEvolutionProgramRoundTrigger({
-        harnessFeedbackRoot: evalScheduleOpts.harnessFeedbackRoot,
-        programId: context.programId,
-        store: evalDomainTriggerStore,
-        deliver: schedulerDeliver,
-        defaultUserId: evalScheduleOpts.defaultUserId,
-        wiredPublishDomains,
-      });
-    evolutionObservationDispatch = (input) =>
-      dispatchEvolutionProgramThresholdTrigger({
-        harnessFeedbackRoot: evalScheduleOpts.harnessFeedbackRoot,
-        ...input,
-        store: evalDomainTriggerStore,
-        deliver: schedulerDeliver,
-        defaultUserId: evalScheduleOpts.defaultUserId,
-        wiredPublishDomains,
-      });
-  }
-  if (designGateTriggerProvider && evalDomainTriggerStore) {
-    const { loadDesignGateThresholdDomain, observeDesignGateThresholdTrigger, startDesignGateThresholdObserver } =
-      await import('./infrastructure/harness-eval/design-gate/design-gate-threshold-trigger.js');
-    const designGateDomain = loadDesignGateThresholdDomain(evalScheduleOpts.harnessFeedbackRoot);
-    if (designGateDomain) {
-      designGateThresholdObserver = startDesignGateThresholdObserver({
-        sourceMapRoot: resolve(evalScheduleOpts.harnessFeedbackRoot, 'design-gate', 'source-maps'),
-        observe: () =>
-          observeDesignGateThresholdTrigger({
-            provider: designGateTriggerProvider,
-            domain: designGateDomain,
-            store: evalDomainTriggerStore,
-            deliver: schedulerDeliver,
-            defaultUserId: evalScheduleOpts.defaultUserId,
-            wiredPublishDomains,
-            threadStore,
-            redis: redisClient ?? undefined,
-          }),
-        logger: {
-          info: (details, message) => app.log.info(details, message),
-          warn: (details, message) => app.log.warn(details, message),
-        },
-      });
-    } else {
-      app.log.info('[api] F192 Phase I: design-gate threshold observer disabled by domain registry');
-    }
-  }
-
-  // F266: lifecycle reconciliation is Redis-gated. It only appends canonical
-  // lifecycle facts; projections stay pure and no Git/GitHub mutation port is wired.
-  if (reevalClosureEventLog && redis) {
-    const [
-      { createReevalClosureTaskSpec, loadReevalClosureSubjects },
-      { getEvalCatOverride },
-      { ReevalCaseResponsibilityService },
-      { ReevalCaseReevaluationService },
-      { createReevalCaseTaskQueueAdmission, ReevalCaseTaskDispatcher },
-      { resolveUniqueFeatureThreadId },
-    ] = await Promise.all([
-      import('./infrastructure/harness-eval/reeval-closure-task-spec.js'),
-      import('./infrastructure/harness-eval/domain/eval-domain-override.js'),
-      import('./infrastructure/harness-eval/reeval-case-responsibility.js'),
-      import('./infrastructure/harness-eval/reeval-case-reevaluation.js'),
-      import('./infrastructure/harness-eval/reeval-case-task-dispatch.js'),
-      import('./routes/feature-thread-resolver.js'),
-    ]);
-    const f266AdmissionService = actionSuccessorAdmissionService;
-    const taskDispatcher = f266AdmissionService
-      ? new ReevalCaseTaskDispatcher({
-          log: { warn: app.log.warn.bind(app.log) },
-          admit: createReevalCaseTaskQueueAdmission(async (request) => {
-            if (!socketManager) return { outcome: 'not_admitted' };
-            const a2aDeps = {
-              socketManager,
-              messageStore,
-              ...(invocationTracker ? { invocationTracker } : {}),
-              ...(deliveryCursorStore ? { deliveryCursorStore } : {}),
-              queueProcessor,
-              invocationQueue,
-              log: app.log,
-            };
-            // Exact fan-out and action provenance are decided before atomic admission.
-            const plan = planA2AFanoutAdmission(
-              { invocationQueue },
-              {
-                targetCats: [request.targetCatId],
-                content: request.message.content,
-                userId: request.userId,
-                ownerAuthProvenance: 'unknown',
-                threadId: request.threadId,
-                createdAt: request.message.timestamp ?? Date.now(),
-                callerCatId: request.callerCatId,
-                actionSuccessorFence: request.actionSuccessorFence,
-              },
-            );
-            if (!plan.acceptedTargetCats.includes(request.targetCatId)) {
-              return { outcome: 'not_admitted' };
-            }
-            // INV-I1: one transaction for the carrier Message and its Queue row.
-            const admission = await appendA2ASourceWithLedgerAdmission(
-              { messageStore, invocationQueue },
-              request.message,
-              {
-                plan,
-                ownerAuthProvenance: 'unknown',
-                actionSuccessorFence: request.actionSuccessorFence,
-              },
-            );
-            // Queue commit is the durable boundary (INV-I2). Publication only wakes a drain the
-            // admitted row already entitles, so its failure must not un-admit the carrier — the
-            // old code reported `carrier_delivery_failed` here while the work really was durable.
-            try {
-              await enqueueA2ATargets(a2aDeps, {
-                targetCats: [request.targetCatId],
-                content: request.message.content,
-                userId: request.userId,
-                ownerAuthProvenance: 'unknown',
-                threadId: request.threadId,
-                triggerMessage: admission.message,
-                callerCatId: request.callerCatId,
-                actionSuccessorFence: request.actionSuccessorFence,
-                preplannedAdmission: plan,
-                ...(admission.preAdmittedEntries
-                  ? {
-                      preAdmittedEntries: admission.preAdmittedEntries,
-                      preAdmittedReplayed: admission.preAdmittedReplayed,
-                    }
-                  : {}),
-              });
-            } catch (error) {
-              app.log.warn(
-                {
-                  err: error,
-                  messageId: admission.message.id,
-                  leaseId: request.actionSuccessorFence.leaseId,
-                  leaseGeneration: request.actionSuccessorFence.generation,
-                },
-                'F266 stable-case carrier publication failed after durable admission; the Queue row stands',
-              );
-            }
-            return { outcome: 'admitted', messageId: admission.message.id };
-          }),
-        })
-      : undefined;
-    const responsibilityService =
-      f266AdmissionService && taskDispatcher
-        ? new ReevalCaseResponsibilityService({
-            taskStore,
-            eventLog: reevalClosureEventLog,
-            admissionService: f266AdmissionService,
-            taskDispatcher,
-            resolveFeatureThreadId: (featureId, ownerUserId) =>
-              resolveUniqueFeatureThreadId(threadStore, backlogStore, ownerUserId, featureId, app.log),
-            ownerUserId: privateUserId,
-          })
-        : undefined;
-    const reevaluationService =
-      f266AdmissionService && taskDispatcher
-        ? new ReevalCaseReevaluationService({
-            taskStore,
-            eventLog: reevalClosureEventLog,
-            admissionService: f266AdmissionService,
-            taskDispatcher,
-            ownerUserId: privateUserId,
-          })
-        : undefined;
-    taskRunnerV2.register(
-      createReevalClosureTaskSpec({
-        eventLog: reevalClosureEventLog,
-        loadSubjects: () =>
-          loadReevalClosureSubjects({
-            harnessFeedbackRoot: evalHarnessFeedbackRoot,
-            eventLog: reevalClosureEventLog,
-            ...(f266Cutover.status === 'active' ? { frictionV3Cutover: f266Cutover.rootActivation } : {}),
-            resolveAssignedEvalCatId: async (domainId, registryCatId) =>
-              (await getEvalCatOverride(redis, domainId))?.catId ?? registryCatId,
-          }),
-        ...(responsibilityService ? { responsibilityService } : {}),
-        ...(reevaluationService ? { reevaluationService } : {}),
-        log: { info: app.log.info.bind(app.log), warn: app.log.warn.bind(app.log) },
-      }),
-    );
-    app.log.info('[api] F266: eval verdict closure reconciler registered');
-  }
-
-  if (deferredPersonMemoryReceiptStore) {
-    const { ensureMemoryOperationsThread } = await import('./domains/memory/MemoryOperationsThread.js');
-    taskRunnerV2.register(
-      createDeferredPersonMemoryDailyTaskSpec({
-        receiptStore: deferredPersonMemoryReceiptStore,
-        messageStore,
-        ...(writeOpportunityTerminalLedger ? { writeOpportunityTerminalLedger } : {}),
-        ...(writeOpportunityDeliveryStore ? { writeOpportunityDeliveryStore } : {}),
-        ensureSystemThread: () => ensureMemoryOperationsThread(threadStore, privateUserId),
-        routingDispatchPreflight: routingContextRuntime?.dispatchPreflight ?? {
-          async preflight(input) {
-            return {
-              v: 1,
-              ownerId: input.ownerId,
-              observedAt: Date.now(),
-              resolverState: 'degraded',
-              targets: input.targetCatIds.map((targetCatId) => ({
-                targetCatId,
-                disposition: 'warned' as const,
-                reasons: [
-                  {
-                    code: 'routing_context_unavailable',
-                    summary: 'Routing context is unavailable; scheduled memory work is parked',
-                    sourceRefs: ['routing-context:not-configured'],
-                  },
-                ],
-                alternatives: [],
-              })),
-            };
-          },
-        },
-        ownerUserId: privateUserId,
-      }),
-    );
-    app.log.info('[api] F276: deferred known-person delta daily clerk registered');
-  }
-
-  // F278: completeness scan and duty review share the same durable event log
-  // and register before TaskRunnerV2 starts. Clustering is not consulted by
-  // either task, so degraded semantic health can never hide an inbox item.
-  if (
-    pawFeelDispositionReconciler &&
-    pawFeelDispositionReadModel &&
-    pawFeelBlockerReconciler &&
-    pawFeelDutyConfigStore &&
-    pawFeelDutyNoticeWatermarkStore &&
-    pawFeelDutyReceiptService
-  ) {
-    taskRunnerV2.register(
-      createPawFeelReconciliationTaskSpec({
-        reconciler: pawFeelDispositionReconciler,
-        blockerReconciler: pawFeelBlockerReconciler,
-        log: { info: app.log.info.bind(app.log), warn: app.log.warn.bind(app.log) },
-      }),
-    );
-    taskRunnerV2.register(
-      createPawFeelDutyTaskSpec({
-        loadUndispositioned: () => pawFeelDispositionReadModel.listUndispositioned(),
-        loadDutyConfig: () => pawFeelDutyConfigStore.read(),
-        watermarkStore: pawFeelDutyNoticeWatermarkStore,
-        receiptReconciler: pawFeelDutyReceiptService,
-        ownerUserId: privateUserId,
-        inboxHref: 'Workspace → 评估',
-        ensureSystemThread: async () => {
-          await ensureEvalDomainThreads(
-            threadStore,
-            [
-              {
-                domainId: 'eval:friction',
-                systemThreadId: 'thread_eval_friction',
-                displayName: 'Friction Signal Eval',
-              },
-            ],
-            privateUserId,
-          );
-        },
-      }),
-    );
-    app.log.info('[api] F278: paw-feel reconciliation and duty schedulers registered');
-  }
-
   // F233 PR4: realtime blocked-task probe. Side effects live here, not in projector/rebuild.
   if (ballCustodyIngest && ballCustodyProjectionStore) {
+    const { getOwnerUserId } = await import('./config/cat-config-loader.js');
     const [
       { BallCustodyProbeScheduler },
       { DefaultBallCustodyProbeEvaluator },
@@ -8465,6 +7331,7 @@ async function main(): Promise<void> {
       return;
     }
     shuttingDown = true;
+    runtimeStop.begun = true;
 
     let exitCode = 0;
     try {

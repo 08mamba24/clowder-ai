@@ -5,13 +5,16 @@ import {
   type CodexRuntimeSettings,
   type HubCatEditorFormState,
   initialState,
-  type StrategyFormState,
   sameMcpDecision,
+  type StrategyFormState,
 } from '../../hub-cat-editor.model';
+import type { CatPayloadContext } from '../../hub-cat-editor.payload';
 import { normalizeMemberDraftBaseline, normalizeMemberDraftForm } from './member-carrier-compat';
-import type { RuntimeDrafts } from './member-runtime-draft';
+import type { RuntimeChoice, RuntimeDrafts } from './member-runtime-draft';
 
 export interface MemberDraft {
+  /** Cached server observation for this exact pending launch; never a save payload or auth receipt. */
+  preparedRuntime?: RuntimeChoice;
   runtimeDrafts?: RuntimeDrafts;
   version: 1;
   form: HubCatEditorFormState;
@@ -22,6 +25,13 @@ export interface MemberDraft {
   strategyBaseline?: StrategyFormState | null;
   codexSettings?: CodexRuntimeSettings;
   codexBaseline?: CodexRuntimeSettings;
+  pendingWrite?: {
+    catId: string;
+    create: boolean;
+    form: HubCatEditorFormState;
+    payload: Record<string, unknown>;
+    context: CatPayloadContext;
+  };
 }
 
 export function changedFields(form: HubCatEditorFormState, baseline: CatData | null): number {
@@ -41,8 +51,11 @@ export function changedFields(form: HubCatEditorFormState, baseline: CatData | n
  * are rebased as a pair: combining the server's new value with the local
  * "explicit" marker claimed a choice the human never made for that value.
  */
-export function rebaseMemberDraft(draft: MemberDraft, latest: CatData): MemberDraft {
-  const before = initialState(draft.baseline);
+export function rebaseMemberDraft(
+  draft: MemberDraft,
+  latest: CatData,
+  before = initialState(draft.baseline),
+): MemberDraft {
   const form = initialState(latest);
   for (const key of Object.keys(draft.form) as (keyof HubCatEditorFormState)[]) {
     if (key === 'mcpSupport' || key === 'mcpSupportExplicit') continue;
@@ -80,6 +93,9 @@ export function readMemberDraft(key: string): MemberDraft | null {
           baseline: normalizeMemberDraftBaseline(draft.baseline),
           form: normalizeMemberDraftForm(draft.form, draft.baseline),
           ...(draft.runtimeDrafts ? { runtimeDrafts: normalizeRuntimeDrafts(draft.runtimeDrafts) } : {}),
+          ...(draft.pendingWrite
+            ? { pendingWrite: { ...draft.pendingWrite, form: normalizeMemberDraftForm(draft.pendingWrite.form) } }
+            : {}),
         }
       : null;
   } catch {
@@ -110,11 +126,14 @@ export function templateForm(
   for (let suffix = 2; used.has(alias.toLowerCase()); suffix++)
     alias = `@${template.nickname || template.name}${suffix}`;
   // Templates recommend tools, never model/effort overrides or authentication.
-  const recommended = /maine|缅因/i.test(template.id + template.name)
-    ? 'openai'
-    : /ragdoll|布偶/i.test(template.id + template.name)
-      ? 'anthropic'
-      : current.clientId;
+  const recommended =
+    template.id === 'dsh'
+      ? 'acp'
+      : /maine|缅因/i.test(template.id + template.name)
+        ? 'openai'
+        : /ragdoll|布偶/i.test(template.id + template.name)
+          ? 'anthropic'
+          : current.clientId;
   return {
     ...initialState(),
     catId: id,
@@ -130,6 +149,7 @@ export function templateForm(
     mentionPatterns: alias,
     clientId: recommended,
     carrier: recommended === 'openai' ? 'app_server' : recommended === 'acp' ? 'acp' : 'cli',
+    ...(template.id === 'dsh' ? { acpCommand: 'dsh', acpStartupArgs: '--profile acp' } : {}),
     defaultModel: '',
     cliEffort: '',
     accountRef: '',

@@ -8,7 +8,8 @@
  *   pnpm worktree:new <path> --declare-only --owner opus5 --policy never        # declare an existing one
  *
  * Policies: merged (default; quarantined 7 idle days after its content reached origin/main), ttl
- * (--ttl-days N), never. The declaration lives in the worktree's own config (`git config --worktree`,
+ * (--ttl-days N), never, or disposable (owner finish after a published upstream). The declaration lives
+ * in the worktree's own config (`git config --worktree`,
  * requires extensions.worktreeConfig) or, for a standalone clone, its `--local` config — never the shared
  * repository config.
  *
@@ -16,7 +17,7 @@
  * declaration fails, the new worktree and branch are removed again so nothing half-created is left behind.
  */
 import { fileURLToPath } from 'node:url';
-import { deferredMedia, initializeLightCheckout } from './lib/worktree-light.mjs';
+import { createCheckout } from './lib/worktree-checkout.mjs';
 import { originFromEnvironment, validateOrigin } from './lib/worktree-origin.mjs';
 import { LIFECYCLE_POLICIES } from './lib/worktree-reaper-core.mjs';
 import { checkoutKind, git } from './lib/worktree-reaper-probes.mjs';
@@ -77,6 +78,7 @@ export function createWorktree({
   ttlDays,
   now,
   full = false,
+  checkoutOptions,
   declare = declareLifecycle,
   origin,
 }) {
@@ -88,28 +90,23 @@ export function createWorktree({
   if (!git(repo, ['rev-parse', '--verify', '--quiet', `${base}^{commit}`]).ok) {
     throw new Error(`invalid --base ${base}: not a commit in this repository (fetch it first?)`);
   }
-  const deferred = full ? null : deferredMedia(repo, base);
-  mustGit(
+  return createCheckout({
     repo,
-    ['worktree', 'add', ...(full ? [] : ['--no-checkout']), path, ...(branch ? ['-b', branch] : []), base],
-    'worktree add',
-  );
-  try {
-    if (deferred) initializeLightCheckout(path, deferred);
-    declare(path, { owner, policy, ttlDays, now, origin });
-  } catch (err) {
-    // Fresh and clean by construction: remove without --force (anything unexpected makes git refuse).
-    const removed = git(repo, ['worktree', 'remove', path]).ok;
-    if (removed && branch) git(repo, ['branch', '-D', branch]); // created just now by `-b`, holds no commits
-    err.message += removed ? ' (the new worktree was rolled back)' : ` (rollback failed: remove ${path} by hand)`;
-    throw err;
-  }
+    path,
+    branch,
+    base,
+    full,
+    checkoutOptions,
+    afterCheckout: () => declare(path, { owner, policy, ttlDays, now, origin }),
+  });
 }
 
 function main(argv) {
   const path = argv[0];
   if (!path || path.startsWith('--')) {
-    throw new Error('usage: worktree-new <path> --branch <name> [--owner <catId>] [--policy merged|ttl|never]');
+    throw new Error(
+      'usage: worktree-new <path> --branch <name> [--owner <catId>] [--policy merged|ttl|never|disposable]',
+    );
   }
   const ttlRaw = flag(argv, '--ttl-days');
   const decl = {
@@ -124,10 +121,11 @@ function main(argv) {
     ttlDays: ttlRaw === undefined ? undefined : Number(ttlRaw),
   };
   if (argv.includes('--declare-only')) {
+    if (decl.policy === 'disposable') throw new Error('disposable policy must be declared when creating a checkout');
     declareLifecycle(path, decl);
   } else {
     const repo = mainRepoFrom(process.cwd());
-    createWorktree({
+    const checkout = createWorktree({
       repo,
       path,
       branch: flag(argv, '--branch'),
@@ -135,6 +133,7 @@ function main(argv) {
       full: argv.includes('--full'),
       ...decl,
     });
+    console.log(`[worktree-new] checkout ${JSON.stringify(checkout)}`);
   }
   console.log(`[worktree-new] ${path} declared owner=${decl.owner} policy=${decl.policy}`);
   return 0;

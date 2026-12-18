@@ -2,12 +2,11 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { PluginManifest } from '@clowder-ai/plugin-contract';
-import { PLUGIN_ARCHIVE_BUDGET } from './archive-preflight.js';
 import type { PluginManifestValidator } from './package-staging.js';
 import { stageVerifiedPackageArchive } from './package-staging.js';
-import { readVerifiedPackageStaticFile } from './package-static-file.js';
+import type { PackageLocatePhase, PackageTreeSize } from './package-staging-diagnostics.js';
+import { readVerifiedPackageConsoleFiles, readVerifiedPackageStaticFile } from './package-static-file.js';
 import {
-  ExternalPluginRuntimeError,
   type VerifiedPluginPackage,
   type VerifiedPluginPackageLocator,
   type VerifiedPluginStaticFile,
@@ -37,12 +36,20 @@ export class FilesystemVerifiedPluginPackageLocator implements VerifiedPluginPac
     return resolve(this.packagesRoot, packageDirectoryName(packageDigest));
   }
 
-  resolveInstalledPackage(packageDigest: string): Promise<VerifiedPluginPackage> {
+  resolveInstalledPackage(
+    packageDigest: string,
+    onLocatePhase?: (phase: PackageLocatePhase) => void,
+    onTreeProgress?: (size: Readonly<PackageTreeSize>) => void,
+    signal?: AbortSignal,
+  ): Promise<VerifiedPluginPackage> {
     return stageVerifiedPackageArchive({
       artifactRoot: this.packageRoot(packageDigest),
       packagesRoot: this.packagesRoot,
       packageDigest,
       tarBin: this.tarBin,
+      ...(signal ? { signal } : {}),
+      ...(onLocatePhase === undefined ? {} : { onLocatePhase }),
+      ...(onTreeProgress === undefined ? {} : { onTreeProgress }),
       ...(this.validateManifest === undefined ? {} : { validateManifest: this.validateManifest }),
     });
   }
@@ -61,17 +68,20 @@ export class FilesystemVerifiedPluginPackageLocator implements VerifiedPluginPac
     });
   }
 
+  readInstalledConsoleFiles(packageDigest: string) {
+    return readVerifiedPackageConsoleFiles({
+      artifactRoot: this.packageRoot(packageDigest),
+      packagesRoot: this.packagesRoot,
+      packageDigest,
+      ...(this.validateManifest === undefined ? {} : { validateManifest: this.validateManifest }),
+    });
+  }
+
   async readArchiveStaticFile(
     packageDigest: string,
     bytes: Uint8Array,
     selectFile: (manifest: PluginManifest) => string,
   ): Promise<VerifiedPluginStaticFile> {
-    if (bytes.byteLength > PLUGIN_ARCHIVE_BUDGET.compressedBytes) {
-      throw new ExternalPluginRuntimeError(
-        'PACKAGE_AUTHORITY_MISMATCH',
-        'static archive compressed byte limit exceeded',
-      );
-    }
     await mkdir(this.packagesRoot, { recursive: true, mode: 0o700 });
     const candidate = await mkdtemp(resolve(this.packagesRoot, '.static-candidate-'));
     try {

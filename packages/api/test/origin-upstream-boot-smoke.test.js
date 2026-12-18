@@ -4,12 +4,12 @@
  *
  * Locks the Hub cold-start composition seam from packages/api/src/index.ts:
  *   1) accountStartupHook (migrate + inspect; unavailable accounts warn, do not abort)
- *   2) first syncAgentRegistry ACP path (createAcpServiceForConfig per member)
+ *   2) first syncAgentRegistry ACP path (prepareConfiguredAcpMember per member)
  *
  * Production previously ran registry sync before accountStartupHook; that order
  * is inverted so fail-fast store adjudication precedes ACP registration.
  * This test follows that locked order. Full Fastify boot / warmL0 remain out of
- * scope — the seam under test is accountStartupHook → createAcpServiceForConfig.
+ * scope — the seam under test is accountStartupHook → prepareConfiguredAcpMember.
  */
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -24,8 +24,8 @@ const API_INDEX_SOURCE = join(__dirname, '..', 'src', 'index.ts');
 
 const { accountStartupHook } = await import('../dist/config/account-startup.js');
 const { resetMigrationState, writeCatalogAccount } = await import('../dist/config/catalog-accounts.js');
-const { createAcpServiceForConfig } = await import(
-  '../dist/domains/cats/services/agents/providers/acp/AcpServiceFactory.js'
+const { prepareConfiguredAcpMember } = await import(
+  '../dist/domains/cats/services/agents/session-contract/configured-acp-member.js'
 );
 const { getAcpConfig, loadCatConfig, toAllCatConfigs, _resetCachedConfig } = await import(
   '../dist/config/cat-config-loader.js'
@@ -158,68 +158,37 @@ describe('origin↔upstream Hub boot smoke', () => {
 
     const templatePath = join(projectRoot, 'cat-template.json');
     const all = toAllCatConfigs(loadCatConfig(templatePath));
-    const poolRegistry = new Map();
+    const members = [];
     t.after(async () => {
-      await Promise.all([...poolRegistry.values()].map((pool) => pool.closeAll?.()));
+      await Promise.all(members.map((member) => member.stop()));
       rmSync(dshRoot, { recursive: true, force: true });
       rmSync(zcodeBinDir, { recursive: true, force: true });
     });
-    const warnings = [];
-    const log = {
-      info() {},
-      warn(obj, msg) {
-        warnings.push({ obj, msg });
-      },
-    };
 
-    // Mirror syncAgentRegistry ACP branch: create services for home ACP members.
-    /** @type {Record<string, unknown>} */
-    const registered = {};
     for (const id of ['grok-build', 'dsh', 'zcode']) {
       const config = all[id];
       assert.ok(config, `${id} must exist in cat-template roster`);
       const acpConfig = getAcpConfig(id, projectRoot);
       assert.ok(acpConfig, `${id} must have acp config`);
-      const service = await createAcpServiceForConfig({
-        projectRoot,
-        profileId: id,
-        config,
-        effectiveModel: config.defaultModel,
-        acpConfig,
-        poolRegistry,
-        log,
-      });
-      registered[id] = service;
+      const member = await prepareConfiguredAcpMember({ projectRoot, config, model: config.defaultModel, acpConfig });
+      assert.ok(member.service, `${id} must have an invocation service`);
+      members.push(member);
     }
 
-    // Torn binding after DSH-capable factory must skip, not throw (cross-path).
-    const torn = await createAcpServiceForConfig({
-      projectRoot,
-      profileId: 'boot-torn-dsh',
-      config: {
-        ...all.dsh,
-        id: 'boot-torn-dsh',
-        accountRef: 'torn-boot-account',
-        clientId: 'anthropic',
-        provider: 'anthropic',
-      },
-      effectiveModel: all.dsh.defaultModel,
-      acpConfig: { ...getAcpConfig('dsh', projectRoot), command: 'dsh' },
-      poolRegistry,
-      log,
-    });
-
-    assert.ok(registered['grok-build'], 'grok-build must register on boot path');
-    assert.ok(registered.dsh, 'dsh must register when ACP demo fixture is present');
-    assert.ok(registered.zcode, 'zcode must register when zcode.bin fixture is present');
-    assert.equal(torn, null, 'torn account must skip ACP registration without aborting boot');
-    assert.ok(
-      warnings.some(
-        (entry) =>
-          String(entry.msg ?? '').includes('could not be adjudicated') ||
-          String(entry.obj?.err?.message ?? entry.obj?.reason ?? '').includes('torn credential'),
-      ),
-      `expected rejected-account warning during boot sync, got ${JSON.stringify(warnings)}`,
+    await assert.rejects(
+      prepareConfiguredAcpMember({
+        projectRoot,
+        config: {
+          ...all.dsh,
+          id: 'boot-torn-dsh',
+          accountRef: 'torn-boot-account',
+          clientId: 'anthropic',
+          provider: 'anthropic',
+        },
+        model: all.dsh.defaultModel,
+        acpConfig: { ...getAcpConfig('dsh', projectRoot), command: 'dsh' },
+      }),
+      (error) => error.reason?.code === 'rejected-account-binding' && /torn credential/i.test(error.message),
     );
   });
 });

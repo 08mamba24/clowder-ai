@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { copyManagedGhCohort } from './helpers/managed-gh-cohort.js';
 import { nativeHookPrograms, nativeHookTestEnv } from './helpers/native-hook-programs.js';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'f306-home-provider-')));
@@ -102,7 +103,9 @@ test('real gh entry preserves inherited lookup and refuses inline selectors', ()
   const evilBin = join(ordinary, 'evilbin');
   mkdirSync(evilBin);
   writeFileSync(join(evilBin, 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-  writeFileSync(gh, readFileSync(new URL('../../../scripts/guarded-bin/gh', import.meta.url)), { mode: 0o700 });
+  // The guard trusts a managed entry only together with the package-local modules it
+  // would load, so the fixture stages the reviewed cohort like a real deployment.
+  copyManagedGhCohort(runtime);
   writeFileSync(delegate, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   const savedPath = process.env.PATH;
   const savedDelegate = process.env.CAT_CAFE_REAL_GH_PATH;

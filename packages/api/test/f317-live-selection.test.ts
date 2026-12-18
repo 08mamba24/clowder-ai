@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CONCIERGE_CONFIG_DEFAULTS, createCatId } from '@cat-cafe/shared';
+import { createCatId } from '@cat-cafe/shared';
 import {
-  resolveLiveCompanionSelection,
+  resolveLiveCompanionSelection as resolveSelection,
   sameLiveExecutionSelection,
 } from '../src/domains/concierge/live/live-companion-selection.js';
 
@@ -13,7 +13,20 @@ const cat = (id: string, clientId: 'openai' | 'anthropic', isDefaultVariant = fa
   isDefaultVariant,
 });
 const cats = [cat('opus', 'anthropic', true), cat('codex-alternate', 'openai'), cat('codex', 'openai', true)];
-const config = { ...CONCIERGE_CONFIG_DEFAULTS, dutyCatProfileId: 'opus', displayName: '我的猫' };
+const config = {
+  dutyCatProfileId: 'opus',
+  displayName: '我的猫',
+  skin: 'xianxian-codex' as const,
+  personaTone: '温暖、简短、不啰嗦',
+};
+
+const resolveLiveCompanionSelection = (
+  config: Parameters<typeof resolveSelection>[0],
+  cats: readonly (ReturnType<typeof cat> & { provider?: string; nickname?: string })[],
+) =>
+  resolveSelection(config, cats, (id) =>
+    cats.some((cat) => cat.id === id && cat.clientId === 'openai' && !cat.provider),
+  );
 
 test('non-OpenAI duty keeps its identity while the explicit catalog default carries Live', () => {
   for (const candidates of [cats, [...cats].reverse()]) {
@@ -77,4 +90,16 @@ test('presentation changes do not rebind execution; duty or carrier changes inva
     ),
     false,
   );
+});
+
+test('only the active declared carrier may own Live, including a non-Codex default', () => {
+  const cli = cat('classic-codex-cli', 'openai', true);
+  const declared = cat('registered-live', 'anthropic', true);
+  const eligible = (catId: string) => catId === declared.id;
+  const selected = resolveSelection({ ...config, dutyCatProfileId: cli.id }, [cli, declared], eligible);
+  assert.equal(selected.duty.catId, cli.id);
+  assert.equal(selected.carrier.catId, declared.id);
+  assert.throws(() => resolveSelection({ ...config, dutyCatProfileId: cli.id }, [cli], eligible), {
+    code: 'live_carrier_unavailable',
+  });
 });

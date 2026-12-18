@@ -10,6 +10,7 @@ const EFFECTS = new Set([
   'repository_rewrite',
   'remote_mutation',
   'service_mutation',
+  'auth_mutation',
   'unknown',
 ]);
 
@@ -25,6 +26,7 @@ const TARGETS = new Set([
 /** Pure provider-neutral policy. Filesystem capability remains outside this guard. */
 export function decideNativeEffect(candidate) {
   if (!isCandidate(candidate)) return deny(candidate, 'invalid_candidate');
+  if (candidate.effect === 'auth_mutation') return deny(candidate, 'native_auth_mutation');
   // #4807 conservative line first: the two literal sanctuaries deny even an
   // unrecognised effect — an unparseable command touching runtime/Redis must
   // never be deferred into the wild. Other targets defer unknown effects.
@@ -49,9 +51,11 @@ export function decideNativeEffect(candidate) {
 }
 
 // Deny = recognised dangerous effect on a protected target (operator: fail closed on the physical target,
-// ordinary targets go to sandbox/permission/custody). `unknown` still denies on the two literal
-// sanctuaries, runtime and Redis 6399 -- #4807's conservative line, named in argv, cwd or redirection:
-// an unparseable command touching a sanctuary must never be deferred into the wild.
+// ordinary targets go to sandbox/permission/custody). An unrecognised effect is
+// deferred above; it is neither a proved read nor evidence of a mutation.
+// `unknown` still denies on the two literal sanctuaries, runtime and Redis 6399 --
+// #4807's conservative line, named in argv, cwd or redirection: an unparseable
+// command touching a sanctuary must never be deferred into the wild.
 const PROTECTED_SANCTUARY_KINDS = new Set(['runtime_sanctuary', 'redis_sanctuary']);
 const PROTECTED_POLICIES = {
   runtime_sanctuary: (candidate) =>

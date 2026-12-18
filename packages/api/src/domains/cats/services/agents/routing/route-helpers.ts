@@ -12,12 +12,13 @@ import type {
   RichBlockBase,
   RoutingPreflightDecisionV1,
 } from '@cat-cafe/shared';
-import { catRegistry, isCrossThreadProvenance } from '@cat-cafe/shared';
+import { catRegistry, extractAppendedRecallMetaBlock, isCrossThreadProvenance } from '@cat-cafe/shared';
 import { resolveUnboundHistoryContextTokenCeiling } from '../../../../../config/context-capacity.js';
 import { DEFAULT_HIERARCHICAL_CONTEXT } from '../../../../../config/hierarchical-context-config.js';
 import { createModuleLogger } from '../../../../../infrastructure/logger.js';
 import type { CallerTraceContext } from '../../../../../infrastructure/telemetry/genai-semconv.js';
 import { visibilityCursorDeferredBoundaryRejected } from '../../../../../infrastructure/telemetry/instruments.js';
+import { SessionCacheReadService } from '../../session/cache/SessionCacheReadService.js';
 import { isHomeSession } from '../../session/session-scope.js';
 import {
   assertCanonicalVisibilityCursor,
@@ -34,9 +35,7 @@ const log = createModuleLogger('context-transport');
 const PROMPT_MESSAGE_SAFETY_CHAR_LIMIT = 100_000;
 
 import { estimateTokens } from '../../../../../utils/token-counter.js';
-import { matchExplicitApprovedTasteTrigger } from '../../../../memory/cue/ExplicitApprovedTasteTriggerCatalog.js';
-import type { MemoryCueOpportunitySeed } from '../../../../memory/cue/MemoryCueInvocationPromptService.js';
-import type { NudgeProcessResult } from '../../../../memory/EntityNudgeService.js';
+import { sliceUnicodeSafe } from '../../../../../utils/unicode-safe-slice.js';
 import { formatRoadmapPointer, readNavigationRoadmap } from '../../../../workspace/thread-roadmap-source.js';
 import type { CloudDispatchProvenance } from '../../cloud-bridge/types.js';
 import { buildMessageMap, formatMessage } from '../../context/ContextAssembler.js';
@@ -73,25 +72,25 @@ import type { InvocationDeps } from '../invocation/invoke-single-cat.js';
 import type { OwnerAuthProvenance } from '../invocation/owner-auth-provenance.js';
 import { extractRecentArtifacts, mergeLedger } from './artifact-tracking.js';
 import { appendContextAttachmentsToPrompt } from './context-attachment-prompt.js';
-import type { CoverageMap, ScoredMessage } from './context-transport.js';
+import type { ContextWindowSupplement, CoverageMap, ScoredMessage } from './context-transport.js';
 import {
   buildCoverageMap,
   buildTombstone,
   detectRecentBurst,
   formatAnchors,
-  formatRecallPointer,
   formatTombstone,
-  recallEvidenceWithProvenance,
   scrubToolPayloads,
   selectAnchors,
   stripStructuralEnvelope,
 } from './context-transport.js';
-import { legacyBatonHasSucceededReply, recoverableDeliveryBoundary } from './delivery-boundary-recovery.js';
+import { recoverableDeliveryBoundary } from './delivery-boundary-recovery.js';
 import type { HumanDispositionInvocationOrigin } from './human-disposition-invocation-origin.js';
-import { extractBatonContext, formatNavigationHeader, summarizeActiveTasks } from './navigation-context.js';
+import { formatNavigationHeader, type NavigationContext, summarizeActiveTasks } from './navigation-context.js';
+import { type InvocationSource, resolveInvocationSources } from './navigation-sources.js';
 import { isSameUserWaveSiblingReply } from './same-user-wave-sibling.js';
 import { projectRankedSource, rankArtifactSources, selectDirectiveSources } from './source-ranking.js';
 import { resolveReachableArtifactRefs } from './source-reachability.js';
+import { formatMessageContextDrill } from './thread-drill-pointer.js';
 
 /**
  * P1 R7 fix: Shared pure helper for context budget calculation.
@@ -107,14 +106,14 @@ export function computeContextBudget(params: {
   historyTokenCeiling: number;
   systemPartsTokens: number;
   promptTokens: number;
-  nudgeTokens: number;
+  additionTokens: number;
 }): number {
   const remaining = Math.max(
     0,
     params.inputCeilingTokens -
       params.systemPartsTokens -
       params.promptTokens -
-      params.nudgeTokens -
+      params.additionTokens -
       BUDGET_RESERVED_TOKENS,
   );
   return Math.min(remaining, params.historyTokenCeiling);
@@ -127,26 +126,24 @@ export interface RouteBroadcaster {
 
 /** Dependencies shared across route strategies */
 export interface RouteStrategyDeps {
-  messageSearchAnswerService?: import('../../../../memory/MessageSearchAnswerPublicationService.js').MessageSearchAnswerPublicationService;
+  conciergeMessageSearch?: (scope: {
+    userId: string;
+    threadId: string;
+    sourceMessageId?: string;
+  }) => import('../../../../concierge/concierge-message-search.js').ConciergeMessageSearch;
+  addressedPlugins?: import('../../../../plugin/manager/addressing/plugin-addressed-targets.js').PluginAddressedTargets;
   routingDispatchPreflight?: import('../../../../routing-context/RoutingDispatchPreflightPort.js').RoutingDispatchPreflightPort;
   services: Record<string, AgentService>;
+  /** Rebuild stale configuration before retrying preflight; never invokes a provider. */
+  refreshServices?: () => Promise<void>;
   unavailableServices?: ReadonlyMap<string, AgentRegistrationFailure>;
   invocationDeps: InvocationDeps;
-  dotReplyTarget?: (
-    source: import('../../cloud-bridge/dot/dot-reply-authority.js').DotReplyCandidate,
-  ) => Promise<boolean>;
   messageStore: IMessageStore;
   deliveryCursorStore?: DeliveryCursorStore;
   /** #80: Streaming draft persistence store */
   draftStore?: IDraftStore;
   /** F079 Bug 2: Optional broadcaster for real-time vote result delivery */
   socketManager?: RouteBroadcaster;
-  /** F129: Pack store for loading active packs at invocation time */
-  packStore?: import('../../../../packs/PackStore.js').PackStore;
-  /** F148: Evidence store for context recall (optional, fail-open) */
-  evidenceStore?: import('../../../../memory/interfaces.js').IEvidenceStore;
-  /** F282 Phase A: lane-neutral proactive memory prompt carrier. */
-  proactiveMemoryNudgeService?: import('../../../../memory/ProactiveMemoryNudgeService.js').ProactiveMemoryNudgeService;
   /** F281 Phase C: exact-subject correction carrier, gated by independent invocation origin. */
   humanDispositionFeedbackContextService?: import('../../../../human-disposition/HumanDispositionFeedbackContextService.js').HumanDispositionFeedbackContextService;
   /** F150: Tool usage counter (fire-and-forget INCR on tool_use events) */
@@ -162,10 +159,6 @@ export interface RouteStrategyDeps {
   threadExecutionSituationSource?: import('../invocation/thread-execution-situation.js').ThreadExecutionSituationSource;
   /** F222: Frustration auto-issue store (optional, fail-open) */
   frustrationIssueStore?: import('../../stores/ports/FrustrationIssueStore.js').IFrustrationIssueStore;
-  /** F093: World context provider for world-building mode (optional, fail-open) */
-  worldContextProvider?: import('../../../../world/WorldContextProvider.js').WorldContextProvider;
-  /** F093: World store for thread→world lookup (optional, fail-open) */
-  worldStore?: import('../../../../world/interfaces.js').IWorldStore;
   /** F233 Phase B (B2): Ball-custody ingest — fire-and-forget 旁路写球权事件（append + appended-guard apply）。optional, fail-open */
   ballCustody?: import('../../../../ball-custody/BallCustodyIngest.js').IBallCustodyIngest;
   /** F167 Phase T: read-only turn-scoped stop-gate projection. */
@@ -176,8 +169,6 @@ export interface RouteStrategyDeps {
   freshnessEventLog?: import('../../freshness/FreshnessAttentionEventLog.js').FreshnessAttentionEventLog;
   /** F254 Phase E: single output-commit boundary backed by a persistent catch closure. */
   freshnessOutputCommitCoordinator?: import('../../freshness/glass-box/FreshnessOutputCommitCoordinator.js').FreshnessOutputCommitCoordinator;
-  /** F276: owner-scoped live proposal state injected before every model invocation. */
-  personMemoryProposalStatusContextResolver?: import('../../../../memory/people/PersonMemoryProposalStatusContextResolver.js').PersonMemoryProposalStatusContextResolver;
 }
 
 /** Mutable context for tracking persistence failures across the generator boundary.
@@ -271,8 +262,6 @@ export function mergePersistedPromptMessages(
 export interface RouteOptions {
   /** Trusted Queue provenance for comparing B with C; never an execution grant. */
   routingAdmission?: import('@cat-cafe/shared').RoutingAdmissionProvenanceV1;
-  /** Server-owned ingress only; never copied from an HTTP/MCP request body. */
-  contextSourceIngress?: import('../../../../memory/cue/ContextSourceAdmission.js').ContextSourceIngress;
   /** Persist the exact policy refusal before publishing its receipt; Queue owns recovery. */
   onRoutingPreflightRejected?: (target: RoutingPreflightDecisionV1['targets'][number]) => Promise<void>;
   /** Server-owned one-shot owner click for this exact pending target. */
@@ -287,6 +276,7 @@ export interface RouteOptions {
   routingContextIntent?: 'review' | 'architecture';
   /** Authentication-grade owner provenance propagated unchanged to every child invocation. */
   ownerAuthProvenance?: OwnerAuthProvenance;
+  ownerInput?: 'queued';
   /** F281 Phase C: explicit first-party ingress provenance; omitted legacy callers fail closed. */
   humanDispositionInvocationOrigin?: HumanDispositionInvocationOrigin;
   /** Canonical Queue source class for admission/retry policy. */
@@ -310,10 +300,6 @@ export interface RouteOptions {
   /** F117 KD-22 (J4): Queue-owned stop for one member whose output timeout fired. Absent → no timeout. */
   stopMember?: import('../invocation/member-output-timeout.js').MemberTimeoutStop | undefined;
   promptTags?: readonly string[] | undefined;
-  /** Trusted server-owned Cue seeds supplied by connector/workflow ingress. */
-  memoryCueOpportunitySeeds?: readonly MemoryCueOpportunitySeed[] | undefined;
-  /** F276 trial: source-only ASR scenes from exact persisted Queue messages. */
-  asrPersonMemoryScenes?: readonly import('../../../../memory/people/AsrPersonMemoryOpportunityPromptService.js').BoundAsrPersonMemoryScene[];
   /** Pre-assembled context (deprecated: use history for per-cat budget) */
   contextHistory?: string | undefined;
   /** Raw thread history for per-cat context assembly */
@@ -424,6 +410,11 @@ export interface RouteOptions {
         seenAt: number;
       }) => Promise<void>)
     | undefined;
+  /** Give the Queue owner the final binding rejection before any child is admitted. */
+  onExecutionBindingRejected?: (
+    catId: CatId,
+    reason: 'execution_binding_conflict' | 'execution_binding_unavailable',
+  ) => Promise<boolean>;
   /** Create the exact child's durable processing response before provider startup. */
   onLifecycleInvocationStarted?:
     | ((input: {
@@ -479,145 +470,6 @@ export type RouteExecutionOptions = Omit<
   callerTraceContext?: CallerTraceContext;
 };
 
-const TASTE_JUDGMENT_STAGES = new Set(['quality_gate', 'review']);
-const TASTE_JUDGMENT_SKILLS = new Set(['writing-plans', 'co-creation-docs', 'fresh-context-review', 'request-review']);
-
-export function subjectSeenCueSeeds(input: {
-  result: NudgeProcessResult;
-  sourceMessageId: string | undefined;
-  occurredAt: number;
-}): Array<Extract<MemoryCueOpportunitySeed, { kind: 'subject_seen' }>> {
-  const sourceMessageId = input.sourceMessageId;
-  if (!sourceMessageId) return [];
-  return input.result.nudges.flatMap((nudge) =>
-    nudge.entityId?.startsWith('person:') && nudge.sourceRevision
-      ? [
-          {
-            kind: 'subject_seen' as const,
-            producer: 'entity_nudge' as const,
-            occurredAt: input.occurredAt,
-            payload: {
-              entityId: nudge.entityId,
-              matchedAlias: nudge.matchedAlias,
-              sourceMessageId,
-              sourceRevision: nudge.sourceRevision,
-            },
-          },
-        ]
-      : [],
-  );
-}
-
-export function judgmentSurfaceCueSeeds(input: {
-  sopStageHint?: { stage: string; suggestedSkill: string; suggestedSkillSource: string; featureId: string };
-  promptTags?: readonly string[];
-  occurredAt: number;
-}): MemoryCueOpportunitySeed[] {
-  const hint = input.sopStageHint;
-  if (!hint || !TASTE_JUDGMENT_STAGES.has(hint.stage) || !/^F\d{3,}$/.test(hint.featureId)) {
-    return [];
-  }
-  const explicitSkill = input.promptTags
-    ?.map((tag) => tag.match(/^skill:(.+)$/)?.[1])
-    .find((skill): skill is string => typeof skill === 'string' && TASTE_JUDGMENT_SKILLS.has(skill));
-  const selectedSkill = explicitSkill ?? hint.suggestedSkill;
-  const selectionSource = explicitSkill
-    ? ('explicit_prompt_tag' as const)
-    : hint.suggestedSkillSource === 'override'
-      ? ('override' as const)
-      : null;
-  if (!selectionSource || !TASTE_JUDGMENT_SKILLS.has(selectedSkill)) return [];
-  return [
-    {
-      kind: 'judgment_surface_entered',
-      producer: 'workflow_sop',
-      occurredAt: input.occurredAt,
-      payload: {
-        stage: hint.stage as 'quality_gate' | 'review',
-        selectedSkill: selectedSkill as
-          | 'writing-plans'
-          | 'co-creation-docs'
-          | 'fresh-context-review'
-          | 'request-review',
-        selectionSource,
-        featureId: hint.featureId,
-      },
-    },
-  ];
-}
-
-export function explicitApprovedTasteCueSeeds(input: {
-  message: string;
-  sourceMessageId: string | undefined;
-  ownerOriginEligible: boolean;
-  occurredAt: number;
-}): Array<Extract<MemoryCueOpportunitySeed, { kind: 'approved_taste_invoked' }>> {
-  if (!input.ownerOriginEligible || !input.sourceMessageId) return [];
-  const trigger = matchExplicitApprovedTasteTrigger(stripStructuralEnvelope(input.message));
-  if (!trigger) return [];
-  return [
-    {
-      kind: 'approved_taste_invoked',
-      producer: 'owner_message',
-      occurredAt: input.occurredAt,
-      payload: {
-        triggerKey: trigger.triggerKey,
-        sourceMessageId: input.sourceMessageId,
-      },
-    },
-  ];
-}
-
-function oneExactRef(message: string, pattern: RegExp): string | null {
-  const refs = [...new Set([...message.matchAll(pattern)].map((match) => match[0].toUpperCase()))];
-  return refs.length === 1 ? refs[0] : null;
-}
-
-/**
- * F312 Phase D: lane-owned, bounded task predicates for operational knowledge.
- * The producer carries only one exact canonical coordinate; source resolution and
- * authority checks remain in the Decision and Project Knowledge lanes.
- */
-export function operationalKnowledgeCueSeeds(input: {
-  message: string;
-  sourceMessageId: string | undefined;
-  ownerOriginEligible: boolean;
-  sopStageHint?: { stage: string; suggestedSkill: string; suggestedSkillSource: string; featureId: string };
-  occurredAt: number;
-}): MemoryCueOpportunitySeed[] {
-  if (!input.sourceMessageId) return [];
-  const currentMessage = stripStructuralEnvelope(input.message);
-  const seeds: MemoryCueOpportunitySeed[] = [];
-  if (input.ownerOriginEligible) {
-    const decisionAnchor = oneExactRef(currentMessage, /\bADR-\d{3}\b/giu);
-    if (decisionAnchor) {
-      seeds.push({
-        kind: 'accepted_decision_required',
-        producer: 'owner_message',
-        occurredAt: input.occurredAt,
-        payload: { decisionAnchor, sourceMessageId: input.sourceMessageId },
-      });
-    }
-  }
-
-  const workflowFeature = input.sopStageHint?.featureId;
-  const explicitFeature = input.ownerOriginEligible ? oneExactRef(currentMessage, /\bF\d{3,}\b/giu) : null;
-  const featureId = workflowFeature && /^F\d{3,}$/.test(workflowFeature) ? workflowFeature : explicitFeature;
-  if (featureId) {
-    seeds.push({
-      kind: 'project_source_required',
-      producer: 'task_context',
-      occurredAt: input.occurredAt,
-      payload: {
-        featureId,
-        selectionSource: workflowFeature === featureId ? 'workflow_feature' : 'explicit_owner_reference',
-        sourceMessageId: input.sourceMessageId,
-      },
-    });
-  }
-  return seeds;
-}
-
 function canonicalDeferredBoundary(
   candidate: string | undefined,
   source: string,
@@ -653,19 +505,18 @@ export interface IncrementalContextResult {
   degradation?: string;
   /** Phase E: Coverage map for context briefing surface (only present when smart window triggered) */
   coverageMap?: CoverageMap;
+  contextWindowSupplement?: ContextWindowSupplement;
   /** Phase E: Briefing context data for AC-E4 expanded view */
   briefingContext?: {
     threadMemorySummary?: string;
     anchorSummaries?: string[];
-    baton?: import('./navigation-context.js').BatonContext;
+    sources?: readonly InvocationSource[];
     activeTasks?: import('./navigation-context.js').TaskSummary[];
     recentArtifacts?: import('./artifact-tracking.js').RecentArtifact[];
     rankedSources?: import('./source-ranking.js').RankedSource[];
   };
   /** F148 Phase F: Navigation context header (injected on ALL paths — KD-7) */
   navigationHeader?: string;
-  /** F263: only cold-context evidence lines that survived final token trimming. */
-  pushRecallPresentations?: import('../../../../memory/f200-types.js').PushRecallPresentation[];
   /** F153/F296: bounded refs-only explanation of the final message window. */
   projectionAudit?: IncrementalProjectionAudit;
 }
@@ -1011,11 +862,13 @@ export function toStoredToolEvent(
   if (msg.type === 'tool_result') {
     const raw = (msg.content ?? '').trimEnd();
     const detail = raw.length > 0 ? truncateDetail(raw, 1500) : '(no output)';
+    const resultMeta = msg.content === undefined ? undefined : extractAppendedRecallMetaBlock(msg.content);
     return {
       ...instance,
       type: 'tool_result',
       label: `${msg.catId as string} ← result`,
       detail,
+      ...(resultMeta ? { resultMeta } : {}),
       ...(inputDetail !== undefined ? { inputDetail } : {}),
       timestamp: msg.timestamp,
       ...(msg.toolUseId ? { toolUseId: msg.toolUseId } : {}),
@@ -1034,6 +887,7 @@ const USER_FACING_SYSTEM_INFO_TYPES = new Set([
   // and the reader both see it, so it must survive refresh like any other user-facing notice.
   'a2a_multi_target_serialized',
   'cloud_bridge_status',
+  'default_workspace',
   'governance_blocked',
   'invocation_preempted',
   // F215 BLOCKING 1 fix: relay signal produces a user-visible text card before this signal,
@@ -1407,11 +1261,14 @@ export interface IncrementalContextOptions {
   sameUserWaveTriggerMessageId?: string;
   /** A directly addressed same-route A2A trigger remains visible despite that isolation. */
   exactA2ATriggerMessageId?: string;
+  /** Actual Queue/dispatch inputs for this invocation, including merged members. */
+  invocationInputMessageIds?: readonly string[];
   /**
    * F296 B3b-1: provider/epoch-owned continuity decision. Production routes
    * pass this only from InvocationParams.contextPromptFactory, after preflight.
    */
   contextProjection?: ContextModeProjection;
+  replaySealedHistory?: boolean;
 }
 
 /** One mapper for every route surface consuming an epoch-owner decision. */
@@ -1671,6 +1528,11 @@ interface ProjectionAuditCandidate {
 
 interface ProjectionAuditCapture {
   candidates: ProjectionAuditCandidate[];
+  navigation?: {
+    context: NavigationContext;
+    header: string;
+    explicitInputIds: ReadonlySet<string>;
+  };
 }
 
 const PROJECTION_AUDIT_SAMPLE_LIMIT = 16;
@@ -1709,7 +1571,7 @@ export async function assembleIncrementalContext(
   options?: IncrementalContextOptions,
 ): Promise<IncrementalContextResult> {
   const auditCapture: ProjectionAuditCapture = { candidates: [] };
-  const result = await assembleIncrementalContextInternal(
+  let result = await assembleIncrementalContextInternal(
     deps,
     userId,
     threadId,
@@ -1719,6 +1581,35 @@ export async function assembleIncrementalContext(
     options,
     auditCapture,
   );
+  if (auditCapture.navigation) {
+    const { context, header, explicitInputIds } = auditCapture.navigation;
+    const exposed = new Set(result.exposedMessageIds);
+    // Pending public wakes become this invocation's inputs only when their
+    // complete bodies survived selection. Queue adoption runs before provider
+    // delivery; a merely pending or truncated candidate is never provenance.
+    const sources =
+      context.sources?.filter(
+        (source) => explicitInputIds.has(source.fromMessageId) || exposed.has(source.fromMessageId),
+      ) ?? [];
+    const navigationHeader = formatNavigationHeader({ ...context, sources }, { nowMs: options?.nowMs });
+    result = {
+      ...result,
+      contextText: result.contextText.replace(header, navigationHeader),
+      navigationHeader,
+      ...(result.briefingContext ? { briefingContext: { ...result.briefingContext, sources } } : {}),
+      ...(result.surfaceProjection
+        ? {
+            surfaceProjection: {
+              ...result.surfaceProjection,
+              presentationCounts: {
+                ...result.surfaceProjection.presentationCounts,
+                T0: result.surfaceProjection.presentationCounts.T0 + sources.length,
+              },
+            },
+          }
+        : {}),
+    };
+  }
   const projectionAudit = buildIncrementalProjectionAudit(auditCapture.candidates, result);
   log.info(
     {
@@ -1785,7 +1676,6 @@ async function assembleIncrementalContextInternal(
   const fetchedUnseen = await fetchAfterCursor(deps.messageStore, threadId, cursor, userId);
   // Public speech stays in the unread projection. Queue coverage is committed
   // for the exact fully projected IDs before the provider sees this prompt.
-  const loadedUnseen = fetchedUnseen;
   const pendingWakes = new Set(
     await options?.resolvePendingWakeMessageIds?.(fetchedUnseen.map((message) => message.id)),
   );
@@ -1893,33 +1783,19 @@ async function assembleIncrementalContextInternal(
       unseen.some((m) => m.id === currentUserMessageId),
   );
 
-  // F148 Phase F (KD-7): Navigation context — injected on ALL paths (cold + warm)
-  // P1 fix: extract baton from unseen (pre-stream-filter) so cat→cat @ mentions via stream are visible
-  const unseenIds = new Set(unseen.map((message) => message.id));
-  const batonCandidates = loadedUnseen.filter(
-    (m) =>
-      (m.id === currentUserMessageId || (unseenIds.has(m.id) && !deliveryRecovery.answeredSourceIds.has(m.id))) &&
-      messageFrom(m).kind !== 'system' &&
-      m.origin !== 'briefing' &&
-      canViewMessage(m, viewer),
+  // Navigation describes exact route inputs, independently of history recency,
+  // delivery recovery, Task custody or hold state. No text/mention inference.
+  const explicitInputIds = new Set(
+    collectExactPromptMessageIds(options?.invocationInputMessageIds ?? [], [
+      options?.exactA2ATriggerMessageId ?? currentUserMessageId,
+    ]),
   );
-  let baton = extractBatonContext(batonCandidates, catId);
-  if (
-    baton &&
-    (await legacyBatonHasSucceededReply({
-      messages: loadedUnseen,
-      sourceMessageId: baton.fromMessageId,
-      explicitSourceMessageId: currentUserMessageId,
-      target: { userId, threadId, catId },
-      turnExecutionStore: deps.invocationDeps.turnExecutionStore,
-    }))
-  ) {
-    baton = null;
-  }
-  // The current direct request is already rendered verbatim in the delta. It
-  // is not a prior handoff and repeating it as co-creator→cat navigation adds
-  // duplicate instructions. Keep genuine cat handoffs and older provenance.
-  if (baton?.fromSpeaker === 'user' && baton.fromMessageId === currentUserMessageId) baton = null;
+  const sources = await resolveInvocationSources(deps.messageStore, [...explicitInputIds, ...pendingWakes], {
+    userId,
+    threadId,
+    catId,
+    ...(thinkingMode ? { thinkingMode } : {}),
+  });
   let activeTasks: import('./navigation-context.js').TaskSummary[] = [];
   let allThreadTasks: import('./artifact-tracking.js').ArtifactExtractionInput['prTasks'] = [];
   if (deps.taskStore) {
@@ -1987,11 +1863,10 @@ async function assembleIncrementalContextInternal(
     },
   );
   const topSource = selectDirectiveSources(rankedSources)[0] ?? null;
-  const bestNextSource = topSource ? `先看 ${topSource.label}: ${topSource.ref}` : undefined;
   let executionSituation: import('../invocation/thread-execution-situation.js').ThreadExecutionSituation | undefined;
   if (deps.threadExecutionSituationSource) {
     try {
-      executionSituation = await deps.threadExecutionSituationSource.resolve(threadId);
+      executionSituation = await deps.threadExecutionSituationSource.resolve(threadId, userId);
     } catch {
       executionSituation = {
         kind: 'thread_execution_situation.v1',
@@ -2004,32 +1879,44 @@ async function assembleIncrementalContextInternal(
     threadStore && options?.contextProjection?.contextMode !== 'hot'
       ? await readNavigationRoadmap(threadStore, userId, threadId)
       : undefined;
-  const navigationHeader = formatNavigationHeader({
+  const cacheReader = deps.invocationDeps.sessionChainStore
+    ? new SessionCacheReadService(deps.invocationDeps.sessionChainStore, 100, (id) => catRegistry.getAllConfigs()[id])
+    : undefined;
+  const cacheRows = await cacheReader?.read({
+    ownerId: userId,
+    threadId,
+    catIds: Object.keys(deps.services),
+    observedAt: options?.nowMs ?? Date.now(),
+  });
+  const navigationContext: NavigationContext = {
     threadId,
     currentCatId: catId,
-    recentWorkDirectory: Boolean(threadStore) && options?.contextProjection?.contextMode !== 'hot',
     ...(roadmap ? { roadmapPointer: formatRoadmapPointer(roadmap) } : {}),
-    baton,
+    sources,
     tasks: activeTasks,
     ...(executionSituation ? { executionSituation } : {}),
-    // Epoch-owned packets admit only a validated truth source. A recency-only
-    // artifact list is not canonical state and must wait for the B3b mapper.
-    artifacts: options?.contextProjection ? [] : recentArtifacts,
-    truthSource: topSource ? { label: topSource.label, ref: topSource.ref, provenance: topSource.provenance } : null,
-    bestNextSource,
-  });
+    ...(cacheRows ? { sessionCache: cacheRows.filter((row) => row.exists) } : {}),
+    // Work materials describe existing work; their absence is not a recovery gap.
+    artifacts: options?.contextProjection || activeTasks.length === 0 ? [] : recentArtifacts,
+    truthSource:
+      activeTasks.length > 0 && topSource
+        ? { label: topSource.label, ref: topSource.ref, provenance: topSource.provenance }
+        : null,
+  };
+  // Reserve the candidate envelope before token checks. Finalization can only
+  // shrink it after the exact public projection is known.
+  const navigationHeader = formatNavigationHeader(navigationContext, { nowMs: options?.nowMs });
+  auditCapture.navigation = { context: navigationContext, header: navigationHeader, explicitInputIds };
 
   log.info({
     f148: 'navigation-header',
     threadId,
     catId,
-    hasBaton: baton !== null,
-    batonFrom: baton?.fromSpeakerDisplay ?? null,
+    candidateInputSourceCount: sources.length,
     taskCount: activeTasks.length,
     artifactCount: recentArtifacts.length,
     headerLength: navigationHeader.length,
     unseenCount: unseen.length,
-    batonCandidateCount: batonCandidates.length,
   });
 
   // F296: unread volume owns only delta shaping. It cannot prove whether the
@@ -2058,19 +1945,38 @@ async function assembleIncrementalContextInternal(
   });
 
   if (contextMode === 'cold' || deltaSize === 'large') {
+    const replacementWindow =
+      cursor &&
+      (isEmptyRuntimeReplacementTransition(options?.contextProjection?.transition) ||
+        (contextMode === 'cold' && options?.replaySealedHistory))
+        ? await buildReplacementWindowMessages({
+            deps,
+            threadId,
+            userId,
+            catId,
+            cursor,
+            unseen,
+            relevant,
+            filteredReasons,
+            viewer,
+          })
+        : { messages: relevant, hasBackfill: false };
+    const effectiveHcConfig = replacementWindow.hasBackfill
+      ? { ...hcConfig, minBurstMessages: hcConfig.maxBurstMessages }
+      : hcConfig;
     const shaped = await assembleSmartWindowContext(
       deps,
-      relevant,
+      replacementWindow.messages,
       catId,
       threadId,
       currentUserMessageId,
       currentMessageFilteredOut,
-      hcConfig,
+      effectiveHcConfig,
       cursor,
       options,
       effectiveTokenBudget,
       navigationHeader,
-      baton,
+      sources,
       activeTasks,
       recentArtifacts,
       rankedSources,
@@ -2079,6 +1985,7 @@ async function assembleIncrementalContextInternal(
       incrementalBoundaryCap,
       contextMode ?? 'cold',
       deltaSize,
+      replacementWindow.hasBackfill ? relevant : undefined,
     );
     return shaped;
   }
@@ -2164,7 +2071,11 @@ async function assembleIncrementalContextInternal(
       sanitizeContent: sanitizeInjectedContent,
       ...(staleFormatTime ? { formatTime: staleFormatTime } : {}),
     });
-    return `[${m.id}] ${rendered}`;
+    const recovery =
+      normalized.content.length > truncateLimit
+        ? `\n原文未完整展示，需要时读取: ${formatMessageContextDrill(threadId, m.id)}`
+        : '';
+    return `[${m.id}] ${rendered}${recovery}`;
   });
 
   // 第二刀: Aggregate token budget — trim oldest lines until within effective token limit.
@@ -2285,8 +2196,106 @@ async function assembleIncrementalContextInternal(
 
 /**
  * F148: Smart window path for cold-mention context assembly.
- * Burst detection → tombstone → evidence recall → tool scrub → compact context.
+ * Burst detection → tombstone → tool scrub → compact context.
  */
+function isEmptyRuntimeReplacementTransition(transition: string | undefined): boolean {
+  if (transition === 'fresh') return true;
+  return transition === 'replaced';
+}
+
+function isEligibleReplacementBaseMessage(m: StoredMessage): boolean {
+  if (m.deletedAt) return false;
+  if (m._tombstone) return false;
+  if (!isTimelinePublished(m)) return false;
+  if (m.lifecycle?.kind === 'response' && m.lifecycle.status === 'processing') return false;
+  return true;
+}
+
+function isEligibleUnseenSelfBackfill(
+  m: StoredMessage,
+  filteredReasons: ReadonlyMap<string, ProjectionAuditCandidate['filteredReason']>,
+): boolean {
+  if (filteredReasons.get(m.id) !== 'self_output') return false;
+  if (!isEligibleReplacementBaseMessage(m)) return false;
+  if (m.content?.startsWith('[错误]')) return false;
+  return Boolean(m.content?.trim());
+}
+
+function isEligiblePriorReplacementMessage(
+  m: StoredMessage,
+  catId: CatId,
+  viewer: { type: 'cat'; catId: CatId } | { type: 'user' },
+): boolean {
+  if (!isEligibleReplacementBaseMessage(m)) return false;
+  const from = messageFrom(m);
+  if (from.kind === 'system' && isDisplayOnlySystemMessage(m) && !isAgentReadableManagedHoldMessage(m)) {
+    return false;
+  }
+  if (m.origin === 'briefing') return false;
+  if (!canViewMessage(m, viewer)) return false;
+  if (from.kind === 'agent' && m.content?.startsWith('[错误]')) return false;
+  const isActualCrossPost = isCrossThreadProvenance(m.extra?.crossPost?.sourceThreadId, m.threadId);
+  const authorCatId = from.kind === 'agent' ? from.catId : null;
+  if (!isActualCrossPost && authorCatId === catId) {
+    return m.content?.trim() ? true : isEmptyTerminalLifecycleResponse(m);
+  }
+  return true;
+}
+
+function isMessageAfterReplacementCursor(
+  m: StoredMessage,
+  idx: number,
+  cursor: string,
+  firstUnseenIdx: number,
+): boolean {
+  if (m.visibilitySeq !== undefined) return compareCursors(cursorFor(m), cursor) > 0;
+  return firstUnseenIdx >= 0 && idx >= firstUnseenIdx;
+}
+
+async function buildReplacementWindowMessages(input: {
+  deps: RouteStrategyDeps;
+  threadId: string;
+  userId: string;
+  catId: CatId;
+  cursor: string;
+  unseen: readonly StoredMessage[];
+  relevant: readonly StoredMessage[];
+  filteredReasons: ReadonlyMap<string, ProjectionAuditCandidate['filteredReason']>;
+  viewer: { type: 'cat'; catId: CatId } | { type: 'user' };
+}): Promise<{ messages: StoredMessage[]; hasBackfill: boolean }> {
+  const { deps, threadId, userId, catId, cursor, unseen, relevant, filteredReasons, viewer } = input;
+  if (typeof deps.messageStore.getByThreadAfter !== 'function') {
+    return { messages: [...relevant], hasBackfill: false };
+  }
+  const allMessages = await fetchAfterCursor(deps.messageStore, threadId, undefined, userId);
+  const unseenIds = new Set(unseen.map((m) => m.id));
+  const relevantIds = new Set(relevant.map((m) => m.id));
+  const firstUnseenIdx = unseen.length > 0 ? allMessages.findIndex((m) => unseenIds.has(m.id)) : -1;
+  let hasBackfill = false;
+  const seenRelevantIds = new Set<string>();
+  const combined: StoredMessage[] = [];
+  for (const [idx, m] of allMessages.entries()) {
+    if (relevantIds.has(m.id)) {
+      seenRelevantIds.add(m.id);
+      combined.push(m);
+      continue;
+    }
+    const eligibleBackfill = unseenIds.has(m.id)
+      ? isEligibleUnseenSelfBackfill(m, filteredReasons)
+      : !isMessageAfterReplacementCursor(m, idx, cursor, firstUnseenIdx) &&
+        isEligiblePriorReplacementMessage(m, catId, viewer);
+    if (eligibleBackfill) {
+      hasBackfill = true;
+      combined.push(m);
+    }
+  }
+  if (!hasBackfill) return { messages: [...relevant], hasBackfill: false };
+  for (const m of relevant) {
+    if (!seenRelevantIds.has(m.id)) combined.push(m);
+  }
+  return { messages: combined, hasBackfill: true };
+}
+
 async function assembleSmartWindowContext(
   deps: RouteStrategyDeps,
   relevant: StoredMessage[],
@@ -2299,7 +2308,7 @@ async function assembleSmartWindowContext(
   options: IncrementalContextOptions | undefined,
   effectiveTokenBudget: number,
   navigationHeader: string,
-  baton: import('./navigation-context.js').BatonContext | null,
+  sources: readonly InvocationSource[],
   activeTasks: import('./navigation-context.js').TaskSummary[],
   recentArtifacts: import('./artifact-tracking.js').RecentArtifact[],
   rankedSources: import('./source-ranking.js').RankedSource[],
@@ -2308,11 +2317,12 @@ async function assembleSmartWindowContext(
   incrementalBoundaryCap: IncrementalBoundaryCap,
   contextMode: 'cold' | 'hot',
   deltaSize: 'small' | 'large',
+  unreadOverride?: readonly StoredMessage[],
 ): Promise<IncrementalContextResult> {
   const truncateLimit = PROMPT_MESSAGE_SAFETY_CHAR_LIMIT;
   const hasEpochProjection = options?.contextProjection !== undefined;
   const isCanonicalCold = hasEpochProjection && contextMode === 'cold';
-  const usesLegacyRecall = !hasEpochProjection;
+  const usesLegacySummary = !hasEpochProjection;
 
   // 1. Burst detection
   const { burst, omitted } = detectRecentBurst(relevant, hcConfig);
@@ -2331,10 +2341,10 @@ async function assembleSmartWindowContext(
     configuredGapMs: hcConfig.burstSilenceGapMs,
   });
 
-  // 2. Thread title for tombstone + evidence (fail-open like recallEvidence)
+  // 2. Thread title for the tombstone
   const threadStore = deps.invocationDeps.threadStore;
   let threadTitle = '';
-  if ((isCanonicalCold || usesLegacyRecall) && threadStore) {
+  if ((isCanonicalCold || usesLegacySummary) && threadStore) {
     try {
       threadTitle = (await Promise.resolve(threadStore.get(threadId)))?.title ?? '';
     } catch {
@@ -2393,7 +2403,7 @@ async function assembleSmartWindowContext(
     decisions?: string[];
     decisionRefs?: import('../../stores/ports/ThreadStore.js').ThreadMemorySourceRef[];
   } | null = null;
-  if (usesLegacyRecall && threadStore) {
+  if (usesLegacySummary && threadStore) {
     try {
       const mem = await Promise.resolve(threadStore.getThreadMemory(threadId));
       if (mem) {
@@ -2413,7 +2423,7 @@ async function assembleSmartWindowContext(
             if (estimateTokens(summary.slice(0, mid)) <= hcConfig.maxThreadMemoryTokens) lo = mid;
             else hi = mid - 1;
           }
-          summary = `${summary.slice(0, lo)}…`;
+          summary = `${sliceUnicodeSafe(summary, 0, lo)}…`;
         }
         threadMemorySummary = summary;
         // storedFileArtifacts already pre-read via preReadStoredArtifacts (G1→G2 bridge)
@@ -2431,26 +2441,6 @@ async function assembleSmartWindowContext(
     }
   }
 
-  // 3.8 Evidence recall (fail-open) — must run before coverage map so hints are populated
-  const currentMsg = currentUserMessageId ? burst.find((m) => m.id === currentUserMessageId) : undefined;
-  const nonSystemRecent = burst.filter((m) => messageFrom(m).kind === 'user').slice(-2);
-  const recalledEvidence = usesLegacyRecall
-    ? await recallEvidenceWithProvenance(
-        deps.evidenceStore,
-        threadTitle,
-        currentMsg?.content ?? '',
-        nonSystemRecent,
-        hcConfig,
-      )
-    : { query: '', candidates: [] };
-  // F296 AC-A1: recall is presented as a content-free pointer, never as
-  // candidate titles/snippets. The candidates themselves stay in the F263 trace.
-  const recallCandidates = recalledEvidence.candidates;
-  const recallPointerText =
-    recallCandidates.length > 0
-      ? formatRecallPointer({ label: 'Related evidence', candidateCount: recallCandidates.length })
-      : '';
-
   // 3.9 Phase D: Build coverage map (AC-D2)
   const participants = [...new Set(omitted.map((m) => m.catId ?? m.userId).filter(Boolean))] as string[];
   const coverageMap = buildCoverageMap({
@@ -2466,8 +2456,8 @@ async function assembleSmartWindowContext(
       to: burst[burst.length - 1]?.timestamp ?? 0,
     },
     anchorIds: eligibleAnchors.map((a) => a.message.id),
-    threadMemory: usesLegacyRecall ? threadMemoryMeta : null,
-    recallPointer: { candidateCount: recallCandidates.length },
+    threadMemory: usesLegacySummary ? threadMemoryMeta : null,
+    recallPointer: { candidateCount: 0 },
     searchSuggestions: tombstone?.retrievalHints ?? [],
     semanticSearchTerms: tombstone?.keywords.length ? [tombstone.keywords.slice(0, 2).join(' ')] : [],
   });
@@ -2516,38 +2506,29 @@ async function assembleSmartWindowContext(
       sanitizeContent: sanitizeInjectedContent,
       ...(coldStaleFormatTime ? { formatTime: coldStaleFormatTime } : {}),
     });
-    return `[${m.id}] ${rendered}`;
+    const recovery =
+      normalized.content.length > truncateLimit
+        ? `\n原文未完整展示，需要时读取: ${formatMessageContextDrill(threadId, m.id)}`
+        : '';
+    return `[${m.id}] ${rendered}${recovery}`;
   });
 
   // 7. Respect effectiveMaxContextTokens (same as warm path)
   // #1200/#3444: cursorFor remains graded for general consumers; this producer
   // admits only the canonical branch into deferred delivery state.
-  const lastRelevantMsg = relevant[relevant.length - 1];
+  const boundaryCandidates = unreadOverride ? unreadOverride : relevant;
+  const lastRelevantMsg = boundaryCandidates[boundaryCandidates.length - 1];
+  const rawBoundarySource = lastRelevantMsg
+    ? cursorFor(lastRelevantMsg)
+    : unreadOverride && _cursor
+      ? _cursor
+      : undefined;
   const boundaryId = clampToIncrementalBoundaryCap(
-    canonicalDeferredBoundary(lastRelevantMsg ? cursorFor(lastRelevantMsg) : undefined, 'cold-visible-tail'),
+    canonicalDeferredBoundary(rawBoundarySource, 'cold-visible-tail'),
     incrementalBoundaryCap,
   );
-  const directiveSource = selectDirectiveSources(rankedSources)[0];
-  const navigationPresentations = [
-    ...(baton
-      ? [
-          mapToPresentation({
-            subjectKey: `baton:${baton.fromSpeakerDisplay}:${baton.timestamp}`,
-            asOf: { kind: 'as_of' as const, value: baton.timestamp },
-            sourceTier: 'T0' as const,
-            requested: 'directive' as const,
-          }),
-        ]
-      : []),
-    directiveSource
-      ? projectRankedSource(directiveSource)
-      : mapToPresentation({
-          subjectKey: `thread-drill:${threadId}`,
-          asOf: { kind: 'as_of' as const, value: Date.now() },
-          sourceTier: 'T2' as const,
-          requested: 'pointer' as const,
-        }),
-  ];
+  const directiveSource = activeTasks.length > 0 ? selectDirectiveSources(rankedSources)[0] : undefined;
+  const navigationPresentations = [...(directiveSource ? [projectRankedSource(directiveSource)] : [])];
 
   if (effectiveTokenBudget <= 0) {
     return {
@@ -2565,41 +2546,25 @@ async function assembleSmartWindowContext(
   }
 
   // Token trim with graduated degradation:
-  // recall pointer → coverageMap+threadMemory → anchors → tombstone → burst
+  // coverage map + thread summary → anchors → tombstone → burst
   let finalBurstLines = burstLines;
   let finalBurstMsgs = scrubbedBurst;
-  let finalRecallPointerText = recallPointerText;
-  let finalRecallCandidates = [...recallCandidates];
   const finalAnchorLines = [...anchorLines];
   const finalAnchors = [...promptAnchors];
   const anchorScores = eligibleAnchors.map((a) => a.score);
   let finalTombstoneText = tombstoneText;
-  let finalCoverageMapText = usesLegacyRecall ? coverageMapText : '';
-  let finalThreadMemoryText = usesLegacyRecall ? threadMemoryText : '';
+  let finalCoverageMapText = usesLegacySummary ? coverageMapText : '';
+  let finalThreadMemoryText = usesLegacySummary ? threadMemoryText : '';
   let tokenDegradation: string | undefined;
 
   const totalTokens = () =>
     estimateTokens(
-      [
-        finalCoverageMapText,
-        finalThreadMemoryText,
-        finalTombstoneText,
-        ...finalAnchorLines,
-        finalRecallPointerText,
-        ...finalBurstLines,
-      ]
+      [finalCoverageMapText, finalThreadMemoryText, finalTombstoneText, ...finalAnchorLines, ...finalBurstLines]
         .filter(Boolean)
         .join('\n'),
     );
 
   if (totalTokens() > effectiveTokenBudget) {
-    // Stage 1: Drop the recall pointer as one unit (it is content-free and
-    // cheapest to re-acquire via an explicit drill).
-    if (finalRecallPointerText) {
-      finalRecallPointerText = '';
-      finalRecallCandidates = [];
-    }
-
     // Stage 1.3: Drop coverage map + thread memory together
     if (totalTokens() > effectiveTokenBudget) {
       finalCoverageMapText = '';
@@ -2644,16 +2609,15 @@ async function assembleSmartWindowContext(
       };
     }
 
-    tokenDegradation = `⚠️ 增量上下文 token 预算截断: recall pointer ${recallPointerText ? 1 : 0} → ${finalRecallPointerText ? 1 : 0}, anchors ${anchorLines.length} → ${finalAnchorLines.length}, burst ${burstLines.length} → ${finalBurstLines.length}`;
+    tokenDegradation = `⚠️ 增量上下文 token 预算截断: anchors ${anchorLines.length} → ${finalAnchorLines.length}, burst ${burstLines.length} → ${finalBurstLines.length}`;
   }
 
   // 8. Assemble context packet
   const sections: string[] = [];
-  if (usesLegacyRecall && finalCoverageMapText) sections.push(finalCoverageMapText);
-  if (usesLegacyRecall && finalThreadMemoryText) sections.push(finalThreadMemoryText);
+  if (usesLegacySummary && finalCoverageMapText) sections.push(finalCoverageMapText);
+  if (usesLegacySummary && finalThreadMemoryText) sections.push(finalThreadMemoryText);
   if (finalTombstoneText) sections.push(finalTombstoneText);
   if (finalAnchorLines.length > 0) sections.push(...finalAnchorLines);
-  if (usesLegacyRecall && finalRecallPointerText) sections.push(finalRecallPointerText);
   sections.push(...finalBurstLines);
 
   const includesCurrentUserMessage = Boolean(
@@ -2683,6 +2647,34 @@ async function assembleSmartWindowContext(
     };
   }
 
+  const contextWindowSupplement: ContextWindowSupplement | undefined =
+    finalCoverageMapText && usesLegacySummary
+      ? {
+          signal: {
+            subjectKey: `context-window:${threadId}:${boundaryId ?? burst.at(-1)?.id ?? ''}`,
+            tokenBudget: Math.max(0, effectiveTokenBudget - estimateTokens(contextText)),
+            currentMessageId:
+              currentUserMessageId && burst.some(({ id }) => id === currentUserMessageId)
+                ? currentUserMessageId
+                : undefined,
+            recentUserMessageIds: burst
+              .filter((item) => messageFrom(item).kind === 'user')
+              .slice(-2)
+              .map(({ id }) => id),
+            maxReferences: hcConfig.maxEvidenceHits,
+            timeoutMs: hcConfig.evidenceRecallTimeoutMs,
+          },
+          render(prompt, sourceCount) {
+            const before = `[Context Coverage Map]\n${JSON.stringify(coverageMap)}`;
+            const next = { ...coverageMap, recallPointer: { candidateCount: sourceCount } };
+            const after = `[Context Coverage Map]\n${JSON.stringify(next)}`;
+            const section = prompt.includes(before) ? before : coverageMapText;
+            coverageMap.recallPointer = next.recallPointer;
+            return prompt.replace(section, () => after);
+          },
+        }
+      : undefined;
+
   return {
     ...projectSurfaceShape(options?.contextProjection, deltaSize, [
       ...navigationPresentations,
@@ -2698,36 +2690,37 @@ async function assembleSmartWindowContext(
         : []),
       ...projectVisibleMessages(finalAnchors.map(({ message }) => message)),
       ...projectVisibleMessages(finalBurstMsgs),
-      ...(usesLegacyRecall && finalRecallPointerText
-        ? [
-            mapToPresentation({
-              subjectKey: `evidence-drill:${threadId}`,
-              asOf: { kind: 'as_of' as const, value: Date.now() },
-              sourceTier: 'T2' as const,
-              requested: 'pointer' as const,
-            }),
-          ]
-        : []),
     ]),
     contextText,
     boundaryId,
-    projectedMessageIds: [
-      ...new Set([...finalAnchors.map(({ message }) => message.id), ...finalBurstMsgs.map((message) => message.id)]),
-    ],
-    exposedMessageIds: [
-      ...new Set([
-        ...exactAnchorBodyMessageIds(omitted, finalAnchors, truncateLimit),
-        ...exactBodyMessageIdsAfterToolScrub(burst, finalBurstMsgs, truncateLimit),
-      ]),
-    ],
+    projectedMessageIds: (() => {
+      const rawProjected = [
+        ...new Set([...finalAnchors.map(({ message }) => message.id), ...finalBurstMsgs.map((message) => message.id)]),
+      ];
+      if (!unreadOverride) return rawProjected;
+      const unreadIds = new Set(unreadOverride.map((message) => message.id));
+      return rawProjected.filter((id) => unreadIds.has(id));
+    })(),
+    exposedMessageIds: (() => {
+      const rawExposed = [
+        ...new Set([
+          ...exactAnchorBodyMessageIds(omitted, finalAnchors, truncateLimit),
+          ...exactBodyMessageIdsAfterToolScrub(burst, finalBurstMsgs, truncateLimit),
+        ]),
+      ];
+      if (!unreadOverride) return rawExposed;
+      const unreadIds = new Set(unreadOverride.map((message) => message.id));
+      return rawExposed.filter((id) => unreadIds.has(id));
+    })(),
     includesCurrentUserMessage,
     currentMessageFilteredOut,
     degradation: tokenDegradation,
-    ...(isCanonicalCold || usesLegacyRecall ? { coverageMap } : {}),
+    ...(isCanonicalCold || usesLegacySummary ? { coverageMap } : {}),
+    ...(contextWindowSupplement ? { contextWindowSupplement } : {}),
     briefingContext: {
-      ...(usesLegacyRecall && threadMemorySummary ? { threadMemorySummary } : {}),
+      ...(usesLegacySummary && threadMemorySummary ? { threadMemorySummary } : {}),
       ...(finalAnchorLines.length > 0 ? { anchorSummaries: finalAnchorLines } : {}),
-      ...(baton ? { baton } : {}),
+      ...(sources.length > 0 ? { sources } : {}),
       ...(activeTasks.length > 0 ? { activeTasks } : {}),
       ...(() => {
         if (hasEpochProjection) return {};
@@ -2737,20 +2730,6 @@ async function assembleSmartWindowContext(
       ...(rankedSources.length > 0 ? { rankedSources } : {}),
     },
     navigationHeader,
-    ...(usesLegacyRecall && finalRecallCandidates.length > 0
-      ? {
-          pushRecallPresentations: [
-            {
-              surface: 'cold_context' as const,
-              presentationKind: 'pointer' as const,
-              query: recalledEvidence.query,
-              scope: 'docs',
-              timestamp: Date.now(),
-              candidates: finalRecallCandidates,
-            },
-          ],
-        }
-      : {}),
   };
 }
 

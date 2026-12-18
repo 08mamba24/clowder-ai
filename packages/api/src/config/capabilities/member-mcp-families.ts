@@ -1,11 +1,8 @@
 import type { SharedMcpFamily } from '@cat-cafe/mcp-server/dist/shared-invocation-context.js';
 import { catRegistry } from '@cat-cafe/shared';
-import {
-  resolveAcpMcpServers,
-  resolveDisabledServerIds,
-} from '../../domains/cats/services/agents/providers/acp/acp-mcp-resolver.js';
 import { resolveActiveProjectRoot } from '../../utils/active-project-root.js';
-import { getAcpConfig } from '../cat-config-loader.js';
+import { getRegisteredAcpConfig } from '../cat-config-loader.js';
+import { resolveAcpMcpServers, resolveDisabledServerIds } from './agent-mcp/acp-mcp-resolver.js';
 import { resolveBinaryRoot, resolveServersForCat } from './capability-orchestrator.js';
 import { assertMappedCapabilitySource } from './invoke-capability-root.js';
 import { readInvocationMcpConfig } from './invoke-mcp-config.js';
@@ -22,14 +19,14 @@ export async function resolveConfiguredMemberMcpFamilies(
   const member = catRegistry.tryGet(catId)?.config;
   if (member?.mcpSupport !== true) return [];
   const memberRoot = resolveActiveProjectRoot();
-  const acp = member.carrier === 'acp' ? getAcpConfig(catId, memberRoot) : undefined;
+  const acp = member.carrier === 'acp' ? getRegisteredAcpConfig(catId, memberRoot) : undefined;
   if (member.carrier === 'acp' && !acp) return [];
   const { config, configSourceRoot, accessScope } = readInvocationMcpConfig(capabilityRoot, workingDirectory);
   assertMappedCapabilitySource(config !== null, resolveBinaryRoot(capabilityRoot), capabilityRoot);
   let names: string[];
   if (acp) {
     const whitelist = acp.mcpWhitelist ?? [];
-    const servers = await resolveAcpMcpServers(memberRoot, whitelist, undefined, {
+    const servers = await resolveAcpMcpServers(memberRoot, whitelist, {
       mcpSupport: true,
       catId,
       capabilitiesConfig: config,

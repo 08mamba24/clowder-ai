@@ -72,7 +72,7 @@ for (const [width, language, dark] of [
   [390, 'en', true],
 ]) {
   test(`member page refreshes read-only quota and expires its unchanged sample (${width}/${language})`, async () => {
-    const { context, page, state } = await scene(width, dark, false, false, { clockTime: Date.now() });
+    const { context, page, state } = await scene(width, dark, false, { clockTime: Date.now() });
     const pageErrors = [];
     const requests = [];
     page.on('pageerror', (error) => pageErrors.push(error.message));

@@ -4,6 +4,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { activeExecutionKey, useActiveExecutionStore } from '@/stores/activeExecutionStore';
 import { type SidebarSnapshotRow, useSidebarProjectionStore } from '@/stores/sidebarProjectionStore';
 
+import { useToastStore } from '@/stores/toastStore';
+
 const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn(async (path: string, init?: RequestInit) => {
     void path;
@@ -85,9 +87,9 @@ describe('F295 canonical execution hydration', () => {
     vi.useRealTimers();
   });
 
-  it('preserves verified project work during navigation and hides it while scope is unresolved', async () => {
+  it('preserves the all-project snapshot and pending controls across conversation navigation without rereading', async () => {
     const execution = liveExecution();
-    mocks.apiFetch.mockResolvedValueOnce(Response.json({ projectPath: '/project/cafe', executions: [execution] }));
+    mocks.apiFetch.mockResolvedValueOnce(Response.json({ scope: 'all', executions: [execution] }));
     await act(async () => {
       root.render(<Harness threadId="thread-a" connected={false} />);
     });
@@ -106,10 +108,11 @@ describe('F295 canonical execution hydration', () => {
       root.render(<Harness threadId="thread-missing" connected={false} />);
     });
     expect(useActiveExecutionStore.getState()).toMatchObject({
-      hydration: 'loading',
-      projectPath: null,
-      executionsByKey: {},
+      hydration: 'ready',
+      projectPath: '/project/cafe',
+      executionsByKey: { [activeExecutionKey(execution)]: execution },
     });
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
   });
 
   it('cold-discovers another project without a sidebar start event or a current project', async () => {
@@ -154,7 +157,7 @@ describe('F295 canonical execution hydration', () => {
     });
   });
 
-  it('switches exact thread resource identity and rejects the late generation', async () => {
+  it('keeps one all-project request in flight across navigation and uses the new anchor on reconnect', async () => {
     let resolveThreadA!: (response: Response) => void;
     let resolveThreadB!: (response: Response) => void;
     mocks.apiFetch
@@ -177,6 +180,10 @@ describe('F295 canonical execution hydration', () => {
     await act(async () => {
       root.render(<Harness threadId="thread-b" connected={false} />);
     });
+    expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      root.render(<Harness threadId="thread-b" connected />);
+    });
 
     const threadBExecution = {
       ...liveExecution(),
@@ -195,14 +202,14 @@ describe('F295 canonical execution hydration', () => {
     };
     await act(async () => {
       resolveThreadB(
-        new Response(JSON.stringify({ projectPath: '/project/cafe', executions: [threadBExecution] }), {
+        new Response(JSON.stringify({ scope: 'all', executions: [threadBExecution] }), {
           status: 200,
         }),
       );
     });
     await act(async () => {
       resolveThreadA(
-        new Response(JSON.stringify({ projectPath: '/project/cafe', executions: [liveExecution()] }), {
+        new Response(JSON.stringify({ scope: 'all', executions: [liveExecution()] }), {
           status: 200,
         }),
       );
@@ -252,8 +259,11 @@ describe('F295 canonical execution hydration', () => {
     });
   });
 
-  it('treats an exact 409 retry as terminal convergence and refreshes the projection', async () => {
-    const execution = liveExecution();
+  it.each([
+    undefined,
+    'preparing',
+  ] as const)('settles a stale Stop and refreshes the projection (%s)', async (phase) => {
+    const execution = { ...liveExecution(), ...(phase ? { phase } : {}) };
     const request = useActiveExecutionStore.getState().beginHydration('thread-a', '/project/cafe');
     useActiveExecutionStore.getState().applySnapshot('thread-a', request, {
       projectPath: '/project/cafe',
@@ -270,10 +280,36 @@ describe('F295 canonical execution hydration', () => {
     expect(mocks.apiFetch).toHaveBeenCalledWith('/api/threads/thread-a/executions/live/inv-exact/cancel', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ catId: 'codex-sol' }),
+      body: JSON.stringify({ catId: 'codex-sol', ...(phase ? { expectedPreparation: true } : {}) }),
     });
     expect(useActiveExecutionStore.getState().executionsByKey).toEqual({});
     expect(useActiveExecutionStore.getState().cancelPendingByKey).toEqual({});
+  });
+
+  it('warns when a local Stop could not be recorded for restart', async () => {
+    const execution = liveExecution();
+    const store = useActiveExecutionStore.getState();
+    store.applySnapshot('thread-a', store.beginHydration('thread-a', '/project/cafe'), {
+      projectPath: '/project/cafe',
+      executions: [execution],
+    });
+    useToastStore.setState({ toasts: [] });
+    mocks.apiFetch.mockImplementation(async (url: string) =>
+      url.endsWith('/cancel')
+        ? new Response(JSON.stringify({ cancellationRequested: true, stopIntentPersistence: 'unconfirmed' }), {
+            status: 202,
+          })
+        : new Response(JSON.stringify({ projectPath: '/project/cafe', executions: [execution] }), { status: 200 }),
+    );
+
+    await cancelProjectedExecution(execution);
+
+    expect(useToastStore.getState().toasts).toEqual([
+      expect.objectContaining({ threadId: 'thread-a', message: expect.stringContaining('重启') }),
+    ]);
+    expect(useActiveExecutionStore.getState().executionsByKey[activeExecutionKey(execution)]).toEqual(execution);
+    expect(useActiveExecutionStore.getState().cancelPendingByKey).toEqual({});
+    useToastStore.setState({ toasts: [] });
   });
 
   it('sends both exact cancel targets when parallel cats share a parent execution', async () => {
@@ -293,7 +329,7 @@ describe('F295 canonical execution hydration', () => {
       executions,
     });
 
-    await Promise.all(executions.map(cancelProjectedExecution));
+    await Promise.all(executions.map((execution) => cancelProjectedExecution(execution)));
 
     const cancels = mocks.apiFetch.mock.calls.filter(([, init]) => init?.method === 'POST');
     expect(cancels).toEqual(
@@ -306,6 +342,67 @@ describe('F295 canonical execution hydration', () => {
         },
       ]),
     );
+  });
+
+  it('releases cancelPendingByKey after a 202 pending cancel so a still-active command can be stopped again', async () => {
+    const execution: ActiveExecutionProjection = {
+      executionId: 'hold-ball-parked',
+      threadId: 'thread-a',
+      threadTitle: 'Thread A',
+      catId: 'codex-sol',
+      kind: 'managed_command',
+      startedAt: 400,
+      cancelability: {
+        state: 'cancelable',
+        target: { kind: 'managed_command', taskId: 'hold-ball-parked' },
+      },
+    };
+    const key = activeExecutionKey(execution);
+    const store = useActiveExecutionStore.getState();
+    store.applySnapshot('thread-a', store.beginHydration('thread-a', '/project/cafe'), {
+      projectPath: '/project/cafe',
+      executions: [execution],
+    });
+
+    let deleteCount = 0;
+    const refreshGate = { release: () => {} };
+    mocks.apiFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE' && url === '/api/callbacks/hold-ball/hold-ball-parked') {
+        deleteCount += 1;
+        if (deleteCount === 1) {
+          return new Response(JSON.stringify({ status: 'pending', cancelled: false, cancellationRequested: true }), {
+            status: 202,
+          });
+        }
+        return new Response(JSON.stringify({ status: 'ok', cancelled: true }), { status: 200 });
+      }
+      if (deleteCount === 1) {
+        await new Promise<void>((resolve) => {
+          refreshGate.release = resolve;
+        });
+        return new Response(JSON.stringify({ projectPath: '/project/cafe', executions: [execution] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ projectPath: '/project/cafe', executions: [] }), { status: 200 });
+    });
+
+    const firstCancel = cancelProjectedExecution(execution);
+    await Promise.resolve();
+    await Promise.resolve();
+    // Concurrent click while 202 + refresh is in flight stays fenced.
+    await cancelProjectedExecution(execution);
+    expect(deleteCount).toBe(1);
+    expect(useActiveExecutionStore.getState().cancelPendingByKey[key]).toBe(true);
+
+    refreshGate.release();
+    await firstCancel;
+
+    expect(useActiveExecutionStore.getState().executionsByKey[key]).toEqual(execution);
+    expect(useActiveExecutionStore.getState().cancelPendingByKey).toEqual({});
+
+    await cancelProjectedExecution(execution);
+    expect(deleteCount).toBe(2);
+    expect(useActiveExecutionStore.getState().executionsByKey).toEqual({});
+    expect(useActiveExecutionStore.getState().cancelPendingByKey).toEqual({});
   });
 });
 beforeAll(() => {

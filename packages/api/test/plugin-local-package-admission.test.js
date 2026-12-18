@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { access, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { FilesystemVerifiedPluginPackageLocator } from '../dist/domains/plugin/external-runtime/filesystem-package-locator.js';
+import { isAdmittedMemoryPackage } from '../dist/domains/plugin/host-surface/memory/memory-plugin-host.js';
 import {
   ExternalPluginLifecycleService,
   FilePluginPackageQuarantineStore,
@@ -148,6 +149,7 @@ test('admits a local npm-style archive into immutable Host inventory without exe
   await assert.rejects(access(sideEffect), { code: 'ENOENT' });
   const snapshot = await store.snapshot();
   assert.equal(snapshot.packages[0].packageState, 'installed');
+  assert.equal(isAdmittedMemoryPackage(snapshot.packages[0]), false);
   assert.deepEqual(snapshot.packages[0].provenance, {
     kind: 'local-archive',
     packageName: '@clowder-ai/official-test-source',
@@ -261,103 +263,6 @@ test('rejects an .npmignore edited while npm packs the sealed snapshot', async (
   assert.equal(await readFile(npmIgnore, 'utf8'), 'test\n', 'the shim must rewrite the selection file');
   assert.deepEqual((await store.snapshot()).instances, []);
   assert.deepEqual((await store.snapshot()).packages, []);
-});
-
-test('bounds pack source copies before an ignored large cache is duplicated', async () => {
-  const sourceRoot = await tempRoot('cat-cafe-local-ignored-cache-');
-  await writeLocalPackage(sourceRoot);
-  await writeFile(
-    join(sourceRoot, 'package.json'),
-    `${JSON.stringify({ name: '@clowder-ai/official-test-source', version: '1.0.0' })}\n`,
-    'utf8',
-  );
-  await writeFile(join(sourceRoot, '.npmignore'), 'cache\n', 'utf8');
-  await mkdir(join(sourceRoot, 'cache'));
-  const handle = await open(join(sourceRoot, 'cache/ignored.bin'), 'w');
-  try {
-    await handle.truncate(65 * 1024 * 1024);
-  } finally {
-    await handle.close();
-  }
-  const { admission, packagesRoot, store } = await harness();
-
-  await assert.rejects(
-    admission.install({ kind: 'local-directory', path: sourceRoot }),
-    (error) => error.code === 'INVALID_LOCAL_SOURCE' && error.cause?.code === 'DEPENDENCY_PREPARATION_LIMIT',
-  );
-  assert.deepEqual((await store.snapshot()).instances, []);
-  assert.equal(
-    (await readdir(packagesRoot)).some((entry) => entry.startsWith('.directory-prepare-')),
-    false,
-  );
-});
-
-test('applies the pack source budget across every package in the dependency graph', async () => {
-  const workspace = await tempRoot('cat-cafe-local-shared-budget-');
-  const sourceRoot = join(workspace, 'packages', 'plugin');
-  const dependencyRoot = join(workspace, 'packages', 'runtime');
-  await writeLocalPackage(sourceRoot);
-  await writeLocalPackage(dependencyRoot);
-  await writeFile(
-    join(sourceRoot, 'package.json'),
-    `${JSON.stringify({
-      name: '@clowder-ai/official-test-source',
-      version: '1.0.0',
-      dependencies: { 'runtime-dependency': '1.0.0' },
-    })}\n`,
-    'utf8',
-  );
-  await writeFile(
-    join(dependencyRoot, 'package.json'),
-    `${JSON.stringify({ name: 'runtime-dependency', version: '1.0.0' })}\n`,
-    'utf8',
-  );
-  await writeFile(join(workspace, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n", 'utf8');
-  await writeFile(
-    join(workspace, 'pnpm-lock.yaml'),
-    `lockfileVersion: '9.0'
-
-importers:
-  .: {}
-  packages/plugin:
-    dependencies:
-      runtime-dependency:
-        specifier: 1.0.0
-        version: link:../runtime
-  packages/runtime: {}
-
-packages: {}
-snapshots: {}
-`,
-    'utf8',
-  );
-  await mkdir(join(sourceRoot, 'node_modules'), { recursive: true });
-  await symlink(
-    dependencyRoot,
-    join(sourceRoot, 'node_modules', 'runtime-dependency'),
-    process.platform === 'win32' ? 'junction' : 'dir',
-  );
-  for (const root of [sourceRoot, dependencyRoot]) {
-    await writeFile(join(root, '.npmignore'), 'cache\n', 'utf8');
-    await mkdir(join(root, 'cache'));
-    const handle = await open(join(root, 'cache/ignored.bin'), 'w');
-    try {
-      await handle.truncate(40 * 1024 * 1024);
-    } finally {
-      await handle.close();
-    }
-  }
-  const { admission, packagesRoot, store } = await harness();
-
-  await assert.rejects(
-    admission.install({ kind: 'local-directory', path: sourceRoot }),
-    (error) => error.code === 'INVALID_LOCAL_SOURCE' && error.cause?.code === 'DEPENDENCY_PREPARATION_LIMIT',
-  );
-  assert.deepEqual((await store.snapshot()).instances, []);
-  assert.equal(
-    (await readdir(packagesRoot)).some((entry) => entry.startsWith('.directory-prepare-')),
-    false,
-  );
 });
 
 test('cancels an in-flight pack source copy and releases its staging directory', async () => {
@@ -652,6 +557,66 @@ test('directory replacement suspends and resumes the same enabled instance throu
     ['start', first.pluginInstanceId, result.packageDigest],
   ]);
   assert.equal((await h.store.snapshot()).instances[0].activationState, 'enabled');
+});
+
+async function memoryRelease(h, version, bytes) {
+  const archive = bytes
+    ? { bytes, integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}` }
+    : await packageArchive({
+        packageManifest: manifest({ pluginId: 'official.memory', version }),
+        extraFiles: {
+          'package.json': JSON.stringify({ name: '@clowder-ai/memory-plugin', version, type: 'module' }),
+        },
+      });
+  const entry = catalogEntry(archive.integrity, {
+    catalogId: 'official.memory',
+    pluginId: 'official.memory',
+    packageName: '@clowder-ai/memory-plugin',
+    version,
+    archiveUrl: `https://registry.npmjs.org/@clowder-ai/memory-plugin/-/memory-plugin-${version}.tgz`,
+  });
+  const installer = new OfficialPluginPackageInstaller({
+    inventory: h.inventory,
+    packagesRoot: h.packagesRoot,
+    catalog: [entry],
+    fetchArchive: async () => archive.bytes,
+  });
+  return { installer, fence: { version, packageDigest: archive.integrity }, bytes: archive.bytes };
+}
+
+test('requires catalog authority to install or replace official Memory', async () => {
+  const h = await harness();
+  const admission = new LocalPluginPackageAdmission({
+    inventory: h.inventory,
+    packagesRoot: h.packagesRoot,
+  });
+  const current = await memoryRelease(h, '0.1.0-candidate.44');
+  await current.installer.install('official.memory', current.fence);
+  const prior = await memoryRelease(h, '0.1.0-candidate.43');
+  const root = await tempRoot('cat-cafe-memory-unverified-');
+  const archivePath = join(root, 'unknown.tgz');
+  await writeFile(archivePath, prior.bytes);
+  const directory = join(root, 'directory');
+  await writeLocalPackage(directory, manifest({ pluginId: 'official.memory', version: prior.fence.version }));
+  await writeFile(
+    join(directory, 'package.json'),
+    JSON.stringify({
+      name: '@clowder-ai/memory-plugin',
+      version: prior.fence.version,
+    }),
+  );
+  const before = await h.store.snapshot();
+
+  for (const source of [
+    { kind: 'local-archive', path: archivePath },
+    { kind: 'local-directory', path: directory },
+  ]) {
+    await assert.rejects(admission.install(source), { code: 'INVENTORY_REJECTED' });
+    assert.deepEqual(await h.store.snapshot(), before);
+  }
+  await assert.rejects(access(join(h.packagesRoot, packageDirectoryName(prior.fence.packageDigest))), {
+    code: 'ENOENT',
+  });
 });
 
 for (const origin of ['catalog', 'local']) {

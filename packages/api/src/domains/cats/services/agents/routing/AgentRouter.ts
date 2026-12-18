@@ -19,7 +19,13 @@
  */
 
 import type { CatId, CatRoutingError, MessageContent } from '@cat-cafe/shared';
-import { catRegistry, deploymentDefaults, escapeRegExp } from '@cat-cafe/shared';
+import {
+  catRegistry,
+  deploymentDefaults,
+  escapeRegExp,
+  isMentionPathSuffix,
+  type MentionHandle,
+} from '@cat-cafe/shared';
 import type {
   RoutingPreviewReason,
   RoutingPreviewReasonKind,
@@ -27,7 +33,7 @@ import type {
 } from '@cat-cafe/shared/routing-preview';
 import type { SessionStore } from '@cat-cafe/shared/utils';
 import { context as ctxApi, SpanStatusCode, trace } from '@opentelemetry/api';
-import { getDefaultCatId, isCatAvailable } from '../../../../../config/cat-config-loader.js';
+import { getDefaultCatId, isCatAvailable, resolveCatSuccessor } from '../../../../../config/cat-config-loader.js';
 import { createModuleLogger } from '../../../../../infrastructure/logger.js';
 import {
   ROUTING_INTENT,
@@ -39,7 +45,6 @@ import type { IntentResult } from '../../context/IntentParser.js';
 import { parseIntent, ROUTE_CONTROL_TAGS, stripIntentTags } from '../../context/IntentParser.js';
 import type { IRuntimeSessionStore } from '../../runtime-session/RuntimeSessionStore.js';
 import type { ContextEpochOwner } from '../../session/context/ContextEpochOwner.js';
-import type { PresentationLedger } from '../../session/context/PresentationLedger.js';
 import { SessionManager } from '../../session/SessionManager.js';
 import type { ISessionSealer } from '../../session/SessionSealer.js';
 import type { TranscriptReader } from '../../session/TranscriptReader.js';
@@ -48,6 +53,7 @@ import { DeliveryCursorStore } from '../../stores/ports/DeliveryCursorStore.js';
 import type { IDraftStore } from '../../stores/ports/DraftStore.js';
 import type { IMessageStore } from '../../stores/ports/MessageStore.js';
 import type { ISessionChainStore } from '../../stores/ports/SessionChainStore.js';
+import type { StoreReadOptions } from '../../stores/ports/StoreReadOptions.js';
 import type { ITaskStore } from '../../stores/ports/TaskStore.js';
 import type { IThreadStore, ThreadRoutingPolicyV1 } from '../../stores/ports/ThreadStore.js';
 import { DEFAULT_THREAD_ID } from '../../stores/ports/ThreadStore.js';
@@ -67,10 +73,15 @@ import {
 } from '../invocation/invocation-capacity-snapshot.js';
 import type { TaskProgressStore } from '../invocation/TaskProgressStore.js';
 import type { AgentRegistry } from '../registry/AgentRegistry.js';
-import type { AgentRegistrationFailure } from '../registry/AgentServiceUnavailableError.js';
+import {
+  type AgentRegistrationFailure,
+  isRetryableAgentRegistration,
+} from '../registry/AgentServiceUnavailableError.js';
 import type { RouteExecutionOptions, RouteOptions, RouteStrategyDeps } from '../routing/route-helpers.js';
 import { routeParallel } from '../routing/route-parallel.js';
 import { routeSerial } from '../routing/route-serial.js';
+import { getCatRoutingHandles } from './cat-routing-handles.js';
+import { resolveCatTarget } from './cat-target-resolver.js';
 import { appendContextAttachmentsToPrompt } from './context-attachment-prompt.js';
 import { findLastUserMentions } from './last-user-mentions.js';
 
@@ -106,10 +117,7 @@ interface ParsedMention {
   position: number;
 }
 
-interface MentionPattern {
-  pattern: string;
-  catId: CatId;
-}
+type MentionPattern = MentionHandle<CatId>;
 
 type MarkdownMentionMarker = '*' | '_';
 
@@ -357,6 +365,7 @@ function findMentionPatternAt(
     const patternEnd = matchMentionPatternEnd(message, pos, entry.pattern);
     if (patternEnd === null) continue;
     const boundaryEnd = normalizePatternEnd ? normalizePatternEnd(patternEnd) : patternEnd;
+    if (entry.stableIdFallback && isMentionPathSuffix(message, boundaryEnd)) continue;
     if (!isMentionEndBoundary(message, boundaryEnd)) continue;
     return entry;
   }
@@ -413,7 +422,9 @@ function recordResolvedMention(catId: CatId, position: number, seenCats: Set<str
 function buildMentionData(configs: Record<string, import('@cat-cafe/shared').CatConfig>) {
   const mentionAliases = Array.from(
     new Set(
-      Object.values(configs).flatMap((config) => config.mentionPatterns.map((pattern) => pattern.replace(/^@/, ''))),
+      Object.values(configs).flatMap((config) =>
+        (config.mentionPatterns ?? []).map((pattern) => pattern.replace(/^@/, '')),
+      ),
     ),
   ).sort((a, b) => b.length - a.length);
 
@@ -436,17 +447,20 @@ function buildMentionData(configs: Record<string, import('@cat-cafe/shared').Cat
  */
 export interface AgentRouterOptions {
   openGitHubReadLease?: import('../invocation/invoke-single-cat.js').InvocationDeps['openGitHubReadLease'];
-  messageSearchAnswerService?: import('../../../../memory/MessageSearchAnswerPublicationService.js').MessageSearchAnswerPublicationService;
+  conciergeMessageSearch?: RouteStrategyDeps['conciergeMessageSearch'];
+  turnLifecycleHooks?: import('../invocation/lifecycle/turn-lifecycle-hooks.js').HostTurnLifecycleHooks;
+  scopedMemberRouting?: import('./scoped-member-routing.js').ScopedMemberRoutingPort;
+  addressedPlugins?: import('../../../../plugin/manager/addressing/plugin-addressed-targets.js').PluginAddressedTargets;
   resolveTrustedImagePath?: (hmrId: string) => Promise<string | undefined>;
   resolveInvocationPluginMcpView?: import('../invocation/invoke-single-cat.js').InvocationDeps['resolveInvocationPluginMcpView'];
   agentRegistry: AgentRegistry;
+  refreshServices?: () => Promise<void>;
   registry: InvocationRegistry;
-  dotReplyTarget?: (
-    source: import('../../cloud-bridge/dot/dot-reply-authority.js').DotReplyCandidate,
-  ) => Promise<boolean>;
   messageStore: IMessageStore;
   /** F045 Gap #4: Redis-backed task progress snapshots */
   taskProgressStore?: TaskProgressStore;
+  /** Scheduler system delivery for the owner-ask correction wake. */
+  ownerAskCorrectionDeliver?: import('../invocation/invoke-single-cat.js').InvocationDeps['ownerAskCorrectionDeliver'];
   sessionStore?: SessionStore;
   deliveryCursorStore?: DeliveryCursorStore;
   threadStore?: IThreadStore;
@@ -461,17 +475,15 @@ export interface AgentRouterOptions {
   /** F117 K2: in-process compaction hooks for the Claude Agent SDK carrier. */
   claudeCompactionHooks?: ClaudeCompactionHooksFactory;
   /** F296 B3b-2: shared provider-presentation delivery ledger. */
-  presentationLedger?: PresentationLedger;
   /** F293: owner-scoped sparse routing projection consumed by provider generation. */
   routingContextPromptProjection?: import('../../../../routing-context/RoutingContextPromptProjector.js').RoutingContextPromptProjectionPort;
   /** F293: shared actual-send preflight over the same resolver/catalog graph. */
   routingDispatchPreflight?: import('../../../../routing-context/RoutingDispatchPreflightPort.js').RoutingDispatchPreflightPort;
   /** F293: durable dispatch terminal observer over the same routing signal graph. */
   routingDispatchSignalObserver?: import('../../../../routing-context/RoutingDispatchSignalContract.js').RoutingDispatchTerminalObserver;
-  /** F276: terminal disposition authority for person-memory write opportunities. */
-  writeOpportunityTerminalLedger?: import('../invocation/invoke-single-cat.js').InvocationDeps['writeOpportunityTerminalLedger'];
-  /** F276: reservation and delivery authority for person-memory write opportunities. */
-  writeOpportunityDeliveryStore?: import('../invocation/invoke-single-cat.js').InvocationDeps['writeOpportunityDeliveryStore'];
+  /** F337: machine-sleep interruption evidence and the after-wake continuation. */
+  hostSleep?: import('../invocation/invoke-single-cat.js').InvocationDeps['hostSleep'];
+  isRuntimeShuttingDown?: () => boolean | Promise<boolean>;
   /** F211 Phase A2: runtime sidecar for provider runtime session metadata */
   runtimeSessionStore?: IRuntimeSessionStore;
   /** F24 Phase C: Transcript writer for event recording */
@@ -498,12 +510,6 @@ export interface AgentRouterOptions {
   tmuxGateway?: import('../../../../terminal/tmux-gateway.js').TmuxGateway;
   /** F089 Phase 2: agent pane registry for observability */
   agentPaneRegistry?: import('../../../../terminal/agent-pane-registry.js').AgentPaneRegistry;
-  /** F129: Pack store for loading active packs at invocation time */
-  packStore?: import('../../../../packs/PackStore.js').PackStore;
-  /** F148: Evidence store for hierarchical context recall */
-  evidenceStore?: import('../../../../memory/interfaces.js').IEvidenceStore;
-  /** F282 Phase A: lane-neutral proactive memory prompt carrier. */
-  proactiveMemoryNudgeService?: import('../../../../memory/ProactiveMemoryNudgeService.js').ProactiveMemoryNudgeService;
   /** F281 Phase C: direct-owner exact-subject feedback projection. */
   humanDispositionFeedbackContextService?: import('../../../../human-disposition/HumanDispositionFeedbackContextService.js').HumanDispositionFeedbackContextService;
   /** F150: Tool usage counter */
@@ -516,18 +522,14 @@ export interface AgentRouterOptions {
   guideSessionStore?: import('../../../../guides/GuideSessionRepository.js').IGuideSessionStore;
   /** F155 B-6: Dismiss tracker for guide offer suppression */
   dismissTracker?: import('../../../../guides/GuideDismissTracker.js').IGuideDismissTracker;
-  /** F093: World context provider for world-building mode */
-  worldContextProvider?: import('../../../../world/WorldContextProvider.js').WorldContextProvider;
-  /** F093: World store for thread→world lookup */
-  worldStore?: import('../../../../world/interfaces.js').IWorldStore;
   /** F233 Phase B (B2): ball-custody ingest（注入 route deps 供旁路写球权事件，fail-open） */
   ballCustody?: import('../../../../ball-custody/BallCustodyIngest.js').IBallCustodyIngest;
   /** F167 Phase T: read-only turn-custody projection consumed by the structured stop gate. */
   turnCustodyProjectionService?: import('../../../../ball-custody/TurnCustodyProjectionService.js').TurnCustodyProjectionService;
   /** F222: Frustration auto-issue store */
   frustrationIssueStore?: import('../../stores/ports/FrustrationIssueStore.js').IFrustrationIssueStore;
-  /** F229: Concierge config store for duty-cat岗位 prompt injection */
-  conciergeConfigStore?: import('../../../../concierge/ConciergeConfigStore.js').IConciergeConfigStore;
+  /** F229: 猫猫球 settings for duty-cat岗位 prompt injection */
+  companionSettings?: import('../../../../concierge/companion-settings.js').ReadCompanionSettings;
   /** F229 Phase B: TriagePlan store for triage-plan marker → confirm/cancel card actions */
   conciergeTriagePlanStore?: import('../../../../concierge/ConciergeTriagePlanStore.js').IConciergeTriagePlanStore;
   /** F247 AC-B1c-3 PR-C: Cloud invoke bridge for @gpt-pro → ChatGPT dispatch */
@@ -546,16 +548,6 @@ export interface AgentRouterOptions {
   freshnessOutputCommitCoordinator?: import('../../freshness/glass-box/FreshnessOutputCommitCoordinator.js').FreshnessOutputCommitCoordinator;
   /** F237 Phase 2 (AC-P2-8): Injection trace store for pipeline observability */
   injectionTraceStore?: import('../../../../prompt-hooks/InjectionTraceStore.js').InjectionTraceStore;
-  /** F276: typed rich-card discovery + owner-scoped live proposal status projection. */
-  personMemoryProposalStatusContextResolver?: import('../../../../memory/people/PersonMemoryProposalStatusContextResolver.js').PersonMemoryProposalStatusContextResolver;
-  /** F287: invocation-bound Cue Plane adapter. */
-  memoryCuePromptService?: import('../../../../memory/cue/MemoryCueInvocationPromptService.js').MemoryCueInvocationPromptResolver;
-  contextSourceAdmission?: import('../../../../memory/cue/ContextSourceAdmission.js').ContextSourceAdmission;
-  profileCueOpportunitySource?: import('../../../../memory/cue/sources/ProfileMemoryCueSource.js').ProfileMemoryCueSource;
-  threadOverviewOpportunitySource?: import('../../../../memory/cue/sources/ThreadOverviewMemoryCueSource.js').ThreadOverviewMemoryCueSource;
-  eventCueOpportunitySource?: import('../../../../memory/cue/sources/EventMemoryCueSource.js').EventMemoryCueSource;
-  /** F231 canonical profile owner for F299 source-lifecycle binding. */
-  profileRepository?: import('../../profile/ProfileRepository.js').FileProfileRepository;
   /** Durable source admission for route-serial occupied-slot Queue fallback. */
 }
 
@@ -564,11 +556,15 @@ export interface AgentRouterOptions {
  */
 export class AgentRouter {
   private readonly openGitHubReadLease: AgentRouterOptions['openGitHubReadLease'];
-  private services: Record<string, AgentService>;
-  private unavailableServices: ReadonlyMap<string, AgentRegistrationFailure> = new Map();
+  private scopedMemberRouting?: AgentRouterOptions['scopedMemberRouting'];
+  addressedPlugins?: AgentRouterOptions['addressedPlugins'];
+  private readonly services: Record<string, AgentService>;
+  private readonly refreshServices?: AgentRouterOptions['refreshServices'];
+  private readonly unavailableServices = new Map<string, AgentRegistrationFailure>();
   private registry: InvocationRegistry;
+  private readonly conciergeMessageSearch?: RouteStrategyDeps['conciergeMessageSearch'];
+  private readonly turnLifecycleHooks?: AgentRouterOptions['turnLifecycleHooks'];
   private messageStore: IMessageStore;
-  private messageSearchAnswerService?: import('../../../../memory/MessageSearchAnswerPublicationService.js').MessageSearchAnswerPublicationService;
   private resolveTrustedImagePath?: (hmrId: string) => Promise<string | undefined>;
   private resolveInvocationPluginMcpView?: AgentRouterOptions['resolveInvocationPluginMcpView'];
   private sessionManager: SessionManager;
@@ -579,18 +575,18 @@ export class AgentRouter {
   private hookAuthenticationReady: boolean | (() => boolean);
   private claudeProjectHookCarrierReady: boolean | ((projectRoot: string) => boolean);
   private claudeCompactionHooks: ClaudeCompactionHooksFactory | undefined;
-  private presentationLedger: PresentationLedger | undefined;
   private routingContextPromptProjection?: import('../../../../routing-context/RoutingContextPromptProjector.js').RoutingContextPromptProjectionPort;
   private routingDispatchPreflight?: import('../../../../routing-context/RoutingDispatchPreflightPort.js').RoutingDispatchPreflightPort;
   private routingDispatchSignalObserver?: import('../../../../routing-context/RoutingDispatchSignalContract.js').RoutingDispatchTerminalObserver;
-  private writeOpportunityTerminalLedger?: import('../invocation/invoke-single-cat.js').InvocationDeps['writeOpportunityTerminalLedger'];
-  private writeOpportunityDeliveryStore?: import('../invocation/invoke-single-cat.js').InvocationDeps['writeOpportunityDeliveryStore'];
+  private hostSleep?: import('../invocation/invoke-single-cat.js').InvocationDeps['hostSleep'];
+  private isRuntimeShuttingDown?: () => boolean | Promise<boolean>;
   private runtimeSessionStore: IRuntimeSessionStore | undefined;
   private transcriptWriter: TranscriptWriter | undefined;
   private transcriptReader: TranscriptReader | undefined;
   private sessionSealer: ISessionSealer | undefined;
   private draftStore: IDraftStore | undefined;
   private taskProgressStore: TaskProgressStore | undefined;
+  private ownerAskCorrectionDeliver: import('../invocation/invoke-single-cat.js').InvocationDeps['ownerAskCorrectionDeliver'];
   private taskStore: ITaskStore | undefined;
   private ordinaryTaskHandoffs?: AgentRouterOptions['ordinaryTaskHandoffs'];
   private ownedWaitStatusReader:
@@ -604,9 +600,6 @@ export class AgentRouter {
   private socketManager: import('../../../../../infrastructure/websocket/SocketManager.js').SocketManager | undefined;
   private tmuxGateway: import('../../../../terminal/tmux-gateway.js').TmuxGateway | undefined;
   private agentPaneRegistry: import('../../../../terminal/agent-pane-registry.js').AgentPaneRegistry | undefined;
-  private packStore?: import('../../../../packs/PackStore.js').PackStore;
-  private evidenceStore?: import('../../../../memory/interfaces.js').IEvidenceStore;
-  private proactiveMemoryNudgeService?: import('../../../../memory/ProactiveMemoryNudgeService.js').ProactiveMemoryNudgeService;
   private humanDispositionFeedbackContextService?: import('../../../../human-disposition/HumanDispositionFeedbackContextService.js').HumanDispositionFeedbackContextService;
   /** F150 */
   private toolUsageCounter?: import('../../tool-usage/ToolUsageCounter.js').ToolUsageCounter;
@@ -618,19 +611,15 @@ export class AgentRouter {
   private guideSessionStore?: import('../../../../guides/GuideSessionRepository.js').IGuideSessionStore;
   /** F155 B-6 */
   private dismissTracker?: import('../../../../guides/GuideDismissTracker.js').IGuideDismissTracker;
-  /** F093 */
-  private worldContextProvider?: import('../../../../world/WorldContextProvider.js').WorldContextProvider;
-  private worldStore?: import('../../../../world/interfaces.js').IWorldStore;
   private ballCustody?: import('../../../../ball-custody/BallCustodyIngest.js').IBallCustodyIngest;
   private turnCustodyProjectionService?: import('../../../../ball-custody/TurnCustodyProjectionService.js').TurnCustodyProjectionService;
   /** F222 */
   private frustrationIssueStore?: import('../../stores/ports/FrustrationIssueStore.js').IFrustrationIssueStore;
   /** F229 */
-  private conciergeConfigStore?: import('../../../../concierge/ConciergeConfigStore.js').IConciergeConfigStore;
+  private companionSettings?: import('../../../../concierge/companion-settings.js').ReadCompanionSettings;
   /** F229 Phase B */
   private conciergeTriagePlanStore?: import('../../../../concierge/ConciergeTriagePlanStore.js').IConciergeTriagePlanStore;
   /** F247 AC-B1c-3 PR-C */
-  private dotReplyTarget?: AgentRouterOptions['dotReplyTarget'];
   private cloudInvokeBridge?: import('../../cloud-bridge/types.js').ICloudInvokeBridge;
   private cloudReturnGrantStore?: import('../../cloud-bridge/cloud-return-grant.js').CloudReturnGrantStore;
   private turnExecutionStore?: import('../../stores/ports/TurnExecutionStore.js').ITurnExecutionStore;
@@ -646,19 +635,13 @@ export class AgentRouter {
   /** F237 Phase 2 (AC-P2-8) */
   private injectionTraceStore?: import('../../../../prompt-hooks/InjectionTraceStore.js').InjectionTraceStore;
   /** F276 */
-  private personMemoryProposalStatusContextResolver?: import('../../../../memory/people/PersonMemoryProposalStatusContextResolver.js').PersonMemoryProposalStatusContextResolver;
-  /** F287 */
-  private memoryCuePromptService?: import('../../../../memory/cue/MemoryCueInvocationPromptService.js').MemoryCueInvocationPromptResolver;
-  private contextSourceAdmission?: import('../../../../memory/cue/ContextSourceAdmission.js').ContextSourceAdmission;
-  private profileCueOpportunitySource?: import('../../../../memory/cue/sources/ProfileMemoryCueSource.js').ProfileMemoryCueSource;
-  private threadOverviewOpportunitySource?: import('../../../../memory/cue/sources/ThreadOverviewMemoryCueSource.js').ThreadOverviewMemoryCueSource;
-  private eventCueOpportunitySource?: import('../../../../memory/cue/sources/EventMemoryCueSource.js').EventMemoryCueSource;
-  private profileRepository?: import('../../profile/ProfileRepository.js').FileProfileRepository;
   private speechMentionRe: RegExp;
 
   private rebuildRuntimeCaches(agentRegistry: AgentRegistry): void {
-    this.unavailableServices = agentRegistry.getAllUnavailableEntries();
-    this.services = {};
+    // Retained route deps see the next member's current service; pinned invocations keep their own reference.
+    this.unavailableServices.clear();
+    agentRegistry.getAllUnavailableEntries().forEach((reason, catId) => this.unavailableServices.set(catId, reason));
+    Object.keys(this.services).forEach((catId) => delete this.services[catId]);
     for (const [catId, service] of agentRegistry.getAllEntries()) {
       this.services[catId] = service;
     }
@@ -668,14 +651,18 @@ export class AgentRouter {
   }
 
   constructor(options: AgentRouterOptions) {
+    this.scopedMemberRouting = options.scopedMemberRouting;
+    this.addressedPlugins = options.addressedPlugins;
     this.services = {};
+    this.refreshServices = options.refreshServices;
     this.speechMentionRe = /$^/;
     this.rebuildRuntimeCaches(options.agentRegistry);
 
     this.registry = options.registry;
     this.openGitHubReadLease = options.openGitHubReadLease;
     this.messageStore = options.messageStore;
-    this.messageSearchAnswerService = options.messageSearchAnswerService;
+    this.conciergeMessageSearch = options.conciergeMessageSearch;
+    this.turnLifecycleHooks = options.turnLifecycleHooks;
     this.resolveTrustedImagePath = options.resolveTrustedImagePath;
     this.resolveInvocationPluginMcpView = options.resolveInvocationPluginMcpView;
     this.sessionManager = new SessionManager(options.sessionStore);
@@ -691,18 +678,18 @@ export class AgentRouter {
     this.hookAuthenticationReady = options.hookAuthenticationReady ?? false;
     this.claudeProjectHookCarrierReady = options.claudeProjectHookCarrierReady ?? false;
     this.claudeCompactionHooks = options.claudeCompactionHooks;
-    this.presentationLedger = options.presentationLedger;
     this.routingContextPromptProjection = options.routingContextPromptProjection;
     this.routingDispatchPreflight = options.routingDispatchPreflight;
     this.routingDispatchSignalObserver = options.routingDispatchSignalObserver;
-    this.writeOpportunityTerminalLedger = options.writeOpportunityTerminalLedger;
-    this.writeOpportunityDeliveryStore = options.writeOpportunityDeliveryStore;
+    this.hostSleep = options.hostSleep;
+    this.isRuntimeShuttingDown = options.isRuntimeShuttingDown;
     this.runtimeSessionStore = options.runtimeSessionStore;
     this.transcriptWriter = options.transcriptWriter;
     this.transcriptReader = options.transcriptReader;
     this.sessionSealer = options.sessionSealer;
     this.draftStore = options.draftStore;
     this.taskProgressStore = options.taskProgressStore;
+    this.ownerAskCorrectionDeliver = options.ownerAskCorrectionDeliver;
     this.taskStore = options.taskStore;
     this.ordinaryTaskHandoffs = options.ordinaryTaskHandoffs;
     this.ownedWaitStatusReader = options.ownedWaitStatusReader;
@@ -712,23 +699,17 @@ export class AgentRouter {
     this.socketManager = options.socketManager;
     this.tmuxGateway = options.tmuxGateway;
     this.agentPaneRegistry = options.agentPaneRegistry;
-    this.packStore = options.packStore;
-    this.evidenceStore = options.evidenceStore;
-    this.proactiveMemoryNudgeService = options.proactiveMemoryNudgeService;
     this.humanDispositionFeedbackContextService = options.humanDispositionFeedbackContextService;
     this.toolUsageCounter = options.toolUsageCounter;
     this.toolEventLog = options.toolEventLog;
     this.skillLoadEventLog = options.skillLoadEventLog;
     this.guideSessionStore = options.guideSessionStore;
     this.dismissTracker = options.dismissTracker;
-    this.worldContextProvider = options.worldContextProvider;
-    this.worldStore = options.worldStore;
     this.ballCustody = options.ballCustody;
     this.turnCustodyProjectionService = options.turnCustodyProjectionService;
     this.frustrationIssueStore = options.frustrationIssueStore;
-    this.conciergeConfigStore = options.conciergeConfigStore;
+    this.companionSettings = options.companionSettings;
     this.conciergeTriagePlanStore = options.conciergeTriagePlanStore;
-    this.dotReplyTarget = options.dotReplyTarget;
     this.cloudInvokeBridge = options.cloudInvokeBridge;
     this.cloudReturnGrantStore = options.cloudReturnGrantStore;
     this.turnExecutionStore = options.turnExecutionStore;
@@ -737,13 +718,6 @@ export class AgentRouter {
     this.freshnessEventLog = options.freshnessEventLog;
     this.freshnessOutputCommitCoordinator = options.freshnessOutputCommitCoordinator;
     this.injectionTraceStore = options.injectionTraceStore;
-    this.personMemoryProposalStatusContextResolver = options.personMemoryProposalStatusContextResolver;
-    this.memoryCuePromptService = options.memoryCuePromptService;
-    this.contextSourceAdmission = options.contextSourceAdmission;
-    this.profileCueOpportunitySource = options.profileCueOpportunitySource;
-    this.eventCueOpportunitySource = options.eventCueOpportunitySource;
-    this.threadOverviewOpportunitySource = options.threadOverviewOpportunitySource;
-    this.profileRepository = options.profileRepository;
   }
 
   refreshFromRegistry(agentRegistry: AgentRegistry): void {
@@ -789,21 +763,33 @@ export class AgentRouter {
   supportsToolExecutionPolicy(catId: string, policy: ToolExecutionPolicy): boolean {
     return this.isRoutableCat(catId) && this.services[catId]?.supportsToolExecutionPolicy?.(policy) === true;
   }
+  async boundedWatcherSessionCapability(catId: string): Promise<import('@cat-cafe/shared').WatcherCapability> {
+    if (!this.isRoutableCat(catId)) return { supported: false, reason: '此成员当前不可用' };
+    const service = this.services[catId];
+    if (catRegistry.tryGet(catId)?.config.clientId !== 'openai')
+      return { supported: false, reason: '此运行方式尚不支持有界续用会话' };
+    try {
+      await service?.prepareWatcherSession?.();
+    } catch {
+      return { supported: false, reason: '暂时无法检查此成员的守望能力' };
+    }
+    return service?.boundedWatcherSessionCapability?.() ?? { supported: false, reason: '此成员尚不支持有界续用会话' };
+  }
 
   private isRoutableCat(catId: string | null | undefined): catId is CatId {
-    return typeof catId === 'string' && Object.hasOwn(this.services, catId) && isCatAvailable(catId);
+    return (
+      typeof catId === 'string' &&
+      catId !== '__none__' &&
+      catRegistry.has(catId) &&
+      Object.hasOwn(this.services, catId) &&
+      isCatAvailable(catId)
+    );
   }
 
   private filterRoutableCats(catIds: Iterable<string | null | undefined>): CatId[] {
-    const filtered: CatId[] = [];
-    const seen = new Set<string>();
-    for (const catId of catIds) {
-      if (!this.isRoutableCat(catId)) continue;
-      if (seen.has(catId)) continue;
-      seen.add(catId);
-      filtered.push(catId);
-    }
-    return filtered;
+    return [...new Set([...catIds].flatMap((id) => (id ? (resolveCatSuccessor(id) ?? []) : [])))].filter((id) =>
+      this.isRoutableCat(id),
+    );
   }
 
   private filterKnownCats(catIds: Iterable<string | null | undefined>): CatId[] {
@@ -811,6 +797,27 @@ export class AgentRouter {
     return [...new Set(catIds)].filter(
       (catId): catId is CatId => typeof catId === 'string' && Object.hasOwn(configs, catId),
     );
+  }
+
+  /** Inventory snapshot belongs to one Queue admission, not a process identity cache. */
+  async resolveQueueTargetKinds(requested: readonly string[]): Promise<ReadonlyMap<string, 'member' | 'plugin'>> {
+    const plugins = new Set((await this.addressedPlugins?.list(true))?.map((plugin) => plugin.id) ?? []);
+    return new Map(requested.map((id) => [id, plugins.has(id) ? 'plugin' : 'member'] as const));
+  }
+
+  /** Validate before first persistence; bound/explicit recipients never follow successors. */
+  resolveAdmissionTargets(requested: readonly string[], implicit = false): CatId[] {
+    const targets = requested.map((id) => {
+      if (implicit) return resolveCatSuccessor(id);
+      return id !== '__none__' && catRegistry.has(id) && isCatAvailable(id) ? (id as CatId) : null;
+    });
+    return targets.every((id): id is CatId => id !== null) ? [...new Set(targets)] : [];
+  }
+
+  isRetryableTargetUnavailable(catId: string): boolean {
+    if (Object.hasOwn(this.services, catId) || this.resolveAdmissionTargets([catId]).length === 0) return false;
+    const reason = this.unavailableServices.get(catId);
+    return reason === undefined || isRetryableAgentRegistration(reason);
   }
 
   /**
@@ -821,12 +828,22 @@ export class AgentRouter {
   async resolveExplicitTargets(
     requestedCatIds: readonly string[],
     threadId: string,
-    options?: { persist?: boolean },
+    options?: { persist?: boolean; bound?: boolean },
   ): Promise<CatId[]> {
-    const resolved = this.filterKnownCats(requestedCatIds);
-    if (resolved.length !== requestedCatIds.length) return [];
+    const pluginIds = new Set((await this.addressedPlugins?.list(true))?.map((plugin) => plugin.id) ?? []);
+    const requestedMemberIds = requestedCatIds.filter((id) => !pluginIds.has(id));
+    // First admission validates the whole explicit request. A bound Queue row
+    // instead settles each recipient, so an invalid sibling cannot cancel healthy work.
+    const resolvedMembers = options?.bound
+      ? requestedMemberIds.flatMap((id) => this.resolveAdmissionTargets([id])).filter((id) => this.isRoutableCat(id))
+      : this.resolveAdmissionTargets(requestedMemberIds);
+    const memberIds = new Set(resolvedMembers);
+    const resolved = [...new Set(requestedCatIds)].filter(
+      (id) => memberIds.has(id as CatId) || pluginIds.has(id),
+    ) as CatId[];
+    if (!options?.bound && resolved.length !== requestedCatIds.length) return [];
     if (options?.persist && this.threadStore) {
-      await this.threadStore.addParticipants(threadId, resolved);
+      await this.threadStore.addParticipants(threadId, this.filterKnownCats(resolved));
     }
     return resolved;
   }
@@ -846,8 +863,16 @@ export class AgentRouter {
     threadId: string,
     content = '',
   ): Promise<CatId[]> {
-    const explicit = this.filterRoutableCats(requestedCatIds);
-    if (explicit.length > 0) return explicit;
+    const explicit = await this.parseAllMentions(content, threadId, { allowGroupFallback: false });
+    if (explicit.mentions.length > 0 || explicit.routing_warnings.length > 0) return explicit.mentions;
+    const plugins = new Set((await this.addressedPlugins?.list())?.map((plugin) => plugin.id) ?? []);
+    const hinted = [
+      ...new Set(requestedCatIds.flatMap((id) => (plugins.has(id) ? [id as CatId] : this.filterRoutableCats([id])))),
+    ];
+    if (hinted.length > 0) return hinted;
+    if ((await Promise.all(requestedCatIds.map((id) => this.addressedPlugins?.isInstanceId(id)))).some(Boolean)) {
+      return [];
+    }
     return (await this.resolveImplicitTargetPreview(content, threadId)).targetCats;
   }
 
@@ -861,12 +886,10 @@ export class AgentRouter {
     if (requested.length > 0 && (await this.resolveExplicitTargets(requested, threadId)).length !== requested.length) {
       throw new Error('Invalid explicit member identity');
     }
-    if (exact) return this.resolveExplicitTargets(requested, threadId);
-    const targets =
-      requested.length > 0
-        ? requested
-        : (await this.resolveTargetsAndIntent(content, threadId, { persist: false, allowFallback: false })).targetCats;
-    return this.resolveConversationTargetsAtAdmission(targets, threadId, content);
+    if (exact || requested.length > 0) return this.resolveExplicitTargets(requested, threadId);
+    const parsed = await this.resolveTargetsAndIntent(content, threadId, { persist: false, allowFallback: false });
+    if (parsed.hasMentions) return parsed.targetCats;
+    return this.resolveConversationTargetsAtAdmission([], threadId, content);
   }
 
   /** Pick a deterministic fallback cat when policy filters out all candidates. */
@@ -874,9 +897,6 @@ export class AgentRouter {
     const def = getDefaultCatId() as string;
     if (!exclude.has(def) && this.isRoutableCat(def)) return def as CatId;
 
-    for (const id of Object.keys(this.services).sort()) {
-      if (!exclude.has(id) && this.isRoutableCat(id)) return id as CatId;
-    }
     return null;
   }
 
@@ -916,8 +936,8 @@ export class AgentRouter {
     // Defensive guard: data might be malformed from external persistence.
     const avoidList = Array.isArray(rule.avoidCats) ? rule.avoidCats : [];
     const preferList = Array.isArray(rule.preferCats) ? rule.preferCats : [];
-    const avoid = new Set(avoidList.map((id) => String(id)));
-    const prefer = preferList.map((id) => String(id)).filter((id) => !avoid.has(id));
+    const avoid = new Set<string>(this.filterRoutableCats(avoidList));
+    const prefer = this.filterRoutableCats(preferList).filter((id) => !avoid.has(id));
 
     const filtered = routableCandidates.filter((id) => !avoid.has(id as string));
     const out: CatId[] = [];
@@ -940,7 +960,7 @@ export class AgentRouter {
     if (out.length > 0) return out;
 
     const fallback = this.pickFallbackCat(avoid);
-    return fallback ? [fallback] : routableCandidates;
+    return fallback ? [fallback] : [];
   }
 
   /** Normalize speech patterns like "at 布偶" → "@布偶" */
@@ -953,19 +973,14 @@ export class AgentRouter {
    * F182 KD-10: match-time resolver check (different patch from a2a-mentions pattern-build stage).
    * Raw variant returns ParsedMention[] with position info for order-aware merging.
    */
-  private parseMentionsRaw(message: string): { mentions: ParsedMention[]; routing_warnings: CatRoutingError[] } {
+  private parseMentionsRaw(
+    message: string,
+    plugins: readonly { id: string; alias: string }[] = [],
+  ): { mentions: ParsedMention[]; routing_warnings: CatRoutingError[] } {
     const lowerMessage = message.toLowerCase();
     const speechRouteMessage = this.normalizeSpeechMentions(message).toLowerCase();
 
-    // 1. Collect all mentionPatterns → catId, sorted by length descending
-    const allPatterns: MentionPattern[] = [];
-    const allConfigs = catRegistry.getAllConfigs();
-    for (const config of Object.values(allConfigs)) {
-      for (const pattern of config.mentionPatterns) {
-        allPatterns.push({ pattern: pattern.toLowerCase(), catId: config.id });
-      }
-    }
-    allPatterns.sort((a, b) => b.pattern.length - a.pattern.length); // longest first
+    const allPatterns = getCatRoutingHandles(plugins).sort((a, b) => b.pattern.length - a.pattern.length);
 
     // 2-4. User-authored messages accept explicit @mentions anywhere in prose.
     // A2A/callback handoffs still use the stricter line-start parser in a2a-mentions.ts.
@@ -991,7 +1006,20 @@ export class AgentRouter {
     }
 
     mentions.sort((a, b) => a.position - b.position);
-    return { mentions, routing_warnings };
+    const pluginIds = new Set(plugins.map((plugin) => plugin.id));
+    return {
+      mentions: mentions.filter(({ catId }) => {
+        // Plugin instances are admitted by PluginAddressedTargets, not the
+        // member registry. Keep their already-resolved stable identity while
+        // retaining next's successor/disabled diagnostics for real members.
+        if (pluginIds.has(catId)) return true;
+        const target = resolveCatTarget(catId);
+        if ('ok' in target) return true;
+        routing_warnings.push(target.error);
+        return false;
+      }),
+      routing_warnings,
+    };
   }
 
   private buildGroupMentionKeywordPatterns(): string[] {
@@ -1141,12 +1169,13 @@ export class AgentRouter {
     threadId: string,
     options?: { allowGroupFallback?: boolean },
   ): Promise<{ mentions: CatId[]; routing_warnings: CatRoutingError[] }> {
+    const plugins = (await this.addressedPlugins?.list(true)) ?? [];
     const groupResult = await this.parseGroupMentions(message, threadId, {
       allowFallback: options?.allowGroupFallback,
     });
     if (groupResult !== null) {
       // Position-aware union: merge individual mentions around group based on message position
-      const individual = this.parseMentionsRaw(message);
+      const individual = this.parseMentionsRaw(message, plugins);
       const groupPos = groupResult.matchPosition;
       const groupSet = new Set<string>(groupResult.cats.map(String));
 
@@ -1163,10 +1192,14 @@ export class AgentRouter {
 
       return {
         mentions: [...before, ...groupResult.cats, ...after],
-        routing_warnings: [],
+        routing_warnings: individual.routing_warnings,
       };
     }
-    return this.parseMentions(message);
+    const individual = this.parseMentionsRaw(message, plugins);
+    return {
+      mentions: individual.mentions.map((mention) => mention.catId),
+      routing_warnings: individual.routing_warnings,
+    };
   }
 
   private applyRoutingPolicyForPreview(
@@ -1192,28 +1225,56 @@ export class AgentRouter {
   private async resolveTargetPreview(
     message: string,
     threadId: string,
-    options?: { prospectivePreferredCats?: readonly CatId[]; publicConversation?: boolean },
+    options?: {
+      prospectivePreferredCats?: readonly CatId[];
+      publicConversation?: boolean;
+      explicitTargetCats?: readonly CatId[];
+    },
+    readOptions?: StoreReadOptions,
   ): Promise<RoutingPreviewResponse> {
-    const { mentions: mentionedCats } = await this.parseAllMentions(message, threadId, {
-      allowGroupFallback: !options?.publicConversation,
-    });
-    // Common conversation admission can select an available recipient. Exact
-    // callers retain named identities so an unavailable member reports its cause.
-    const targets = options?.publicConversation ? this.filterRoutableCats(mentionedCats) : mentionedCats;
-    if (targets.length > 0) {
+    const { mentions: mentionedCats, routing_warnings } = options?.explicitTargetCats
+      ? { mentions: [...options.explicitTargetCats], routing_warnings: [] }
+      : await this.parseAllMentions(message, threadId, {
+          allowGroupFallback: !options?.publicConversation,
+        });
+    const pluginIds = new Set((await this.addressedPlugins?.list())?.map((plugin) => plugin.id) ?? []);
+    const targets = options?.publicConversation
+      ? mentionedCats.filter((id) => this.isRoutableCat(id) || pluginIds.has(id))
+      : [...mentionedCats];
+    if (targets.length > 0 || routing_warnings.length > 0) {
       const unavailableTargets = options?.publicConversation
-        ? this.filterKnownCats(mentionedCats).filter((id) => !this.isRoutableCat(id))
+        ? [
+            ...this.filterKnownCats(mentionedCats).filter((id) => !this.isRoutableCat(id)),
+            ...routing_warnings.flatMap((warning) => (warning.kind === 'cat_disabled' ? [warning.catId] : [])),
+            ...mentionedCats.filter((id) => !this.filterKnownCats([id]).length && !pluginIds.has(id)),
+          ]
+        : [];
+      // A disabled explicit identity may propose its configured successor, but
+      // public admission still requires confirmation before either identity is written.
+      const suggestions = options?.publicConversation
+        ? this.filterRoutableCats(
+            routing_warnings.flatMap((warning) => (warning.kind === 'cat_disabled' ? [warning.catId] : [])),
+          )
         : [];
       return {
-        targetCats: targets,
+        targetCats: [...new Set([...targets, ...suggestions])],
+        ...(routing_warnings.length ? { routingWarnings: routing_warnings } : {}),
         reason: { kind: 'current_message_mentions' },
-        ...(unavailableTargets.length ? { unavailableTargets } : {}),
+        ...(unavailableTargets.length ? { unavailableTargets, requiresConfirmation: true } : {}),
       };
     }
-    const result = await this.resolveImplicitTargetPreview(message, threadId, options);
+    const namedPlugin = mentionedCats.filter((id) => !this.filterKnownCats([id]).length);
+    if (namedPlugin.length > 0) {
+      return { targetCats: [], reason: { kind: 'current_message_mentions' }, unavailableTargets: namedPlugin };
+    }
+    const result = await this.resolveImplicitTargetPreview(message, threadId, options, readOptions);
     const unavailableTargets = this.filterKnownCats(mentionedCats).filter((id) => !this.isRoutableCat(id));
     return unavailableTargets.length
-      ? { ...result, unavailableTargets: [...new Set([...unavailableTargets, ...(result.unavailableTargets ?? [])])] }
+      ? {
+          ...result,
+          unavailableTargets: [...new Set([...unavailableTargets, ...(result.unavailableTargets ?? [])])],
+          requiresConfirmation: true,
+        }
       : result;
   }
 
@@ -1222,12 +1283,13 @@ export class AgentRouter {
     message: string,
     threadId: string,
     options?: { prospectivePreferredCats?: readonly CatId[] },
+    readOptions?: StoreReadOptions,
   ): Promise<RoutingPreviewResponse> {
     const prospective = options?.prospectivePreferredCats !== undefined;
     if (!prospective && !this.threadStore) {
       // Preserve the pre-existing no-store fallback used by narrow tests and
       // compatibility callers; production routing always has a ThreadStore.
-      return { targetCats: [getDefaultCatId()], reason: { kind: 'default_cat' } };
+      return { targetCats: this.filterRoutableCats([getDefaultCatId()]), reason: { kind: 'default_cat' } };
     }
     const thread:
       | {
@@ -1260,13 +1322,16 @@ export class AgentRouter {
     }
 
     if (!prospective && this.threadStore) {
-      const mentions = await findLastUserMentions(this.messageStore, threadId);
+      const mentions = await findLastUserMentions(this.messageStore, threadId, readOptions);
       for (const catId of this.filterKnownCats(mentions)) {
-        if (this.isRoutableCat(catId)) return project([catId], 'previous_user_mentions');
+        const resolved = this.filterRoutableCats([catId]);
+        if (resolved.length > 0) return project(resolved, 'previous_user_mentions');
         unavailableTargets.push(catId);
       }
 
-      const participantsWithActivity = await this.threadStore.getParticipantsWithActivity(threadId);
+      const participantsWithActivity = (await this.threadStore.getParticipantsWithActivity(threadId)).flatMap(
+        (participant) => this.filterRoutableCats([participant.catId]).map((catId) => ({ ...participant, catId })),
+      );
       const isRoutable = (participant: { catId: CatId }) => this.isRoutableCat(participant.catId);
       const isHealthy = (participant: { lastResponseHealthy?: boolean }) => participant.lastResponseHealthy !== false;
       const healthyReplier = participantsWithActivity.find(
@@ -1300,14 +1365,21 @@ export class AgentRouter {
   /** Read-only projection for the v2 composer; never mutates participants. */
   async previewTargets(
     message: string,
-    options: { threadId: string; prospectivePreferredCats?: readonly CatId[] },
+    options: { threadId: string; prospectivePreferredCats?: readonly CatId[]; explicitTargetCats?: readonly CatId[] },
+    readOptions?: StoreReadOptions,
   ): Promise<RoutingPreviewResponse> {
-    return this.resolveTargetPreview(message, options.threadId, {
-      publicConversation: true,
-      ...(options.prospectivePreferredCats === undefined
-        ? {}
-        : { prospectivePreferredCats: options.prospectivePreferredCats }),
-    });
+    return this.resolveTargetPreview(
+      message,
+      options.threadId,
+      {
+        publicConversation: true,
+        ...(options.explicitTargetCats ? { explicitTargetCats: options.explicitTargetCats } : {}),
+        ...(options.prospectivePreferredCats === undefined
+          ? {}
+          : { prospectivePreferredCats: options.prospectivePreferredCats }),
+      },
+      readOptions,
+    );
   }
 
   /** Read-only target resolution used before route admission. */
@@ -1319,7 +1391,7 @@ export class AgentRouter {
   private async resolveTargets(message: string, threadId: string): Promise<CatId[]> {
     const preview = await this.resolveTargetPreview(message, threadId);
     if (preview.reason.kind === 'current_message_mentions' && this.threadStore) {
-      await this.threadStore.addParticipants(threadId, preview.targetCats);
+      await this.threadStore.addParticipants(threadId, this.filterKnownCats(preview.targetCats));
     }
     return preview.targetCats;
   }
@@ -1328,12 +1400,15 @@ export class AgentRouter {
   getStrategyDeps(): RouteStrategyDeps {
     const apiPort = process.env.API_SERVER_PORT ?? String(deploymentDefaults.apiPort);
     return {
-      ...(this.messageSearchAnswerService ? { messageSearchAnswerService: this.messageSearchAnswerService } : {}),
       services: this.services,
+      ...(this.conciergeMessageSearch ? { conciergeMessageSearch: this.conciergeMessageSearch } : {}),
+      ...(this.addressedPlugins ? { addressedPlugins: this.addressedPlugins } : {}),
+      ...(this.refreshServices ? { refreshServices: this.refreshServices } : {}),
       unavailableServices: this.unavailableServices,
       ...(this.routingDispatchPreflight ? { routingDispatchPreflight: this.routingDispatchPreflight } : {}),
       invocationDeps: {
         ...(this.openGitHubReadLease ? { openGitHubReadLease: this.openGitHubReadLease } : {}),
+        ...(this.turnLifecycleHooks ? { turnLifecycleHooks: this.turnLifecycleHooks } : {}),
         ...(this.resolveTrustedImagePath ? { resolveTrustedImagePath: this.resolveTrustedImagePath } : {}),
         ...(this.resolveInvocationPluginMcpView
           ? { resolveInvocationPluginMcpView: this.resolveInvocationPluginMcpView }
@@ -1345,24 +1420,20 @@ export class AgentRouter {
         apiUrl: `http://127.0.0.1:${apiPort}`,
         ...(this.turnExecutionStore ? { turnExecutionStore: this.turnExecutionStore } : {}),
         ...(this.taskProgressStore ? { taskProgressStore: this.taskProgressStore } : {}),
+        ...(this.ownerAskCorrectionDeliver ? { ownerAskCorrectionDeliver: this.ownerAskCorrectionDeliver } : {}),
         ...(this.sessionChainStore ? { sessionChainStore: this.sessionChainStore } : {}),
         ...(this.contextEpochOwner ? { contextEpochOwner: this.contextEpochOwner } : {}),
         hookAuthenticationReady: this.hookAuthenticationReady,
         claudeProjectHookCarrierReady: this.claudeProjectHookCarrierReady,
         ...(this.claudeCompactionHooks ? { claudeCompactionHooks: this.claudeCompactionHooks } : {}),
-        ...(this.presentationLedger ? { presentationLedger: this.presentationLedger } : {}),
         ...(this.routingContextPromptProjection
           ? { routingContextPromptProjection: this.routingContextPromptProjection }
           : {}),
         ...(this.routingDispatchSignalObserver
           ? { routingDispatchSignalObserver: this.routingDispatchSignalObserver }
           : {}),
-        ...(this.writeOpportunityTerminalLedger
-          ? { writeOpportunityTerminalLedger: this.writeOpportunityTerminalLedger }
-          : {}),
-        ...(this.writeOpportunityDeliveryStore
-          ? { writeOpportunityDeliveryStore: this.writeOpportunityDeliveryStore }
-          : {}),
+        ...(this.hostSleep ? { hostSleep: this.hostSleep } : {}),
+        ...(this.isRuntimeShuttingDown ? { isRuntimeShuttingDown: this.isRuntimeShuttingDown } : {}),
         ...(this.runtimeSessionStore ? { runtimeSessionStore: this.runtimeSessionStore } : {}),
         ...(this.transcriptWriter ? { transcriptWriter: this.transcriptWriter } : {}),
         ...(this.transcriptReader ? { transcriptReader: this.transcriptReader } : {}),
@@ -1375,23 +1446,14 @@ export class AgentRouter {
         ...(this.agentPaneRegistry ? { agentPaneRegistry: this.agentPaneRegistry } : {}),
         ...(this.guideSessionStore ? { guideSessionStore: this.guideSessionStore } : {}),
         ...(this.dismissTracker ? { dismissTracker: this.dismissTracker } : {}),
-        ...(this.conciergeConfigStore ? { conciergeConfigStore: this.conciergeConfigStore } : {}),
+        ...(this.companionSettings ? { companionSettings: this.companionSettings } : {}),
         ...(this.conciergeTriagePlanStore ? { conciergeTriagePlanStore: this.conciergeTriagePlanStore } : {}),
         ...(this.cloudInvokeBridge ? { cloudInvokeBridge: this.cloudInvokeBridge } : {}),
         ...(this.cloudReturnGrantStore ? { cloudReturnGrantStore: this.cloudReturnGrantStore } : {}),
         ...(this.freshnessStateStore ? { freshnessStateStore: this.freshnessStateStore } : {}),
         ...(this.runtimeInteractionPort ? { runtimeInteractionPort: this.runtimeInteractionPort } : {}),
-        ...(this.memoryCuePromptService ? { memoryCuePromptService: this.memoryCuePromptService } : {}),
-        ...(this.contextSourceAdmission ? { contextSourceAdmission: this.contextSourceAdmission } : {}),
-        ...(this.profileCueOpportunitySource ? { profileCueOpportunitySource: this.profileCueOpportunitySource } : {}),
-        ...(this.threadOverviewOpportunitySource
-          ? { threadOverviewOpportunitySource: this.threadOverviewOpportunitySource }
-          : {}),
-        ...(this.eventCueOpportunitySource ? { eventCueOpportunitySource: this.eventCueOpportunitySource } : {}),
-        ...(this.profileRepository ? { profileRepository: this.profileRepository } : {}),
       },
       messageStore: this.messageStore,
-      ...(this.dotReplyTarget ? { dotReplyTarget: this.dotReplyTarget } : {}),
       deliveryCursorStore: this.deliveryCursorStore,
       ...(this.taskStore ? { taskStore: this.taskStore } : {}),
       ...(this.ownedWaitStatusReader ? { ownedWaitStatusReader: this.ownedWaitStatusReader } : {}),
@@ -1400,17 +1462,12 @@ export class AgentRouter {
         : {}),
       ...(this.draftStore ? { draftStore: this.draftStore } : {}),
       ...(this.socketManager ? { socketManager: this.socketManager } : {}),
-      ...(this.packStore ? { packStore: this.packStore } : {}),
-      ...(this.evidenceStore ? { evidenceStore: this.evidenceStore } : {}),
-      ...(this.proactiveMemoryNudgeService ? { proactiveMemoryNudgeService: this.proactiveMemoryNudgeService } : {}),
       ...(this.humanDispositionFeedbackContextService
         ? { humanDispositionFeedbackContextService: this.humanDispositionFeedbackContextService }
         : {}),
       ...(this.toolUsageCounter ? { toolUsageCounter: this.toolUsageCounter } : {}),
       ...(this.toolEventLog ? { toolEventLog: this.toolEventLog } : {}),
       ...(this.skillLoadEventLog ? { skillLoadEventLog: this.skillLoadEventLog } : {}),
-      ...(this.worldContextProvider ? { worldContextProvider: this.worldContextProvider } : {}),
-      ...(this.worldStore ? { worldStore: this.worldStore } : {}),
       ...(this.frustrationIssueStore ? { frustrationIssueStore: this.frustrationIssueStore } : {}),
       ...(this.ballCustody ? { ballCustody: this.ballCustody } : {}),
       ...(this.turnCustodyProjectionService ? { turnCustodyProjectionService: this.turnCustodyProjectionService } : {}),
@@ -1419,9 +1476,6 @@ export class AgentRouter {
         ? { freshnessOutputCommitCoordinator: this.freshnessOutputCommitCoordinator }
         : {}),
       ...(this.injectionTraceStore ? { injectionTraceStore: this.injectionTraceStore } : {}),
-      ...(this.personMemoryProposalStatusContextResolver
-        ? { personMemoryProposalStatusContextResolver: this.personMemoryProposalStatusContextResolver }
-        : {}),
     };
   }
 
@@ -1445,13 +1499,13 @@ export class AgentRouter {
     const allMentions = await this.parseAllMentions(message, resolvedThreadId, {
       allowGroupFallback: options?.allowFallback !== false,
     });
-    const hasMentions = allMentions.mentions.length > 0;
+    const hasMentions = allMentions.mentions.length > 0 || allMentions.routing_warnings.length > 0;
     const routing_warnings = allMentions.routing_warnings;
     let targetCats: CatId[];
     if (options?.allowFallback === false) {
       targetCats = allMentions.mentions;
       if (options.persist && targetCats.length > 0 && this.threadStore) {
-        await this.threadStore.addParticipants(resolvedThreadId, targetCats);
+        await this.threadStore.addParticipants(resolvedThreadId, this.filterKnownCats(targetCats));
       }
     } else {
       targetCats = options?.persist
@@ -1527,6 +1581,21 @@ export class AgentRouter {
     };
 
     try {
+      if (this.scopedMemberRouting) {
+        const controlled = await this.scopedMemberRouting.resolve({
+          userId,
+          threadId: resolvedThreadId,
+          sourceMessageId: storedUserMessage.id,
+          targetCats,
+          options: routeOptions,
+        });
+        if (controlled.kind === 'controlled') {
+          yield* controlled.stream;
+          routeSpan.setStatus({ code: SpanStatusCode.OK });
+          return;
+        }
+        if (controlled.kind !== 'ordinary') throw new Error('controlled_member_not_ready');
+      }
       if (strategy === 'parallel') {
         yield* routeParallel(strategyDeps, targetCats, cleanMessage, userId, resolvedThreadId, routeOptions);
       } else {
@@ -1558,6 +1627,30 @@ export class AgentRouter {
     intent: IntentResult,
     options: RouteExecutionOptions,
   ): AsyncIterable<AgentMessage> {
+    const admitted = this.resolveAdmissionTargets(targetCats);
+    if (admitted.length !== targetCats.length) {
+      yield {
+        type: 'error',
+        catId: targetCats[0] ?? getDefaultCatId(),
+        error: 'Routing target is unavailable',
+        timestamp: Date.now(),
+      };
+      return;
+    }
+    if (this.scopedMemberRouting) {
+      const controlled = await this.scopedMemberRouting.resolve({
+        userId,
+        threadId,
+        sourceMessageId: userMessageId,
+        targetCats,
+        options,
+      });
+      if (controlled.kind === 'controlled') {
+        yield* controlled.stream;
+        return;
+      }
+      if (controlled.kind !== 'ordinary') throw new Error('controlled_member_not_ready');
+    }
     const cleanMessage = appendContextAttachmentsToPrompt(stripIntentTags(message), options.contentBlocks);
     const strategy =
       options.targetDispatchMode ?? (intent.intent === 'ideate' && targetCats.length > 1 ? 'parallel' : 'serial');

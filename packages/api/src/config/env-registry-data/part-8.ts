@@ -14,6 +14,16 @@ export const ENV_DEFINITIONS_8: readonly EnvDefinition[] = [
     allowedValues: ['0', '1'],
   },
   {
+    name: 'EMBED_G0_URL',
+    defaultValue: '(未设置；可由同版 embedding-generations.json 的 G0 retainedEndpoint 配置)',
+    description: 'G1 冷启动时保留的 G0 编码服务固定本机地址；仅回环，独立于主 embedding 端口，重启后绑定。',
+    category: 'evidence',
+    sensitive: true,
+    maskMode: 'url',
+    runtimeEditable: true,
+    restartRequired: true,
+  },
+  {
     name: 'EMBED_URL',
     defaultValue: 'http://127.0.0.1:9880',
     description: 'Embedding 服务地址（独立 Python GPU 进程 scripts/embed-api.py）',
@@ -31,13 +41,6 @@ export const ENV_DEFINITIONS_8: readonly EnvDefinition[] = [
     name: 'GLOBAL_KNOWLEDGE_DB',
     defaultValue: `\${CAT_CAFE_DATA_DIR:-~/.cat-cafe}/global_knowledge.sqlite`,
     description: 'F-4: 全局知识 SQLite 路径；设置后覆盖 CAT_CAFE_DATA_DIR 下的默认位置',
-    category: 'evidence',
-    sensitive: false,
-  },
-  {
-    name: 'WORLD_DB',
-    defaultValue: '{repoRoot}/world.sqlite',
-    description: 'F093 World Engine SQLite 数据库路径',
     category: 'evidence',
     sensitive: false,
   },
@@ -206,6 +209,26 @@ export const ENV_DEFINITIONS_8: readonly EnvDefinition[] = [
     description: 'MCP Server 只读模式：跳过 post_message 等写操作工具注册（显式只读调用）',
     category: 'antigravity',
     sensitive: false,
+  },
+  {
+    name: 'CAT_CAFE_MEMBER_TOOL_SURFACE',
+    defaultValue: '(未设置 → 全量成员工具面)',
+    description:
+      '成员 MCP 网关的工具面试点开关：设为 "core" 时只广告 canonical registry 的常驻工具；' +
+      '仍需与 invocation durable policy 求交，未设置时行为不变。',
+    category: 'antigravity',
+    sensitive: false,
+    runtimeEditable: false,
+  },
+  {
+    name: 'CAT_CAFE_VISIBLE_TOOL_NAMES',
+    defaultValue: '(未设置 → 不裁剪)',
+    description:
+      'MCP Server 可见性投影（JSON 数组，只缩不放）：在 profile/durable policy 之后进一步裁剪 tools/list；' +
+      '未知工具名启动时报错。',
+    category: 'antigravity',
+    sensitive: false,
+    runtimeEditable: false,
   },
   {
     name: 'CAT_CAFE_RUNTIME_SESSION_SEAL_REAPER_INTERVAL_MS',

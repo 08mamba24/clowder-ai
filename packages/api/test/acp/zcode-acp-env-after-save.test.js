@@ -11,17 +11,47 @@ import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import '../helpers/setup-cat-registry.js';
 import { createProviderProfile } from '../helpers/create-test-account.js';
+import { readMemberRequestRevision } from '../helpers/member-request-revision.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_TEMPLATE_PATH = join(__dirname, '..', '..', '..', '..', 'cat-template.json');
 const tempDirs = [];
 
-const { createAcpServiceForConfig } = await import(
-  '../../dist/domains/cats/services/agents/providers/acp/AcpServiceFactory.js'
+const { createConfiguredAcpMember } = await import(
+  '../../dist/domains/cats/services/agents/session-contract/configured-acp-member.js'
 );
 const { getAcpConfig, loadResolvedCatConfig, toAllCatConfigs, _resetCachedConfig } = await import(
   '../../dist/config/cat-config-loader.js'
 );
+
+function instrumentProvider(path, resultPath, fixtureUrl) {
+  writeFileSync(
+    path,
+    [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(resultPath)}, JSON.stringify({ anthropic: process.env.ANTHROPIC_API_KEY, zcode: process.env.ZCODE_API_KEY, baseUrl: process.env.ANTHROPIC_BASE_URL }));`,
+      `await import(${JSON.stringify(fixtureUrl.href)});`,
+    ].join('\n'),
+  );
+}
+
+async function runMember(member, workingDirectory, expected) {
+  const messages = [];
+  for await (const message of member.service.invoke('Reply PONG', { workingDirectory, frozenAcpMcpServers: [] })) {
+    messages.push(message);
+  }
+  assert.deepEqual(
+    messages.filter(({ type }) => type === 'error'),
+    [],
+  );
+  assert.match(
+    messages
+      .filter(({ type }) => type === 'text')
+      .map(({ content }) => content)
+      .join(''),
+    expected,
+  );
+}
 
 function seedRepoCatalog(projectRoot) {
   const templatePath = join(projectRoot, 'cat-template.json');
@@ -74,11 +104,21 @@ describe('ZCode env-map after generic ACP save', () => {
     tempDirs.push(projectRoot);
     seedRepoCatalog(projectRoot);
     const prev = isolateEnv(projectRoot);
-    const poolRegistry = new Map();
+    const members = [];
     const zcodeBinDir = mkdtempSync(join(tmpdir(), 'zcode-bin-'));
     tempDirs.push(zcodeBinDir);
-    const zcodeBin = join(zcodeBinDir, 'zcode.cjs');
-    writeFileSync(zcodeBin, '#!/usr/bin/env node\n');
+    const zcodeBin = join(zcodeBinDir, 'zcode.mjs');
+    const zcodeReceipt = join(zcodeBinDir, 'zcode-env.json');
+    mkdirSync(join(zcodeBinDir, 'provider'));
+    writeFileSync(join(zcodeBinDir, 'provider', 'zcode-builtin.json'), '{}');
+    instrumentProvider(zcodeBin, zcodeReceipt, new URL('./helpers/fake-zcode-app-server.mjs', import.meta.url));
+    const plainBin = join(zcodeBinDir, 'plain.mjs');
+    const plainReceipt = join(zcodeBinDir, 'plain-env.json');
+    instrumentProvider(
+      plainBin,
+      plainReceipt,
+      new URL('../fixtures/agent-session-reference/fake-acp-agent.mjs', import.meta.url),
+    );
     process.env.CAT_CAFE_ZCODE_BIN = zcodeBin;
     process.env.CAT_CAFE_ZCODE_HOME = join(zcodeBinDir, 'isolated-home');
     _resetCachedConfig();
@@ -102,12 +142,17 @@ describe('ZCode env-map after generic ACP save', () => {
       const { catsRoutes } = await import('../../dist/routes/cats.js');
       const app = Fastify();
       await app.register(catsRoutes);
+      const headers = { 'content-type': 'application/json', 'x-cat-cafe-user': 'codex' };
 
       const patchRes = await app.inject({
         method: 'PATCH',
         url: '/api/cats/zcode',
-        headers: { 'content-type': 'application/json', 'x-cat-cafe-user': 'codex' },
-        body: JSON.stringify({ accountRef: account.id, provider: null }),
+        headers,
+        body: JSON.stringify({
+          accountRef: account.id,
+          provider: null,
+          expectedRevision: await readMemberRequestRevision(app, '/api/cats/zcode', headers),
+        }),
       });
       assert.equal(patchRes.statusCode, 200, `zcode patch failed: ${patchRes.body}`);
       const patched = JSON.parse(patchRes.body);
@@ -128,20 +173,19 @@ describe('ZCode env-map after generic ACP save', () => {
       assert.equal(zcode.provider, undefined);
       assert.equal(zcodeAcp.command, 'zcode');
 
-      const zcodeService = await createAcpServiceForConfig({
+      const zcodeMember = createConfiguredAcpMember({
         projectRoot,
-        profileId: 'zcode',
         config: zcode,
-        effectiveModel: zcode.defaultModel,
+        model: zcode.defaultModel,
         acpConfig: zcodeAcp,
-        poolRegistry,
-        log: { info() {}, warn() {} },
       });
-      assert.ok(zcodeService, 'ZCode must still register after provider is stripped');
-      const zcodeEnv = JSON.parse(zcodeService.pool.spawnSignature).env;
-      assert.equal(zcodeEnv.ANTHROPIC_API_KEY, 'sk-zcode-plain');
-      assert.equal(zcodeEnv.ZCODE_API_KEY, 'sk-zcode-plain');
-      assert.equal(zcodeEnv.ANTHROPIC_BASE_URL, 'https://api.z.ai/api/anthropic');
+      members.push(zcodeMember);
+      await runMember(zcodeMember, projectRoot, /^PONG$/);
+      assert.deepEqual(JSON.parse(readFileSync(zcodeReceipt, 'utf-8')), {
+        anthropic: 'sk-zcode-plain',
+        zcode: 'sk-zcode-plain',
+        baseUrl: 'https://api.z.ai/api/anthropic/v1',
+      });
 
       const createRes = await app.inject({
         method: 'POST',
@@ -159,7 +203,7 @@ describe('ZCode env-map after generic ACP save', () => {
           accountRef: account.id,
           defaultModel: 'GLM-5.2',
           provider: 'zcode',
-          acp: { command: 'mock-acp', startupArgs: [] },
+          acp: { command: process.execPath, startupArgs: [plainBin] },
         }),
       });
       assert.equal(createRes.statusCode, 201, `plain acp create failed: ${createRes.body}`);
@@ -170,22 +214,18 @@ describe('ZCode env-map after generic ACP save', () => {
       const plainAcp = getAcpConfig('plain-acp', projectRoot);
       assert.ok(plain, 'ordinary ACP member must persist');
       assert.ok(plainAcp, 'ordinary ACP config must persist');
-      const plainService = await createAcpServiceForConfig({
+      const plainMember = createConfiguredAcpMember({
         projectRoot,
-        profileId: 'plain-acp',
         config: plain,
-        effectiveModel: plain.defaultModel,
+        model: plain.defaultModel,
         acpConfig: plainAcp,
-        poolRegistry,
-        log: { info() {}, warn() {} },
       });
-      assert.ok(plainService, 'ordinary ACP should still register');
-      const plainEnv = JSON.parse(plainService.pool.spawnSignature).env ?? {};
-      assert.equal(plainEnv.ANTHROPIC_API_KEY, undefined, 'ordinary ACP must not eat the ZCode env-map');
-      assert.equal(plainEnv.ZCODE_API_KEY, undefined);
+      members.push(plainMember);
+      await runMember(plainMember, projectRoot, /current=Reply PONG/);
+      assert.deepEqual(JSON.parse(readFileSync(plainReceipt, 'utf-8')), {});
       await app.close();
     } finally {
-      await Promise.all([...poolRegistry.values()].map((pool) => pool.closeAll?.()));
+      await Promise.all(members.map((member) => member.stop()));
       _resetCachedConfig();
       restoreEnv(prev);
     }

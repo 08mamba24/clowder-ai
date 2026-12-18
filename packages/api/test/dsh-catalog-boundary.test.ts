@@ -3,9 +3,10 @@ import childProcess from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { mock, test } from 'node:test';
 import Fastify from 'fastify';
+import { createRuntimeModelCatalog } from '../src/domains/plugin/declared/agent-adapter/agent-model-catalog.js';
 import { catsRoutes } from '../src/routes/cats.js';
 import { invalidateCliCommand } from '../src/utils/cli-resolve.js';
 
@@ -53,13 +54,22 @@ test('DSH discovery, creation and both model catalog paths never initialize an a
     spawns++;
     throw Error('Unexpected process launch');
   });
-  mock.method(childProcess, 'execFile', () => {
+  mock.method(childProcess, 'execFile', (file, args, _options, callback) => {
+    if (basename(String(file)).toLowerCase() === 'reg.exe' && Array.isArray(args) && args[0] === 'query') {
+      return callback(null, '', '');
+    }
+    const script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
+    if (script.includes('Get-ItemProperty')) return callback(null, '[]', '');
     spawns++;
     throw Error('Unexpected process launch');
   });
   syncBuiltinESMExports();
   const app = Fastify();
-  await app.register(catsRoutes);
+  const runtimeCatalog = createRuntimeModelCatalog({
+    catalog: async () => assert.fail('Registered ACP must not consult a vendor adapter catalog'),
+    catalogGeneration: async () => assert.fail('Registered ACP must use the Host catalog generation'),
+  });
+  await app.register(catsRoutes, { runtimeCatalog });
   const headers = { 'x-cat-cafe-user': 'test' };
   const profile = join(home, 'profiles/acp/package.json');
   const query = (runtimeId: string) =>
@@ -67,7 +77,7 @@ test('DSH discovery, creation and both model catalog paths never initialize an a
   try {
     const pending = await query('dsh');
     assert.equal(pending.statusCode, 200, pending.body);
-    assert.equal(pending.json().message, 'acp_profile_missing');
+    assert.equal(pending.json().message, 'configured_only');
     assert.equal(spawns, 0);
     assert.equal(existsSync(home), false);
     const badHome = join(root, 'bad-profile');
@@ -75,7 +85,7 @@ test('DSH discovery, creation and both model catalog paths never initialize an a
     writeFileSync(join(badHome, 'profiles/acp/package.json'), '{broken');
     process.env.DSH_HOME = badHome;
     const nativeInvalid = await query('dsh');
-    assert.equal(nativeInvalid.json().message, 'acp_profile_invalid', nativeInvalid.body);
+    assert.equal(nativeInvalid.json().message, 'configured_only', nativeInvalid.body);
     assert.equal(spawns, 0);
     process.env.DSH_HOME = home;
     const creation = {
@@ -199,7 +209,7 @@ test('DSH discovery, creation and both model catalog paths never initialize an a
     assert.equal(spawns, 0, 'recovery must return the persisted member without starting DSH');
     writeFileSync(profile, JSON.stringify({ dsh: { profile: { bundles: ['@deepseek-ai/dsh-acp-app'] } } }));
     const configured = await query('acp:dsh-boundary-fixture');
-    assert.equal(configured.statusCode, 200);
+    assert.equal(configured.statusCode, 200, configured.body);
     assert.ok(spawns > 0, 'a valid profile must reach the guarded probe, proving the gate is not unconditional');
     assert.equal(configured.json().message, 'discovery_failed');
   } finally {

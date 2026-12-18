@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { catRegistry } from '@cat-cafe/shared';
+import { declareKnownHostSessionFixture } from './helpers/known-host-session-fixture.js';
 
 const { ContextEpochOwner } = await import('../dist/domains/cats/services/session/context/ContextEpochOwner.js');
 const { InMemoryContextEpochStore } = await import('../dist/domains/cats/services/stores/ports/ContextEpochStore.js');
@@ -432,17 +433,28 @@ describe('routeParallel collaboration continuity', () => {
       },
     };
 
-    for await (const _message of routeParallel(
+    const { prepareInvocationExecutionBinding } = await import(
+      '../dist/domains/cats/services/agents/invocation/invoke-single-cat.js'
+    );
+    const identity = { catId, threadId: 'thread-route-late-capacity', userId: 'user1', service };
+    await declareKnownHostSessionFixture(
+      deps.invocationDeps,
+      identity,
+      await prepareInvocationExecutionBinding(deps.invocationDeps, identity),
+    );
+
+    const errors = [];
+    for await (const message of routeParallel(
       deps,
       [catId],
       'current invocation delta',
       'user1',
       'thread-route-late-capacity',
     )) {
-      // consume route output
+      if (message.type === 'error') errors.push(message);
     }
 
-    assert.equal(prompts.length, 1);
+    assert.equal(prompts.length, 1, JSON.stringify(errors));
     assert.equal(sealRequests, 0, 'stored health cannot activate handoff before this invocation reports usage');
     assert.equal(sessionChainStore.get(active.id).status, 'active');
     assert.doesNotMatch(prompts[0], /prior active-session history/);
@@ -506,6 +518,15 @@ describe('routeParallel collaboration continuity', () => {
     };
 
     const events = [];
+    const { prepareInvocationExecutionBinding } = await import(
+      '../dist/domains/cats/services/agents/invocation/invoke-single-cat.js'
+    );
+    const identity = { catId: 'codex', threadId: 'thread-parallel-seal', userId: 'user1', service };
+    await declareKnownHostSessionFixture(
+      deps.invocationDeps,
+      identity,
+      await prepareInvocationExecutionBinding(deps.invocationDeps, identity),
+    );
     for await (const msg of routeParallel(deps, ['codex'], 'parallel seal', 'user1', 'thread-parallel-seal')) {
       events.push(msg);
     }
@@ -518,7 +539,7 @@ describe('routeParallel collaboration continuity', () => {
         return false;
       }
     });
-    assert.ok(sealEvent, 'parallel threshold seal should emit session_seal_requested');
+    assert.ok(sealEvent, `parallel threshold seal should emit session_seal_requested: ${JSON.stringify(events)}`);
     const payload = JSON.parse(sealEvent.content);
     assert.equal(payload.continuityCapsule.threadId, 'thread-parallel-seal');
     assert.equal(payload.continuityCapsule.catId, 'codex');
@@ -1264,12 +1285,52 @@ describe('incremental current-message fallback integration', () => {
     assert.doesNotMatch(prompt, /\[Anchor /, 'canonical cold must not restore the message through an unbound anchor');
   });
 
+  function fixtureConciergeSearch(expectedSource, expectedQuery, results) {
+    return ({ userId, threadId, sourceMessageId }) =>
+      async ({ query, mode, sort }) => {
+        assert.equal(userId, 'user1');
+        assert.deepEqual({ threadId, messageId: sourceMessageId }, expectedSource);
+        assert.equal(query, expectedQuery);
+        return {
+          searchId: 'fixture-query',
+          query,
+          results: results.map(({ message, title }) => ({
+            threadId: message.threadId,
+            messageId: message.id,
+            threadTitle: title,
+            speaker: message.catId,
+            timestamp: message.timestamp,
+            timelineOrderAt: message.timestamp,
+            contentRevision: 'fixture-current',
+            snippet: { text: message.content, start: 0, end: message.content.length, source: 'body' },
+            highlights: [],
+            match: 'lexical',
+            publiclyQuotable: true,
+          })),
+          meta: {
+            scope: 'global',
+            sort,
+            requestedMode: mode,
+            effectiveMode: 'lexical',
+            degraded: true,
+            partial: true,
+            hasMore: false,
+            candidateLimit: 2000,
+            semanticCandidatesLimited: false,
+            sourceCoverage: 'unknown',
+            freshness: 'unknown',
+            resultKind: 'sources',
+            response: { budgetChars: 24000, serializedChars: 0, truncated: false, continuation: 'unavailable' },
+          },
+        };
+      };
+  }
+
   it('concierge routes keep handle context visible to the invocation that resolves its actions', async () => {
     const { routeSerial } = await import('../dist/domains/cats/services/agents/routing/route-serial.js');
     const { routeParallel } = await import('../dist/domains/cats/services/agents/routing/route-parallel.js');
     const { formatConciergeHandleBinding } = await import('../dist/domains/concierge/concierge-search-context.js');
     const { projectConciergeStoredContent } = await import('../dist/domains/concierge/concierge-reply-validator.js');
-    const { CONCIERGE_CONFIG_DEFAULTS } = await import('@cat-cafe/shared');
     const appendCalls = [];
     const targetEntry = {
       label: 'R1',
@@ -1351,47 +1412,19 @@ describe('incremental current-message fallback integration', () => {
       },
       async updateParticipantActivity() {},
     });
-    deps.invocationDeps.conciergeConfigStore = {
-      async get() {
-        return { ...CONCIERGE_CONFIG_DEFAULTS, dutyCatProfileId: 'opus' };
-      },
-    };
-    deps.evidenceStore = {
-      async search() {
-        assert.fail('foreground message mode must not use legacy thread aggregation');
-      },
-      readMessagePassageState() {
-        return { current: true, suppressThreadTitle: false };
-      },
-      async searchMessagePassages(query, options) {
-        assert.equal(query, currentText);
-        assert.deepEqual(options.excludeSource, { threadId: 'thread-concierge', messageId: currentUserMessageId });
-        assert.deepEqual(options.visibleThreadIds, [...threads.keys()]);
-        return {
-          passages: ['message-target', 'message-other'].map((id) => {
-            const message = messages.get(id);
-            return {
-              docAnchor: `thread-${message.threadId}`,
-              passageId: `msg-${id}`,
-              threadId: message.threadId,
-              messageId: id,
-              content: message.content,
-              match: 'lexical',
-            };
-          }),
-          meta: {
-            sort: 'time',
-            candidateLimit: 2000,
-            truncated: false,
-            semanticCandidatesLimited: false,
-            sourceCoverage: 'unknown',
-            freshness: 'unknown',
-            degraded: true,
-            effectiveMode: 'lexical',
-          },
-        };
-      },
-    };
+    deps.invocationDeps.companionSettings = async () => ({
+      displayName: '猫猫球',
+      personaTone: '温暖',
+      dutyCatProfileId: 'opus',
+    });
+    deps.conciergeMessageSearch = fixtureConciergeSearch(
+      { threadId: 'thread-concierge', messageId: currentUserMessageId },
+      currentText,
+      ['message-target', 'message-other'].map((id) => {
+        const message = messages.get(id);
+        return { message, title: threads.get(message.threadId).title };
+      }),
+    );
     deps.messageStore.getById = async (id) => messages.get(id) ?? null;
     deps.deliveryCursorStore = {
       getCursor: async () => undefined,
@@ -1544,7 +1577,6 @@ describe('incremental current-message fallback integration', () => {
   it('concierge routes turn one verified thread-context lookup into a teleport action', async () => {
     const { routeSerial } = await import('../dist/domains/cats/services/agents/routing/route-serial.js');
     const { routeParallel } = await import('../dist/domains/cats/services/agents/routing/route-parallel.js');
-    const { CONCIERGE_CONFIG_DEFAULTS } = await import('@cat-cafe/shared');
     const appendCalls = [];
     const targetThreadId = 'thread_mrf6uzhogk1y3p30';
     const targetMessageId = '0001784218043549-000203-0e050c94';
@@ -1610,46 +1642,16 @@ describe('incremental current-message fallback integration', () => {
       },
       async updateParticipantActivity() {},
     });
-    deps.invocationDeps.conciergeConfigStore = {
-      async get() {
-        return { ...CONCIERGE_CONFIG_DEFAULTS, dutyCatProfileId: 'opus' };
-      },
-    };
-    deps.evidenceStore = {
-      async search() {
-        assert.fail('ordinary prefetch must not use legacy thread aggregation');
-      },
-      readMessagePassageState() {
-        return { current: true, suppressThreadTitle: false };
-      },
-      async searchMessagePassages(query, options) {
-        assert.equal(query, currentText);
-        assert.deepEqual(options.excludeSource, { threadId: source.threadId, messageId: source.id });
-        assert.deepEqual(options.visibleThreadIds, [...threads.keys()]);
-        return {
-          passages: [
-            {
-              docAnchor: `thread-${candidate.threadId}`,
-              passageId: `msg-${candidate.id}`,
-              threadId: candidate.threadId,
-              messageId: candidate.id,
-              content: candidate.content,
-              match: 'lexical',
-            },
-          ],
-          meta: {
-            effectiveMode: 'lexical',
-            degraded: true,
-            sort: 'time',
-            candidateLimit: 2000,
-            truncated: false,
-            semanticCandidatesLimited: false,
-            sourceCoverage: 'unknown',
-            freshness: 'unknown',
-          },
-        };
-      },
-    };
+    deps.invocationDeps.companionSettings = async () => ({
+      displayName: '猫猫球',
+      personaTone: '温暖',
+      dutyCatProfileId: 'opus',
+    });
+    deps.conciergeMessageSearch = fixtureConciergeSearch(
+      { threadId: source.threadId, messageId: source.id },
+      currentText,
+      [{ message: candidate, title: unrelatedTitle }],
+    );
     deps.messageStore.getById = async (id) => (id === source.id ? source : id === candidate.id ? candidate : null);
     deps.deliveryCursorStore = {
       getCursor: async () => undefined,

@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { catRegistry } from '@cat-cafe/shared';
-import { prepareKimiMcpConfig } from '../dist/domains/cats/services/agents/providers/kimi-mcp-config.js';
-import { directMcpContract } from './helpers/direct-mcp-contract.js';
+import { assertInheritedHostAuthorityCleared, directMcpContract } from './helpers/direct-mcp-contract.js';
 import { nativeLoaders, nativeSchemas } from './helpers/kimi-native-contract.js';
-import { kimiNativeFixture, managedCapability } from './helpers/kimi-native-fixture.js';
+import { kimiNativeFixture, managedCapability, prepareKimiMcpFixture } from './helpers/kimi-native-fixture.js';
 
 const transports = {
   stdio: { command: 'never-executed', args: ['--no-spawn'] },
@@ -36,7 +36,7 @@ for (const injectionDisabled of [false, true]) {
     }
     member.mcpSupport = false;
     const lease = injectionDisabled
-      ? await prepareKimiMcpConfig({
+      ? await prepareKimiMcpFixture({
           workingDirectory: f.cwd,
           mcpServerPath: '',
           callbackEnv: { CAT_CAFE_CAT_ID: 'kimi', KIMI_CODE_HOME: f.native },
@@ -159,7 +159,7 @@ test('root user MCP keeps its source-relative cwd while retired and managed alia
       assert.equal(filesystem.command, 'never-executed');
       assert.equal(resolve(filesystem.cwd), join(f.project, 'tools'));
       assert.deepEqual(filesystem.args, ['relative-script.js']);
-      assert.deepEqual(filesystem.env, {}, 'foreign upstream must not acquire host identity or callback env');
+      assertInheritedHostAuthorityCleared(filesystem.env);
     }
   } finally {
     await lease.dispose();
@@ -229,7 +229,7 @@ test('gitdir worktree discovery and nested user MCP paths follow their actual so
 
         assert.equal(upstream.command, 'never-executed');
         assert.equal(resolve(upstream.cwd), cwd);
-        assert.deepEqual(upstream.env, {}, 'foreign upstream must not acquire host identity or callback env');
+        assertInheritedHostAuthorityCleared(upstream.env);
       }
     }
   } finally {
@@ -248,7 +248,7 @@ test('host-approved collaboration remains executable and per-cat denial cannot l
       const { upstream: collab, launchEnv } = directMcpContract(effective['cat-cafe-collab']);
 
       assert.equal(collab.command, process.execPath);
-      assert.deepEqual(collab.args, [join(f.dist, 'collab.js')]);
+      assert.deepEqual(collab.args, [fileURLToPath(import.meta.resolve('@cat-cafe/mcp-server/dist/collab.js'))]);
       assert.equal(collab.env.CAT_CAFE_CAT_ID, 'kimi');
       assert.ok(collab.env.ALLOWED_WORKSPACE_DIRS, 'the workspace boundary stays on the upstream reader');
       assert.equal(launchEnv.CAT_CAFE_CAT_ID, 'kimi');
@@ -266,14 +266,14 @@ test('host-approved collaboration remains executable and per-cat denial cannot l
   }
 });
 
-test('Kimi native parsers accept private shared HTTP headers with the six unchanged server names', async (t) => {
+test('Kimi native parsers accept private shared HTTP headers for the five managed servers', async (t) => {
   const f = await kimiNativeFixture(t, {
-    capabilities: ['collab', 'memory', 'signals', 'limb', 'audio', 'finance'].map((name) =>
+    capabilities: ['collab', 'memory', 'signals', 'limb', 'audio'].map((name) =>
       managedCapability({ id: `cat-cafe-${name}` }),
     ),
   });
   const mcpServerPath = new URL('../../mcp-server/dist/index.js', import.meta.url).pathname;
-  const lease = await prepareKimiMcpConfig({
+  const lease = await prepareKimiMcpFixture({
     workingDirectory: f.cwd,
     mcpServerPath,
     callbackEnv: {
@@ -289,7 +289,7 @@ test('Kimi native parsers accept private shared HTTP headers with the six unchan
   try {
     for (const load of Object.values(nativeLoaders)) {
       const servers = await load(f.loadInput);
-      assert.equal(Object.keys(servers).length, 6);
+      assert.equal(Object.keys(servers).length, 5);
       for (const [name, server] of Object.entries(servers)) {
         assert.equal(server.command, undefined);
         assert.equal(new URL(server.url).searchParams.get('family'), name.slice('cat-cafe-'.length));

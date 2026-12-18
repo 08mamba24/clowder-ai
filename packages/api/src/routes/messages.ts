@@ -17,6 +17,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   type CatId,
   catRegistry,
+  formatRosterLabel,
   isCloudBridgeRecoveryV1,
   isCrossThreadProvenance,
   type MessageContent,
@@ -40,12 +41,20 @@ import {
   MessageSelectionResolver,
 } from '../domains/cats/services/context/MessageSelectionResolver.js';
 import type { AgentRouter } from '../domains/cats/services/index.js';
+import { cursorFor } from '../domains/cats/services/stores/cursor.js';
+import type { MessageAdmission } from '../domains/cats/services/stores/message-admission.js';
 import { messageFrom } from '../domains/cats/services/stores/message-from.js';
 import { storedMessageSource } from '../domains/cats/services/stores/message-source.js';
 import type { IDraftStore } from '../domains/cats/services/stores/ports/DraftStore.js';
-import type { IMessageStore, StoredMessage } from '../domains/cats/services/stores/ports/MessageStore.js';
-import { isTimelinePublished } from '../domains/cats/services/stores/ports/MessageStore.js';
+import {
+  type AppendMessageInput,
+  assertQueueMessageReplay,
+  type IMessageStore,
+  isTimelinePublished,
+  type StoredMessage,
+} from '../domains/cats/services/stores/ports/MessageStore.js';
 import { deriveAutoThreadTitle, type IThreadStore } from '../domains/cats/services/stores/ports/ThreadStore.js';
+import type { ITurnExecutionStore } from '../domains/cats/services/stores/ports/TurnExecutionStore.js';
 import {
   getTimelineOrderTime,
   isInternalNonQuotableParent,
@@ -56,7 +65,9 @@ import type { SocketManager } from '../infrastructure/websocket/index.js';
 import { normalizeJsonUnicode } from '../utils/json-unicode.js';
 import { buildThreadDeepLink } from '../utils/thread-deep-link.js';
 import { getDefaultUploadDir } from '../utils/upload-paths.js';
+import { isCanceledWatcherCallbackCard } from './canceled-watcher-callback.js';
 import { registerGenerationMessagesRoute } from './generation-messages.js';
+import { registerMessageAttemptReceipt } from './message-attempt-receipt.js';
 import { observeMessageSend } from './message-send-diagnostics.js';
 import { importStoredProjectMessage } from './messages-project-review.js';
 import { captureSentComposerDraftConsumption } from './sent-composer-draft-consumption.js';
@@ -131,6 +142,7 @@ function bundleAdmissionErrorMessage(reason: MessageBundleAdmissionFailureReason
 export interface MessagesRoutesOptions {
   onStoredProjectMessage?: (message: StoredMessage) => Promise<void>;
   registry: InvocationRegistry;
+  turnExecutionStore?: Pick<ITurnExecutionStore, 'get'>;
   messageStore: IMessageStore;
   socketManager: SocketManager;
   router: AgentRouter;
@@ -147,59 +159,10 @@ export interface MessagesRoutesOptions {
     messageStore?: IMessageStore;
     socketManager?: SocketManager;
   };
-  /** F192 Phase G AC-G12 / F227 归一: callback when magic words detected in a user
-   * message. messageId is the stored user-message id — the Event Memory teleport
-   * coordinate. */
-  onMagicWordDetected?: (
-    hits: Array<{ word: string }>,
-    threadId: string,
-    catId: string | null,
-    messageId: string,
-    ownerUserId: string,
-    messageExcerpt?: string,
-  ) => void;
+  inputAdmissions?: { active(): boolean; committed(entry: MessageAdmission): void };
 }
 
 const log = createModuleLogger('routes/messages');
-
-/**
- * F192 Phase G AC-G12: detect magic words in user message content.
- * Best-effort, fire-and-forget — failures are silently swallowed.
- * Called only after the durable Queue source record exists.
- */
-async function tryDetectMagicWords(
-  content: string | null | undefined,
-  threadId: string,
-  targetCats: string[],
-  messageId: string | null | undefined,
-  ownerUserId: string | null | undefined,
-  onMagicWordDetected?: MessagesRoutesOptions['onMagicWordDetected'],
-): Promise<void> {
-  // F227 归一: messageId is the Event Memory teleport coordinate — never guess it
-  // from thread/time. If it is unavailable, skip rather than store a
-  // coordinate-less event.
-  if (!onMagicWordDetected || !content || !messageId) return;
-  // F227 (cloud-review P1 / 砚砚): the live write must carry the authenticated owner —
-  // skip + report rather than store an unscoped event (no unknown/default fallback).
-  if (!ownerUserId) {
-    log.warn({ threadId, messageId }, 'magic-word event skipped: message has no owner userId');
-    return;
-  }
-  try {
-    const { detectMagicWords } = await import('../infrastructure/harness-eval/task-outcome/magic-word-detector.js');
-    const hits = detectMagicWords(content);
-    if (hits.length > 0) {
-      // 砚砚 (non-blocking): pass a short excerpt of the triggering message so the
-      // Event summary carries 原话 context, not just the magic word itself.
-      const excerpt = content.length > 200 ? `${content.slice(0, 200)}…` : content;
-      onMagicWordDetected(hits, threadId, targetCats[0] ?? null, messageId, ownerUserId, excerpt);
-    }
-  } catch {
-    // Best-effort: the detection/dispatch wrapper must not fail message send. The
-    // Event-write fail-loud policy lives inside onMagicWordDetected itself (it logs
-    // + observes rather than throwing), so it is not swallowed here.
-  }
-}
 
 export async function tryAutoCancelPendingHolds(
   threadId: string,
@@ -249,6 +212,13 @@ const getMessagesSchema = z.object({
   limit: z.coerce.number().int().min(1).max(10000).default(50),
   /** Cursor: "timestamp:id" or legacy plain timestamp */
   before: z.string().optional(),
+  /** Applied publication frontier; unlike `before`, this is not timeline order. */
+  afterVisibility: z
+    .string()
+    .max(512)
+    .regex(/^(?:|v2:\d{16}:.+)$/)
+    .refine((value) => !value || Number.isSafeInteger(Number(value.slice(3, 19))))
+    .optional(),
   threadId: z.string().min(1).max(100).optional(),
 });
 
@@ -284,6 +254,7 @@ const MAX_FILES = 5;
 
 export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (app, opts) => {
   registerGenerationMessagesRoute(app, opts.messageStore);
+  registerMessageAttemptReceipt(app, opts.messageStore);
   const uploadDir = getDefaultUploadDir(opts.uploadDir ?? process.env.UPLOAD_DIR);
 
   // Register multipart parser for image uploads
@@ -301,13 +272,14 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     let threadId: string | undefined;
     let contentBlocks: MessageContent[] | undefined;
     let idempotencyKey: string | undefined;
-    let composerDraftRevision: number | undefined;
+    let composerDraftRevision: number | 'current' | undefined;
     // F35: Whisper fields
     let whisperVisibility: 'whisper' | undefined;
     let whisperRecipients: readonly CatId[] | undefined;
 
     let messageDisposition: MessageWorkDisposition | undefined;
     let explicitMentionTargetCats: readonly CatId[] | undefined;
+    let exactPublicTargets = false;
 
     // #699: Reply-to (quote) reference
     let replyTo: string | undefined;
@@ -331,7 +303,9 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
         whisperRecipients = parsed.whisperTo as CatId[];
       }
       messageDisposition = parsed.messageDisposition;
-      explicitMentionTargetCats = parsed.mentions?.length ? (parsed.mentions as CatId[]) : undefined;
+      exactPublicTargets = parsed.confirmedTargetCats !== undefined;
+      explicitMentionTargetCats = (parsed.confirmedTargetCats ??
+        (parsed.mentions?.length ? parsed.mentions : undefined)) as CatId[] | undefined;
       // #699: Extract replyTo from multipart
       if (parsed.replyTo) {
         replyTo = parsed.replyTo;
@@ -349,9 +323,9 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
         contentBlocks = buildMessageContentBlocks(content, parseResult.data.contextAttachments);
       }
       messageDisposition = parseResult.data.messageDisposition;
-      explicitMentionTargetCats = parseResult.data.mentions?.length
-        ? (parseResult.data.mentions as CatId[])
-        : undefined;
+      exactPublicTargets = parseResult.data.confirmedTargetCats !== undefined;
+      explicitMentionTargetCats = (parseResult.data.confirmedTargetCats ??
+        (parseResult.data.mentions?.length ? parseResult.data.mentions : undefined)) as CatId[] | undefined;
       // F35: Extract whisper fields from parsed body
       if (parseResult.data.visibility === 'whisper') {
         whisperVisibility = 'whisper';
@@ -380,6 +354,7 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
         ownerAuthProvenance !== 'strict' ||
         messageBundleRequest ||
         whisperVisibility ||
+        exactPublicTargets ||
         messageDisposition === 'continue_current')
     )
       return reply.code(400).send({ error: 'Invalid Live admission', code: 'INVALID_LIVE_ADMISSION' });
@@ -442,9 +417,9 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
         };
       }
 
-      const resolvedTargets = await router.resolveExplicitTargets(messageBundleRequest.targetCats, resolvedThreadId, {
-        persist: false,
-      });
+      const resolvedTargets = replayedSource
+        ? (messageBundleRequest.targetCats as CatId[])
+        : await router.resolveExplicitTargets(messageBundleRequest.targetCats, resolvedThreadId, { persist: false });
       if (resolvedTargets.length !== messageBundleRequest.targetCats.length) {
         reply.status(400);
         return { error: 'Message Bundle contains an unavailable target cat', code: 'MESSAGE_BUNDLE_INVALID_TARGETS' };
@@ -460,9 +435,11 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     // streak on this thread's active worklist (no-op if none).
     resetStreak(resolvedThreadId);
 
+    let userTitleRevisionAtRequest: number | undefined;
     // Ensure thread exists and auto-title on first message
     if (resolvedThreadId !== 'default' && opts.threadStore) {
       const thread = await opts.threadStore.get(resolvedThreadId);
+      userTitleRevisionAtRequest = thread?.userTitleRevision ?? 0;
 
       if (!thread || thread.deletedAt) {
         // Thread doesn't exist or soft-deleted — reject to prevent orphaned messages (#21 + Phase D)
@@ -529,11 +506,54 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     log.debug({ threadId: resolvedThreadId, contentLen: content.length }, 'Resolving targets and intent');
     const bundleRoutingTargetCats = explicitBundleTargetCats ?? [];
     const explicitRoutingTargetCats = explicitMentionTargetCats
-      ? await router.resolveExplicitTargets(explicitMentionTargetCats, resolvedThreadId, { persist: false })
+      ? replayedSource
+        ? [...explicitMentionTargetCats]
+        : await router.resolveExplicitTargets(explicitMentionTargetCats, resolvedThreadId, { persist: false })
       : undefined;
     if (explicitMentionTargetCats && explicitRoutingTargetCats?.length !== explicitMentionTargetCats.length) {
       reply.status(400);
       return { error: 'One or more selected member identities are invalid', code: 'INVALID_EXPLICIT_TARGETS' };
+    }
+    if (!replayedSource && whisperVisibility && whisperRecipients?.length) {
+      // Whispers are a member-only visibility boundary. Addressable plugin
+      // instances may receive ordinary conversation work, but they are not
+      // principals in the private member audience model.
+      const validRecipients = router.resolveAdmissionTargets(whisperRecipients);
+      if (validRecipients.length !== whisperRecipients.length) {
+        return reply
+          .code(400)
+          .send({ error: 'One or more whisper recipients are invalid', code: 'INVALID_EXPLICIT_TARGETS' });
+      }
+    }
+    let publicMentionTargetCats: CatId[] | undefined;
+    if (!liveSessionId && !whisperVisibility && !admittedMessageBundle && !replayedSource) {
+      const preview = await router.previewTargets(content, {
+        threadId: resolvedThreadId,
+        ...(explicitRoutingTargetCats ? { explicitTargetCats: explicitRoutingTargetCats } : {}),
+      });
+      if (preview.requiresConfirmation) {
+        if (preview.targetCats.length === 0) {
+          return reply.code(409).send({
+            code: 'ROUTING_TARGET_UNAVAILABLE',
+            error: '指定角色当前不可用，且没有有效接替成员，请选择可用角色后再发送。',
+            ...(preview.routingWarnings ? { routingWarnings: preview.routingWarnings } : {}),
+          });
+        }
+        const present = (catId: CatId) => ({
+          catId,
+          displayName: formatRosterLabel(catRegistry.getOrThrow(catId).config),
+        });
+        return reply.code(409).send({
+          code: 'ROUTING_CONFIRMATION_REQUIRED',
+          error: '指定角色当前不可用，请确认实际接收者后再发送。',
+          ...(preview.routingWarnings ? { routingWarnings: preview.routingWarnings } : {}),
+          unavailable: (preview.unavailableTargets ?? []).map(present),
+          targets: preview.targetCats.map(present),
+        });
+      }
+      if (preview.reason.kind === 'current_message_mentions' && preview.targetCats.length > 0) {
+        publicMentionTargetCats = preview.targetCats;
+      }
     }
     // Legacy sources lack routing provenance; retain their serial replay snapshot.
     // New sources freeze prose expansion at the store's actual winning commit,
@@ -545,9 +565,12 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
       !whisperVisibility
         ? replayedSource.mentions
         : undefined;
+    const replayedLiveTargets = replayedSource?.extra?.liveAdmission
+      ? [replayedSource.extra.liveAdmission.targetId as CatId]
+      : undefined;
     const fixedTargetCats = admittedMessageBundle
       ? bundleRoutingTargetCats
-      : (explicitRoutingTargetCats ?? replayedProseTargets);
+      : (explicitRoutingTargetCats ?? publicMentionTargetCats ?? replayedLiveTargets ?? replayedProseTargets);
     const routingResult: Awaited<ReturnType<AgentRouter['resolveTargetsAndIntent']>> = fixedTargetCats
       ? {
           targetCats: [...fixedTargetCats],
@@ -572,6 +595,39 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
         : [...sourceTargetCats];
     if (liveSessionId && targetCats.length !== 1)
       return reply.code(400).send({ error: 'Live requires one exact member', code: 'INVALID_LIVE_ADMISSION' });
+    const resolvedIdempotencyKey = idempotencyKey ?? randomUUID();
+    const requestTitleRevision = replayedSource
+      ? replayedSource.extra?.userTitleRevisionAtRequest
+      : userTitleRevisionAtRequest;
+    const sourcePayloadExtra: NonNullable<StoredMessage['extra']> = {
+      ...(requestTitleRevision !== undefined ? { userTitleRevisionAtRequest: requestTitleRevision } : {}),
+      ...(routingResult.routing_warnings.length ? { routingWarnings: routingResult.routing_warnings } : {}),
+      ...(!liveSessionId && !whisperVisibility && !admittedMessageBundle
+        ? { routingTargetSource: explicitMentionTargetCats ? ('explicit' as const) : ('prose' as const) }
+        : {}),
+      ...(liveSessionId ? { liveAdmission: { sessionId: liveSessionId, targetId: targetCats[0]! } } : {}),
+      ...(admittedMessageBundle ? { messageBundle: admittedMessageBundle.carrier } : {}),
+    };
+    // Live receipt and shared Queue admission verify the same producer envelope.
+    const sourceMessageInput: AppendMessageInput = {
+      from: { kind: 'user', userId },
+      userId,
+      content,
+      // Routing fallback is server metadata, not an @mention the user wrote.
+      mentions:
+        replayedSource?.extra?.liveAdmission && !explicitMentionTargetCats ? replayedSource.mentions : sourceTargetCats,
+      timestamp: Date.now(),
+      threadId: resolvedThreadId,
+      idempotencyKey: resolvedIdempotencyKey,
+      clientMessageId: resolvedIdempotencyKey,
+      deliveryStatus: 'queued',
+      ...(contentBlocks ? { contentBlocks } : {}),
+      ...(whisperVisibility && whisperRecipients
+        ? { visibility: whisperVisibility, whisperTo: whisperRecipients }
+        : {}),
+      ...(replyTo ? { replyTo } : {}),
+      ...(Object.keys(sourcePayloadExtra).length > 0 ? { extra: sourcePayloadExtra } : {}),
+    };
     if (replayedSource && (liveSessionId || replayedSource.extra?.liveAdmission)) {
       const receipt = replayedSource.extra?.liveAdmission;
       if (
@@ -583,6 +639,7 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
         replayedSource.userId !== userId
       )
         return reply.code(409).send({ error: 'Live admission identity conflict', code: 'LIVE_ADMISSION_CONFLICT' });
+      assertQueueMessageReplay(replayedSource, sourceMessageInput);
       // Already accepted: return the same durable receipt before touching an ephemeral handle.
       return reply.code(202).send({
         status: 'queued',
@@ -631,36 +688,29 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     // succeeds, so validation/queue-capacity failures leave no false sidebar state.
     // Participants follow the winning committed targets, including a conversation fallback.
 
-    // Server-generated idempotency key if client didn't provide one
-    const resolvedIdempotencyKey = idempotencyKey ?? randomUUID();
-    const sourcePayloadExtra: NonNullable<StoredMessage['extra']> = {
-      ...(!liveSessionId && !whisperVisibility && !admittedMessageBundle
-        ? { routingTargetSource: explicitMentionTargetCats ? ('explicit' as const) : ('prose' as const) }
-        : {}),
-      ...(liveSessionId ? { liveAdmission: { sessionId: liveSessionId, targetId: targetCats[0]! } } : {}),
-      ...(admittedMessageBundle ? { messageBundle: admittedMessageBundle.carrier } : {}),
-    };
-    const sourcePayloadWrite: { extra: NonNullable<StoredMessage['extra']> } | Record<string, never> =
-      Object.keys(sourcePayloadExtra).length > 0 ? { extra: sourcePayloadExtra } : {};
-
     log.debug({ threadId: resolvedThreadId, targetCats, intent: intent.intent }, 'Queue ingress accepted');
 
     if (opts.invocationQueue) {
       const admissionQueue = opts.invocationQueue;
+      if (opts.inputAdmissions?.active()) sourceMessageInput.recordAdmission = true;
       return observeMessageSend(
         request.log,
         reply.raw,
         async (trace) => {
           const queueInput = {
+            ...(exactPublicTargets ? { exactTargets: true } : {}),
+            ...(publicMentionTargetCats ? { allowConversationFallback: false as const } : {}),
             ...(liveSessionId ? { liveSessionId } : {}),
             from: { kind: 'user' as const, userId },
             threadId: resolvedThreadId,
             userId,
             kind: 'conversation_input' as const,
             ownerAuthProvenance,
+            ownerOpening: ownerAuthProvenance === 'strict',
             idempotencyKey: resolvedIdempotencyKey,
             content,
             targetCats,
+            ...(routingResult.routing_warnings.length ? { routingWarnings: routingResult.routing_warnings } : {}),
             ...(messageDisposition ? { messageDisposition } : {}),
             onQueueEntriesAdmitted: async (
               entries: readonly import('../domains/cats/services/agents/invocation/InvocationQueue.js').QueueEntry[],
@@ -674,27 +724,7 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
           };
           const enqueueResult = await trace.measure('queueAdmission', () =>
             admissionQueue
-              .send(
-                opts.messageStore,
-                {
-                  from: queueInput.from,
-                  userId,
-                  content,
-                  // Routing fallback is server-owned metadata, not an @mention the user wrote.
-                  mentions: sourceTargetCats,
-                  timestamp: Date.now(),
-                  threadId: resolvedThreadId,
-                  idempotencyKey: resolvedIdempotencyKey,
-                  deliveryStatus: 'queued',
-                  ...(contentBlocks ? { contentBlocks } : {}),
-                  ...(whisperVisibility && whisperRecipients
-                    ? { visibility: whisperVisibility, whisperTo: whisperRecipients }
-                    : {}),
-                  ...(replyTo ? { replyTo } : {}),
-                  ...sourcePayloadWrite,
-                },
-                queueInput,
-              )
+              .send(opts.messageStore, sourceMessageInput, queueInput, trace.measure)
               .catch(async (error: unknown) => {
                 if (!liveSessionId) throw error;
                 // The preflight replay lookup may precede another request's atomic
@@ -752,19 +782,17 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
             );
           }
           const storedUserMessageId = enqueueResult.message?.id ?? null;
-          if (!enqueueResult.deduped && storedUserMessageId) {
-            // F192 Phase G AC-G12 / F227: detect magic words after the atomic admission commits.
-            void tryDetectMagicWords(
-              content,
-              resolvedThreadId,
-              targetCats,
-              storedUserMessageId,
-              userId,
-              opts.onMagicWordDetected,
-            );
-          }
-
           const admittedEntries = enqueueResult.entries ?? (enqueueResult.entry ? [enqueueResult.entry] : []);
+          if (sourceMessageInput.recordAdmission && !enqueueResult.deduped && storedUserMessageId) {
+            const winner = admittedEntries[0];
+            opts.inputAdmissions?.committed({
+              ownerUserId: userId,
+              threadId: resolvedThreadId,
+              messageId: storedUserMessageId,
+              catId: (winner && queueEntryTargetCats(winner)[0]) || 'unknown',
+              timestamp: enqueueResult.message.timestamp,
+            });
+          }
           // Common send signals Queue progress; HTTP acknowledges durable admission only.
           const admittedInvocationQueue = admissionQueue;
           const admittedEntryStillQueued =
@@ -934,13 +962,68 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     },
   );
 
+  // Derived, disposable proof of hidden-only ranges. Raw positions stay here:
+  // exposing them would disclose other owners' activity in the shared lobby.
+  const scanBookmarks = new Map<string, number>();
+  const rememberScan = (threadId: string, userId: string, watermark: string | null, scannedThrough: number) => {
+    const key = JSON.stringify([threadId, userId, watermark]);
+    scanBookmarks.delete(key);
+    scanBookmarks.set(key, scannedThrough);
+    if (scanBookmarks.size > 512) scanBookmarks.delete(scanBookmarks.keys().next().value!);
+  };
+  const readBrowserWatermark = async (threadId: string, userId: string) => {
+    const head = await opts.messageStore.getVisibilityHead(threadId);
+    const watermark =
+      (
+        await opts.messageStore.getLatestVisibleCursor(threadId, {
+          evidence: 'browser_timeline',
+          viewerUserId: userId,
+        })
+      )?.cursor ?? null;
+    rememberScan(threadId, userId, watermark, Math.max(head, watermark ? Number(watermark.slice(3, 19)) : 0));
+    return watermark;
+  };
+  const readBrowserChanges = async (threadId: string, userId: string, after: string | null) => {
+    const head = await opts.messageStore.getVisibilityHead(threadId);
+    const appliedSeq = after ? Number(after.slice(3, 19)) : 0;
+    const scannedThrough = scanBookmarks.get(JSON.stringify([threadId, userId, after])) ?? appliedSeq;
+    if (head <= scannedThrough) return { messages: [], watermark: after, exhausted: true };
+    const changes = await opts.messageStore.getBrowserHistoryChanges(threadId, userId, scannedThrough);
+    const watermark = changes.messages.length ? cursorFor(changes.messages.at(-1)!) : after;
+    rememberScan(threadId, userId, watermark, changes.scannedThrough);
+    return { messages: changes.messages, watermark, exhausted: changes.exhausted };
+  };
+
+  // The same durable publication frontier backs discovery and successful History hydration.
+  app.get('/api/threads/:threadId/watermark', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const parsed = getMessagesSchema.pick({ threadId: true }).required().safeParse(request.params);
+    if (!parsed.success) return reply.status(400).send({ error: 'Invalid threadId' });
+    const userId = resolveUserId(request, {});
+    if (!userId) return reply.status(401).send({ error: 'Identity required' });
+    const thread = await opts.threadStore?.get(parsed.data.threadId);
+    if (!thread || thread.deletedAt) return reply.status(404).send({ error: 'Thread not found' });
+    if (thread.createdBy !== 'system' && thread.createdBy !== userId) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+    const query = getMessagesSchema.pick({ afterVisibility: true }).safeParse(request.query);
+    if (!query.success) return reply.status(400).send({ error: 'Invalid applied watermark' });
+    const after = query.data.afterVisibility;
+    return {
+      watermark:
+        after === undefined
+          ? await readBrowserWatermark(parsed.data.threadId, userId)
+          : (await readBrowserChanges(parsed.data.threadId, userId, after || null)).watermark,
+    };
+  });
+
   // GET /api/messages - 获取历史消息
   app.get('/api/messages', async (request) => {
     const parseResult = getMessagesSchema.safeParse(request.query);
     if (!parseResult.success) {
       return { messages: [], hasMore: false };
     }
-    const { limit, before, threadId } = parseResult.data;
+    const { limit, before, threadId, afterVisibility } = parseResult.data;
     const userId = resolveUserId(request, { defaultUserId: 'default-user' });
     if (!userId) {
       return { messages: [], hasMore: false };
@@ -965,6 +1048,17 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     // Always thread-scoped — default to 'default' thread for lobby
     const resolvedThreadId = threadId ?? 'default';
 
+    // Capture before reading: a commit during hydration must remain discoverable on the next probe.
+    const changes =
+      !before && afterVisibility !== undefined
+        ? await readBrowserChanges(resolvedThreadId, userId, afterVisibility || null)
+        : undefined;
+    const historyWatermark = before
+      ? undefined
+      : changes
+        ? changes.watermark
+        : await readBrowserWatermark(resolvedThreadId, userId).catch(() => undefined);
+
     // Loop-scan: iteratively fetch batches from the store, filtering out
     // internal system messages, until we have `limit + 1` visible items
     // (the +1 probes hasMore) or the store is exhausted. This guarantees
@@ -987,6 +1081,16 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     } as const;
 
     type StoredMsg = Awaited<ReturnType<typeof opts.messageStore.getByThread>>[number];
+    const filterBrowserMessages = async (messages: readonly StoredMsg[]): Promise<StoredMsg[]> => {
+      const visible = await Promise.all(
+        messages.map(
+          async (message) =>
+            message.source?.connector !== 'routing-guard-failure' &&
+            !(await isCanceledWatcherCallbackCard(message, opts.turnExecutionStore)),
+        ),
+      );
+      return messages.filter((_, index) => visible[index]);
+    };
     const allVisible: StoredMsg[] = [];
     let cursorTs = beforeTs;
     let cursorId = beforeId;
@@ -1015,7 +1119,7 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
       // `routing-guard-failure` is a retired producer. Keep this read-boundary
       // exclusion only so rows written by older releases never reappear after
       // upgrade; current runtime code must not append or broadcast new rows.
-      const batchVisible = rawBatch.filter((m) => m.source?.connector !== 'routing-guard-failure');
+      const batchVisible = await filterBrowserMessages(rawBatch);
 
       // Prepend: each subsequent batch is chronologically older
       allVisible.unshift(...batchVisible);
@@ -1036,7 +1140,15 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     // hasMore: true if we collected more visible items than the page size,
     // or if we haven't exhausted the store (more may exist deeper).
     const hasMore = allVisible.length > limit || !storeExhausted;
-    const page = allVisible.length > limit ? allVisible.slice(allVisible.length - limit) : allVisible;
+    const timelinePage = allVisible.length > limit ? allVisible.slice(allVisible.length - limit) : allVisible;
+    const oldest = timelinePage[0];
+    const historyPageCursor = oldest ? `${getTimelineOrderTime(oldest)}:${oldest.id}` : null;
+    // Publication order can advance for a response whose timeline position is
+    // older than this window. Recover those records before acknowledging them.
+    const recovered = await filterBrowserMessages(changes?.messages ?? []);
+    const page = [...new Map([...timelinePage, ...recovered].map((message) => [message.id, message])).values()].sort(
+      (a, b) => getTimelineOrderTime(a) - getTimelineOrderTime(b) || a.id.localeCompare(b.id),
+    );
 
     // Map chat messages (union type allows summary items to be pushed later)
     type TimelineItem = {
@@ -1056,6 +1168,9 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
       const type: TimelineItem['type'] = timelineMessageKind(from, Boolean(m.source)) ?? 'user';
       return {
         id: m.id,
+        ...(m.userId === userId && from.kind === 'user' && m.clientMessageId
+          ? { clientMessageId: m.clientMessageId }
+          : {}),
         type,
         from,
         catId: m.catId,
@@ -1067,9 +1182,13 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
         ...(m.metadata ? { metadata: m.metadata } : {}),
         ...(m.origin ? { origin: m.origin } : {}),
         ...(m.thinking ? { thinking: m.thinking } : {}),
-        ...(m.extra?.cloudBridgeReturn ||
+        ...(m.extra?.watcher ||
+        m.extra?.cloudBridgeReturn ||
         m.extra?.outputLayout ||
         m.extra?.runtimeInteractionCard ||
+        m.extra?.pluginAddressedReceipt ||
+        m.extra?.targetResponse ||
+        m.extra?.targetResponseResult ||
         m.extra?.contentModificationReceiptV1 ||
         m.extra?.semanticEvent ||
         m.extra?.liveCompanion ||
@@ -1095,9 +1214,13 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
         m.extra?.recovery
           ? {
               extra: {
+                ...(m.extra?.watcher ? { watcher: m.extra.watcher } : {}),
                 ...(m.extra?.cloudBridgeReturn ? { cloudBridgeReturn: m.extra.cloudBridgeReturn } : {}),
                 ...(m.extra?.outputLayout ? { outputLayout: m.extra.outputLayout } : {}),
                 ...(m.extra?.runtimeInteractionCard ? { runtimeInteractionCard: m.extra.runtimeInteractionCard } : {}),
+                ...(m.extra?.pluginAddressedReceipt ? { pluginAddressedReceipt: m.extra.pluginAddressedReceipt } : {}),
+                ...(m.extra?.targetResponse ? { targetResponse: m.extra.targetResponse } : {}),
+                ...(m.extra?.targetResponseResult ? { targetResponseResult: m.extra.targetResponseResult } : {}),
                 ...(m.extra?.contentModificationReceiptV1
                   ? { contentModificationReceiptV1: m.extra.contentModificationReceiptV1 }
                   : {}),
@@ -1117,7 +1240,9 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
                 ...(m.extra?.coordination ? { coordination: m.extra.coordination } : {}),
                 ...(m.extra?.isExplicitPost ? { isExplicitPost: true } : {}),
                 ...(m.extra?.stream ? { stream: m.extra.stream } : {}),
-                ...(m.extra?.targetCats ? { targetCats: m.extra.targetCats } : {}),
+                ...(m.extra?.targetCats || m.extra?.watcher
+                  ? { targetCats: m.extra?.targetCats ?? [...m.mentions] }
+                  : {}),
                 ...(m.extra?.messageBundle ? { messageBundle: m.extra.messageBundle } : {}),
                 ...(m.extra?.evolutionUseSourceV1 ? { evolutionUseSourceV1: m.extra.evolutionUseSourceV1 } : {}),
                 ...(m.extra?.scheduler ? { scheduler: m.extra.scheduler } : {}),
@@ -1222,6 +1347,8 @@ export const messagesRoutes: FastifyPluginAsync<MessagesRoutesOptions> = async (
     return normalizeJsonUnicode({
       messages: chatItems,
       hasMore,
+      historyPageCursor,
+      ...(historyWatermark !== undefined ? { historyWatermark } : {}),
     });
   });
 };

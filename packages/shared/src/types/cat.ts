@@ -56,6 +56,10 @@ export interface AgyProfileConfig {
   readonly homeRoot?: string;
   readonly model?: string;
   readonly autoApprove?: boolean;
+  /** Allow safe in-workspace file edits under request-review without enabling autoApprove. */
+  readonly allowWorkspaceWrites?: boolean;
+  /** Explicitly trust workspace .agents executable hooks/MCP/plugins in operator-admitted repos. */
+  readonly allowWorkspaceExecutableConfig?: boolean;
   readonly trustedWorkspaces?: readonly string[];
 }
 
@@ -83,9 +87,13 @@ export interface CatConfig {
   /** Canonical, config-resolved member access mode. */
   readonly carrier: CatCarrier;
   readonly defaultModel: string;
+  /** Host-owned ACP confirmation mode. Omitted retains automatic approval. */
+  readonly executionApproval?: 'auto' | 'ask_user';
   readonly mcpSupport: boolean;
   /** True only when a human/Hub explicitly saved `mcpSupport`; absent = legacy seed. */
   readonly mcpSupportExplicit?: boolean;
+  /** Explicit process inputs; ordinary ${HOST_KEY} references are resolved before admission. */
+  readonly env?: Readonly<Record<string, string>>;
   readonly cli?: CliConfig;
   readonly agyProfile?: AgyProfileConfig;
   readonly commandArgs?: readonly string[];
@@ -94,6 +102,22 @@ export interface CatConfig {
   readonly contextWindow?: number;
   readonly roleDescription: string;
   readonly personality: string;
+  /** Read-time provenance from the same catalog/template snapshot; never persisted as member input. */
+  readonly identitySources?: Readonly<
+    Partial<
+      Record<
+        | 'name'
+        | 'displayName'
+        | 'nickname'
+        | 'roleDescription'
+        | 'personality'
+        | 'teamStrengths'
+        | 'caution'
+        | 'restrictions',
+        'variant' | 'breed' | 'default_variant' | 'template'
+      >
+    >
+  >;
   /** F32-b: Which breed this cat belongs to (for frontend grouping) */
   readonly breedId?: string;
   /** F231: Stable relationship persona key. Explicitly independent from routing/model/breed grouping. */

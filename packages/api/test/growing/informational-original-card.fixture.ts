@@ -1,4 +1,12 @@
-import { APPROVAL_PRODUCER_IDS, type CatId, type IgnoredItemEntry, type RichCardBlock } from '@cat-cafe/shared';
+import {
+  APPROVAL_PRODUCER_IDS,
+  type ApprovalPublication,
+  type CatId,
+  type EntityProposal,
+  type IgnoredItemEntry,
+  type RichCardBlock,
+  type TasteProposal,
+} from '@cat-cafe/shared';
 import Fastify from 'fastify';
 import { ApprovalIngress } from '../../src/domains/approval-hub/ApprovalIngress.js';
 import {
@@ -7,13 +15,9 @@ import {
   bindLegacyApprovalProducer,
 } from '../../src/domains/approval-hub/ApprovalProducerRegistry.js';
 import { F193ApprovalAdapter } from '../../src/domains/approval-hub/adapters/F193ApprovalAdapter.js';
-import { F221ApprovalAdapter } from '../../src/domains/approval-hub/adapters/F221ApprovalAdapter.js';
-import { F260ApprovalAdapter } from '../../src/domains/approval-hub/adapters/F260ApprovalAdapter.js';
-import type { IApprovalAdapter } from '../../src/domains/approval-hub/ports/IApprovalAdapter.js';
+import { createMemoryApprovalAdapter } from '../../src/domains/approval-hub/adapters/memory-approval-adapter.js';
 import { InMemoryDispatchProposalStore } from '../../src/domains/approval-hub/stores/ports/IDispatchProposalStore.js';
-import { InMemoryEntityProposalStore } from '../../src/domains/approval-hub/stores/ports/IEntityProposalStore.js';
 import { MessageStore, type StoredMessage } from '../../src/domains/cats/services/stores/ports/MessageStore.js';
-import { InMemoryTasteProposalStore } from '../../src/domains/taste/stores/InMemoryTasteProposalStore.js';
 import { readCompanionDecisionProjection } from '../../src/routes/companion-decision-read-service.js';
 import { buildDispatchProposalCardBlock } from '../../src/routes/dispatch-proposal-card-block.js';
 import { buildEntityProposalCardBlock } from '../../src/routes/entity-proposal-card-block.js';
@@ -24,8 +28,15 @@ export const infoOwner = 'owner';
 const catId = 'codex-sol' as CatId;
 const threadId = 'info-thread';
 
-/** Real staged store -> feature builder -> Ingress -> adapter/registry -> owner projection. */
-export async function informationalOriginalFixture(feature: InformationProducer, correction = false) {
+/** Real publication and owner projection around the Memory approval read boundary. */
+export async function informationalOriginalFixture(
+  feature: InformationProducer,
+  correction = false,
+  options: {
+    tasteInput?: Partial<Pick<TasteProposal, 'scene' | 'quote' | 'resolvedQuotes'>>;
+    tasteCard?: (proposal: TasteProposal) => RichCardBlock;
+  } = {},
+) {
   const messages = new MessageStore();
   const origin = await messages.append({
     userId: infoOwner,
@@ -37,8 +48,18 @@ export async function informationalOriginalFixture(feature: InformationProducer,
   });
   const originRef = { kind: 'message' as const, threadId, messageId: origin.id };
   const dispatch = new InMemoryDispatchProposalStore();
-  const taste = new InMemoryTasteProposalStore();
-  const entity = new InMemoryEntityProposalStore();
+  const createdAt = Date.now();
+  let memoryStatus: 'pending' | 'approving' | 'rejected' = 'pending';
+  let publication: ApprovalPublication = { state: 'staged', stagedAt: createdAt };
+  const memoryPublication = {
+    getPublication: () => publication,
+    commitEnvelope: (_id: string, envelope: import('@cat-cafe/shared').ApprovalEnvelope) => {
+      publication = { state: 'anchored', envelope };
+    },
+    abortStaged: () => {
+      throw new Error('Publication fixture lost its card');
+    },
+  };
   const dispatchProposal = (
     await dispatch.create({
       proposalId: 'dispatch-one',
@@ -60,8 +81,10 @@ export async function informationalOriginalFixture(feature: InformationProducer,
       },
     })
   ).proposal;
-  const tasteProposal = taste.create({
-    proposalId: 'taste-one',
+  const tasteProposal: TasteProposal = {
+    id: 'taste-one',
+    createdAt,
+    status: 'pending',
     userId: infoOwner,
     catId,
     threadId,
@@ -79,12 +102,18 @@ export async function informationalOriginalFixture(feature: InformationProducer,
             sourceAnchor: 'taste-vignette:docs/taste/vignettes/original.md',
             expectedRevision: `sha256:${'a'.repeat(64)}`,
             reason: 'outdated' as const,
-            suggestedPatch: { scene: 'A corrected scene', quotes: ['A corrected quotation'] },
+            suggestedPatch: {
+              scene: 'A corrected scene',
+              quotes: options.tasteInput?.resolvedQuotes ?? ['A corrected quotation'],
+            },
           },
         }
       : {}),
-  });
-  const entityProposal = entity.create({
+    ...options.tasteInput,
+  };
+  const entityProposal: EntityProposal = {
+    createdAt,
+    status: 'pending',
     proposalId: 'entity-one',
     entityId: 'concept:outcome',
     entityType: 'concept',
@@ -98,7 +127,7 @@ export async function informationalOriginalFixture(feature: InformationProducer,
     sourceCatId: catId,
     ownerUserId: infoOwner,
     approvalOriginRef: originRef,
-  });
+  };
   const selected =
     feature === 'F193'
       ? {
@@ -111,14 +140,14 @@ export async function informationalOriginalFixture(feature: InformationProducer,
         ? {
             proposalId: tasteProposal.id,
             createdAt: tasteProposal.createdAt,
-            block: buildTasteProposalCardBlock(tasteProposal),
-            store: taste,
+            block: (options.tasteCard ?? buildTasteProposalCardBlock)(tasteProposal),
+            store: memoryPublication,
           }
         : {
             proposalId: entityProposal.proposalId,
             createdAt: entityProposal.createdAt,
             block: buildEntityProposalCardBlock(entityProposal),
-            store: entity,
+            store: memoryPublication,
           };
   const ingress = new ApprovalIngress({
     messageStore: messages,
@@ -138,12 +167,57 @@ export async function informationalOriginalFixture(feature: InformationProducer,
     },
     selected.store,
   );
-  const adapter: IApprovalAdapter =
+  const adapter =
     feature === 'F193'
       ? new F193ApprovalAdapter(dispatch)
-      : feature === 'F221'
-        ? new F221ApprovalAdapter(taste)
-        : new F260ApprovalAdapter(entity);
+      : createMemoryApprovalAdapter(feature, {
+          isReady: () => true,
+          async attempt(command, caller) {
+            await caller.assertCurrent();
+            if (command.operation !== 'approvals.read') throw new Error('Wrong unknown operation');
+            const detail =
+              feature === 'F221'
+                ? {
+                    scene: tasteProposal.scene,
+                    quote: tasteProposal.quote,
+                    ...(tasteProposal.resolvedQuotes ? { quotes: tasteProposal.resolvedQuotes } : {}),
+                    decisionDigest: 'd'.repeat(64),
+                    takeaway: tasteProposal.takeaway,
+                    dimension: tasteProposal.dimension,
+                    tags: tasteProposal.tags,
+                    privacy: tasteProposal.privacy,
+                    ...(tasteProposal.correctionTarget
+                      ? {
+                          correction: {
+                            expectedRevision: tasteProposal.correctionTarget.expectedRevision,
+                            reason: tasteProposal.correctionTarget.reason,
+                            suggestedPatch: tasteProposal.correctionTarget.suggestedPatch,
+                          },
+                        }
+                      : {}),
+                  }
+                : entityProposal;
+            const records =
+              caller.userId === infoOwner && memoryStatus !== 'rejected'
+                ? [
+                    {
+                      proposalId: selected.proposalId,
+                      sourceFeatureId: feature,
+                      requesterCatId: catId,
+                      ownerUserId: infoOwner,
+                      status: memoryStatus,
+                      summary: 'Original domain proposal',
+                      detail,
+                      navigation: { state: 'anchored', originRef, approvalCardRef: envelope.approvalCardRef },
+                      inlineApprovable: true,
+                      decisionMode: memoryStatus === 'approving' ? 'resume-only' : 'approve-reject',
+                      createdAt,
+                    },
+                  ]
+                : [];
+            return { status: 'returned', value: { records } };
+          },
+        });
   const bindings = Object.fromEntries(
     APPROVAL_PRODUCER_IDS.map((id) => [
       id,
@@ -166,8 +240,10 @@ export async function informationalOriginalFixture(feature: InformationProducer,
     stored,
     envelope,
     dispatch,
-    taste,
-    entity,
+    memoryStatus: () => memoryStatus,
+    setMemoryStatus: (status: 'approving' | 'rejected') => {
+      memoryStatus = status;
+    },
     registry,
     project: (mutate?: (message: StoredMessage) => StoredMessage | null, entries: IgnoredItemEntry[] = []) =>
       readCompanionDecisionProjection(
@@ -184,7 +260,28 @@ export async function informationalOriginalFixture(feature: InformationProducer,
             return message && mutate ? mutate(structuredClone(message)) : message;
           },
         },
+        emptyCollectiveSource,
       ),
     close: () => app.close(),
+  };
+}
+
+/** This disposable fixture has no installed Collective requests; absence is explicit, not a failed read. */
+export async function emptyCollectiveSource() {
+  return {
+    status: 200,
+    body: {
+      data: {
+        items: [],
+        reasons: [],
+        state: {
+          coverage: 'pending_f290_collective_accountability_requests',
+          startedAt: Date.now(),
+          observedAt: Date.now(),
+          status: 'available',
+          exhaustiveness: 'complete',
+        },
+      },
+    },
   };
 }

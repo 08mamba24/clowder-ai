@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -57,8 +58,8 @@ afterEach(() => {
   container.remove();
 });
 
-function render(props: Partial<React.ComponentProps<typeof ChatVoiceFeatureControls>> = {}) {
-  act(() => {
+async function render(props: Partial<React.ComponentProps<typeof ChatVoiceFeatureControls>> = {}) {
+  await act(async () => {
     root.render(
       React.createElement(ChatVoiceFeatureControls, {
         threadId: 'thread-1',
@@ -67,25 +68,19 @@ function render(props: Partial<React.ComponentProps<typeof ChatVoiceFeatureContr
       }),
     );
   });
+  // Let the cards' mount-time service reads settle.
+  await act(async () => {});
+  await act(async () => {});
 }
 
-function button(label: string): HTMLButtonElement {
-  const found = container.querySelector(`button[aria-label="${label}"]`);
-  if (!found) throw new Error(`button ${label} not found`);
+function button(testId: string): HTMLButtonElement {
+  const found = container.querySelector(`button[data-testid="${testId}"]`);
+  if (!found) throw new Error(`button ${testId} not found`);
   return found as HTMLButtonElement;
 }
 
 describe('ChatVoiceFeatureControls', () => {
-  it('renders both companion capabilities as labeled Workspace cards', () => {
-    render();
-
-    expect(button('语音陪伴').className).toContain('text-cafe-secondary');
-    expect(button('语音陪伴').textContent).toContain('语音陪伴');
-    expect(button('会议伴随').className).toContain('text-cafe-secondary');
-    expect(button('会议伴随').textContent).toContain('会议伴随');
-  });
-
-  it('starts installed-but-disabled TTS service before enabling voice companion', async () => {
+  it('offers to start an installed but stopped TTS service and starts it before enabling voice companion', async () => {
     let started = false;
     apiFetchMock.mockImplementation(async (path: string) => {
       if (path === '/api/services') {
@@ -108,10 +103,10 @@ describe('ChatVoiceFeatureControls', () => {
       }
       return jsonResponse({ error: `unexpected ${path}` }, false);
     });
-    render();
+    await render();
 
     await act(async () => {
-      button('语音陪伴').click();
+      button('voice-companion-start').click();
     });
 
     expect(apiFetchMock).toHaveBeenCalledWith('/api/services/mlx-tts/start', {
@@ -119,68 +114,6 @@ describe('ChatVoiceFeatureControls', () => {
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     });
-    expect(useVoiceSessionStore.getState().session?.boundThreadId).toBe('thread-1');
-    expect(useVoiceSessionStore.getState().session?.activeCatId).toBe('opus');
-  });
-
-  it('waits for an enabled TTS service to become healthy before enabling voice companion', async () => {
-    let servicePolls = 0;
-    let resolveHealthy: (() => void) | undefined;
-    apiFetchMock.mockImplementation(async (path: string) => {
-      if (path === '/api/services') {
-        servicePolls += 1;
-        if (servicePolls === 1) {
-          return jsonResponse({
-            services: [
-              {
-                id: 'mlx-tts',
-                installed: true,
-                enabled: true,
-                installable: true,
-                status: 'starting',
-                features: ['voice-output', 'voice-companion'],
-              },
-            ],
-          });
-        }
-        return new Promise<Response>((resolve) => {
-          resolveHealthy = () =>
-            resolve(
-              jsonResponse({
-                services: [
-                  {
-                    id: 'mlx-tts',
-                    installed: true,
-                    enabled: true,
-                    installable: true,
-                    status: 'healthy',
-                    features: ['voice-output', 'voice-companion'],
-                  },
-                ],
-              }),
-            );
-        });
-      }
-      return jsonResponse({ error: `unexpected ${path}` }, false);
-    });
-    render();
-
-    act(() => {
-      button('语音陪伴').click();
-    });
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(servicePolls).toBe(2);
-    expect(useVoiceSessionStore.getState().session).toBeNull();
-
-    await act(async () => {
-      resolveHealthy?.();
-      await Promise.resolve();
-    });
-
     expect(useVoiceSessionStore.getState().session?.boundThreadId).toBe('thread-1');
     expect(useVoiceSessionStore.getState().session?.activeCatId).toBe('opus');
   });
@@ -202,10 +135,10 @@ describe('ChatVoiceFeatureControls', () => {
       }
       return jsonResponse({ error: `unexpected ${path}` }, false);
     });
-    render();
+    await render();
 
     await act(async () => {
-      button('会议伴随').click();
+      button('meeting-companion-start').click();
     });
 
     expect(apiFetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/toggle'), expect.anything());
@@ -226,14 +159,12 @@ describe('ChatVoiceFeatureControls', () => {
         ],
       }),
     );
-    render();
+    await render();
 
-    await act(async () => {
-      button('会议伴随').click();
-    });
-
+    const meeting = container.querySelector('[data-testid="workspace-companion-meeting"]');
+    expect(meeting?.textContent).toContain('语音管理');
+    expect(meeting?.querySelector('[data-testid="meeting-companion-start"]')).toBeNull();
     expect(useChatStore.getState().rightPanelMode).toBe('status');
-    expect(useToastStore.getState().toasts[0]?.message).toContain('语音管理');
   });
 
   it('preserves every returned service log line in startup failure details', async () => {
@@ -257,13 +188,17 @@ describe('ChatVoiceFeatureControls', () => {
       if (path === '/api/services/mlx-tts/logs') return jsonResponse({ lines });
       return jsonResponse({ error: `unexpected ${path}` }, false);
     });
-    render();
+    await render();
 
-    await act(async () => button('语音陪伴').click());
+    const logsButton = container.querySelector<HTMLButtonElement>(
+      '[data-testid="workspace-companion-voice"] button[aria-label="查看日志"]',
+    );
+    if (!logsButton) throw new Error('voice card log viewer missing');
+    await act(async () => logsButton.click());
 
-    const message = useToastStore.getState().toasts[0]?.message ?? '';
-    expect(message).toContain('log-0-');
-    expect(message).toContain('log-29-');
+    const logs = container.querySelector('[data-testid="service-logs-voice-companion"]')?.textContent ?? '';
+    expect(logs).toContain('log-0-');
+    expect(logs).toContain('log-29-');
   });
 
   it('opens install preview from the meeting companion card before installing', async () => {
@@ -302,7 +237,8 @@ describe('ChatVoiceFeatureControls', () => {
           ],
         });
       }
-      if (path === '/api/services/audio-capture/install-preview') {
+      // The preview read carries the interface language (`?locale=`).
+      if (path.startsWith('/api/services/audio-capture/install-preview')) {
         return jsonResponse({
           profile,
           suggestedPort: 19981,
@@ -324,10 +260,10 @@ describe('ChatVoiceFeatureControls', () => {
       }
       return jsonResponse({ error: `unexpected ${path}` }, false);
     });
-    render();
+    await render();
 
     await act(async () => {
-      button('会议伴随').click();
+      button('meeting-companion-install').click();
     });
     await act(async () => {
       await Promise.resolve();

@@ -27,7 +27,7 @@ for (const [language, width, offset] of [
     const en = language === 'en';
     const { nativeMemberProducer } = await import('./f322-members-native-producer.fixture.mjs');
     const producer = await nativeMemberProducer();
-    const { context, page, state } = await scene(width, en, false, false, {
+    const { context, page, state } = await scene(width, en, false, {
       catsProducer: producer,
       standalone: Boolean(offset),
       accounts: [

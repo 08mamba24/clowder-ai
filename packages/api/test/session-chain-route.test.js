@@ -78,6 +78,48 @@ describe('Session Chain Routes', () => {
     return store;
   }
 
+  it('manual bind leaves a running member on its original ID and holds its slot while changing an idle binding', async () => {
+    let running = true;
+    let guarded = false;
+    const store = await setup(undefined, undefined, undefined, () => running, {
+      has: () => running,
+      guardSessionSeal(threadId, catId) {
+        assert.equal(threadId, 'thread-1');
+        assert.equal(catId, 'codex');
+        assert.equal(guarded, false);
+        guarded = true;
+        return {
+          acquired: true,
+          release: () => {
+            guarded = false;
+          },
+        };
+      },
+    });
+    const active = store.create({ cliSessionId: 'original', threadId: 'thread-1', catId: 'codex', userId: 'user-1' });
+    const bind = () =>
+      app.inject({
+        method: 'PATCH',
+        url: '/api/threads/thread-1/sessions/codex/bind',
+        headers: { 'x-cat-cafe-user': 'user-1' },
+        payload: { cliSessionId: 'successor' },
+      });
+    const refused = await bind();
+    assert.equal(refused.statusCode, 409);
+    assert.equal(refused.json().code, 'SESSION_ACTIVE_WRITER');
+    assert.equal(store.get(active.id).cliSessionId, 'original');
+    const nativeBind = store.bindCliSessionId.bind(store);
+    store.bindCliSessionId = (...args) => {
+      assert.equal(guarded, true);
+      return nativeBind(...args);
+    };
+    running = false;
+    const accepted = await bind();
+    assert.equal(accepted.statusCode, 200);
+    assert.equal(guarded, false);
+    assert.equal(store.get(active.id).cliSessionId, 'successor');
+  });
+
   // --- P1: Auth / identity tests ---
 
   it('GET /api/threads/:threadId/sessions returns 401 without identity for untrusted browser origin', async () => {
@@ -138,6 +180,103 @@ describe('Session Chain Routes', () => {
     assert.equal(res.statusCode, 200);
     const body = JSON.parse(res.payload);
     assert.equal(body.sessions.length, 1);
+  });
+
+  it('GET /api/threads/:threadId/sessions omits private Host execution boundary facts', async () => {
+    const store = await setup();
+    const record = store.create({
+      cliSessionId: 'private-boundary',
+      threadId: 'thread-1',
+      catId: 'opus',
+      userId: 'user-1',
+    });
+    record.hostExecutionBoundary = {
+      v: 1,
+      clientId: 'acp',
+      carrier: 'stdio',
+      implementationKey: 'test:private',
+      implementationGeneration: 'generation-1',
+      accountRef: 'private-account',
+      workspaceRoot: 'C:/private/workspace',
+      projectRoot: 'C:/private/project',
+    };
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/threads/thread-1/sessions',
+      headers: { 'x-cat-cafe-user': 'user-1' },
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(JSON.parse(res.payload).sessions[0].hostExecutionBoundary, undefined);
+  });
+
+  it('projects legacy recovery markers without publishing them as native session IDs', async () => {
+    const store = await setup();
+    const marker = 'codex_legacy_history_recovery:failed-reply';
+    const record = store.create({
+      cliSessionId: marker,
+      threadId: 'thread-1',
+      catId: 'opus',
+      userId: 'user-1',
+    });
+    record.sealReason = marker;
+    const headers = { 'x-cat-cafe-user': 'user-1' };
+    for (const suffix of ['', '?limit=20']) {
+      const res = await app.inject({ url: '/api/threads/thread-1/sessions' + suffix, headers });
+      assert.equal(res.statusCode, 200);
+      const [session] = res.json().sessions;
+      assert.equal(session.id, record.id);
+      assert.equal(session.cliSessionId, null);
+      assert.equal(session.sealReason, 'legacy_history_recovery');
+    }
+    assert.equal(record.cliSessionId, marker);
+    assert.equal(record.sealReason, marker);
+  });
+
+  it('owner session endpoints expose the same estimated cache facts and keep legacy sessions unknown', async () => {
+    const store = await setup();
+    const { catRegistry } = await import('@cat-cafe/shared');
+    const config = catRegistry.tryGet('opus')?.config;
+    const record = store.create({ cliSessionId: 'warm-cli', threadId: 'thread-1', catId: 'opus', userId: 'user-1' });
+    const now = Date.now();
+    store.update(record.id, {
+      lastUsage: {
+        inputTokens: 200000,
+        cacheObservation: {
+          invocationId: 'warm-invoke',
+          nativeSessionId: 'warm-cli',
+          runtime: config ? `${config.clientId}:${config.carrier}` : 'claude:print_sdk',
+          model: config?.defaultModel ?? 'sonnet',
+          requestStartedAt: now - 10000,
+          timeSource: 'invocation_start_lower_bound',
+          observedAt: now,
+          contextTokens: 200000,
+          compressionCount: record.compressionCount,
+          retentionMs: 3600000,
+          retentionSource: 'usage_ttl',
+          confirmedWarmGapsMs: [],
+        },
+      },
+    });
+    const headers = { 'x-cat-cafe-user': 'user-1' };
+    const one = await app.inject({ method: 'GET', url: `/api/sessions/${record.id}`, headers });
+    const list = await app.inject({ method: 'GET', url: '/api/threads/thread-1/sessions', headers });
+    assert.equal(one.statusCode, 200);
+    assert.equal(list.statusCode, 200);
+    assert.deepEqual(one.json().cacheWarmth, list.json().sessions[0].cacheWarmth);
+    assert.equal(one.json().cacheWarmth.status, 'warm');
+    assert.equal(one.json().cacheWarmth.estimated, true);
+    assert.equal(one.json().cacheWarmth.bindingSource, 'catalog_default');
+    assert.equal(one.json().cacheWarmth.threadId, 'thread-1');
+    const denied = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${record.id}`,
+      headers: { 'x-cat-cafe-user': 'other-owner' },
+    });
+    assert.equal(denied.statusCode, 403);
+    assert.equal(denied.json().cacheWarmth, undefined);
+    store.update(record.id, { lastUsage: { inputTokens: 200000 } });
+    const legacy = await app.inject({ method: 'GET', url: `/api/sessions/${record.id}`, headers });
+    assert.equal(legacy.json().cacheWarmth.status, 'unknown');
   });
 
   it('GET /api/threads/default/sessions filters default-thread sessions to the caller', async () => {

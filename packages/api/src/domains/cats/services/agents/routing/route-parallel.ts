@@ -1,3 +1,4 @@
+import { sessionCacheRuntimeKey } from '../../session/cache/session-cache-runtime.js';
 import { InvocationServiceScope } from '../invocation/invocation-service-scope.js';
 import { isRoutingOwnerAttempt } from './routing-owner-attempt.js';
 import { routingPreflightNotice } from './routing-preflight-notice.js';
@@ -20,13 +21,12 @@ import {
   conciergeVerifiedToolActions,
   conciergeVerifiedToolTargetsPerReply,
 } from '../../../../../infrastructure/telemetry/instruments.js';
+import { resolveDefaultMcpServerPath } from '../../../../../mcp/mcp-server-path.js';
 import { estimateTokens } from '../../../../../utils/token-counter.js';
 import { conciergeContextForCat, prepareConciergeContext } from '../../../../concierge/ConciergeRoutingInterceptor.js';
-import { createConciergeMessageSearch } from '../../../../concierge/concierge-message-search.js';
 import {
   buildConciergeActions,
   extractTriagePlanIdsFromActions,
-  projectConciergeStoredContent,
   stripTriagePlanMarkers,
   type TriagePlanExtractionDeps,
 } from '../../../../concierge/concierge-reply-validator.js';
@@ -40,13 +40,6 @@ import {
   guideContextForCat,
   prepareGuideContext,
 } from '../../../../guides/GuideRoutingInterceptor.js';
-import type { MemoryCueOpportunitySeed } from '../../../../memory/cue/MemoryCueInvocationPromptService.js';
-// F260 AC-B8: Entity nudge — scan human input for already-registered entity references.
-import { type EntityNudgeCandidateBatch, EntityNudgeService } from '../../../../memory/EntityNudgeService.js';
-import { sharedEventStore, sharedNudgeCooldown } from '../../../../memory/entity-nudge-state.js';
-import type { PushRecallPresentation } from '../../../../memory/f200-types.js';
-import type { PreparedProactiveMemoryNudge } from '../../../../memory/ProactiveMemoryNudgeService.js';
-import { mergePushRecallPresentations, triggerRecallCorrelation } from '../../../../memory/recall-correlation-hook.js';
 import {
   preflightRoutingDispatch,
   routingDispatchPreflightReceipt,
@@ -55,7 +48,6 @@ import { assembleContext, buildRebuildContextReplay } from '../../context/Contex
 import {
   buildInvocationContext,
   buildStaticIdentity,
-  buildStaticIdentityPackOnly,
   type InvocationContext,
 } from '../../context/SystemPromptBuilder.js';
 import { mayDeleteDraft } from '../../freshness/FreshnessDraftCustody.js';
@@ -73,9 +65,12 @@ import {
 } from '../../stores/ports/TurnExecutionStore.js';
 import { canViewMessage } from '../../stores/visibility.js';
 import { classifyTool } from '../../tool-usage/classify.js';
-import { deriveResultSummary } from '../../tool-usage/derive-result-summary.js';
+import {
+  deriveToolEventResultSummary,
+  isRecallLookupTool,
+  recallToolInputSummary,
+} from '../../tool-usage/derive-result-summary.js';
 import { normalizeMcpToolName } from '../../tool-usage/normalize-mcp-tool-name.js';
-import { RECALL_CORRELATION_EVENT_WINDOW } from '../../tool-usage/ToolEventLog.js';
 import { getVoiceBlockSynthesizer } from '../../tts/VoiceBlockSynthesizer.js';
 import {
   type AgentMessage,
@@ -104,22 +99,28 @@ import {
 } from '../invocation/member-output-timeout.js';
 import { getRichBlockBuffer } from '../invocation/RichBlockBuffer.js';
 import { recordTurnOutputVerdict, requireTurnOutputAllowed } from '../invocation/response-draft-settlement.js';
+import { type RouteResponseProducers, responseProducers } from '../invocation/response-producer-registry.js';
 import { resolveManagedSessionPolicySnapshot } from '../invocation/session-policy-snapshot.js';
+import { settleChildResponse } from '../invocation/settle-child-response.js';
 import { mergeStreams } from '../invocation/stream-merge.js';
-import { resolveDefaultClaudeMcpServerPath } from '../providers/ClaudeAgentService.js';
-import { AgentServiceUnavailableError } from '../registry/AgentServiceUnavailableError.js';
+import {
+  AgentServiceUnavailableError,
+  ExecutionAdmissionConflict,
+  terminalExecutionBindingFailure,
+} from '../registry/AgentServiceUnavailableError.js';
 import { parseA2AMentions } from '../routing/a2a-mentions.js';
 import { accumulateTextAggregate } from '../text-aggregation.js';
-import { commitCompletedRouteResponse, isCollectiveBoundResponse } from './commit-completed-response.js';
+import { commitCompletedRouteResponse } from './commit-completed-response.js';
 import { type ContextEvalInput, extractContextEvalSignals } from './context-eval.js';
 import { buildBriefingMessage } from './format-briefing.js';
 import { isDirectOwnerDispositionOrigin } from './human-disposition-invocation-origin.js';
 import { buildIncrementalRebuildReplay } from './incremental-rebuild-replay.js';
-import { outputLayoutExtra, RoutingMessageOutputProjection } from './message-output-projection.js';
+import { draftOutputFields, outputLayoutExtra, RoutingMessageOutputProjection } from './message-output-projection.js';
 import { persistUserFacingSystemInfoNotices } from './persist-system-info-warnings.js';
 import { appendRemoteCancellationNotice, createRemoteCancellationObserver } from './remote-cancellation.js';
-import { resolveResponseTerminal, stoppedByMemberTimeout } from './response-terminal.js';
-import { extractRichFromText, isValidRichBlock } from './rich-block-extract.js';
+import { recordStoppedRecallCalls, resolveResponseTerminal, stoppedByMemberTimeout } from './response-terminal.js';
+import { prepareResponseText } from './response-text.js';
+import { isValidRichBlock } from './rich-block-extract.js';
 import type { RouteOptions, RouteStrategyDeps } from './route-helpers.js';
 import {
   assembleIncrementalContext,
@@ -135,14 +136,10 @@ import {
   hydrateVisibleA2ATriggerPromptMessage,
   isFinalGenerationBriefingBoundary,
   isUserFacingSystemInfoContent,
-  judgmentSurfaceCueSeeds,
   mergePersistedPromptMessages,
-  operationalKnowledgeCueSeeds,
   routeContentBlocksForCat,
-  sanitizeInjectedContent,
   shouldPersistContextBriefing,
   storedMessageTimestamp,
-  subjectSeenCueSeeds,
   toStoredToolEvent,
   upsertMaxBoundary,
 } from './route-helpers.js';
@@ -151,9 +148,6 @@ import { withTimeoutDiagnostics } from './timeout-diagnostics-metadata.js';
 import { buildVoteTally, checkVoteCompletion, extractVoteFromText, VOTE_RESULT_SOURCE } from './vote-intercept.js';
 
 const log = createModuleLogger('route-parallel');
-
-// F260 P1-2 R2 fix: Nudge singletons moved to entity-nudge-state.ts
-// (shared across serial + parallel strategies — see sharedCandidateTracker/sharedNudgeCooldown)
 
 /**
  * Wrap an agent stream so iteration-time errors yield synthetic error+done events
@@ -194,9 +188,23 @@ export async function* routeParallel(
   options: RouteOptions = {},
 ): AsyncIterable<AgentMessage> {
   const invocationServices = new InvocationServiceScope();
+  // PR-3a: the R of every turn this route admits is the route's to commit until its own terminal
+  // commit has run, so no stop or repair path writes it meanwhile (ResponseProducerRegistry).
+  const routeResponseProducers = responseProducers.openRouteScope();
   try {
-    yield* routeParallelPrepared(deps, targetCats, message, userId, threadId, options, invocationServices);
+    yield* routeParallelPrepared(
+      deps,
+      targetCats,
+      message,
+      userId,
+      threadId,
+      options,
+      invocationServices,
+      routeResponseProducers,
+    );
   } finally {
+    // However the route exits, it commits no R after this.
+    routeResponseProducers.leaveAll();
     await invocationServices.dispose();
   }
 }
@@ -209,6 +217,7 @@ async function* routeParallelPrepared(
   threadId: string,
   options: RouteOptions,
   invocationServices: InvocationServiceScope,
+  routeResponseProducers: RouteResponseProducers,
 ): AsyncIterable<AgentMessage> {
   const {
     contentBlocks,
@@ -226,7 +235,14 @@ async function* routeParallelPrepared(
 
   let routingDispatchPreflightDecision: RoutingPreflightDecisionV1 | undefined;
   const originalTargets = [...targetCats];
-  targetCats = targetCats.filter((catId) => !(signalForCat?.(catId) ?? signal)?.aborted);
+  const executionControls = new Map(
+    targetCats.map((catId) => {
+      const controller = new AbortController();
+      const signals = [controller.signal, signalForCat?.(catId), signal].filter((value) => value !== undefined);
+      return [catId, { controller, signal: AbortSignal.any(signals) }] as const;
+    }),
+  );
+  targetCats = targetCats.filter((catId) => !executionControls.get(catId)?.signal.aborted);
   const pinnedServices = new Map<CatId, AgentService>();
   const servicePreparationErrors = new Map<CatId, unknown>();
   for (const catId of targetCats) {
@@ -237,29 +253,56 @@ async function* routeParallelPrepared(
     }
   }
   const prepared = await Promise.allSettled(
-    targetCats.map((catId) =>
-      prepareInvocationExecutionBinding(deps.invocationDeps, {
-        catId,
-        threadId,
-        userId,
-        service: pinnedServices.get(catId),
-        signal: signalForCat?.(catId) ?? signal,
-      }),
-    ),
+    targetCats.map(async (catId) => {
+      const catSignal = executionControls.get(catId)?.signal;
+      const capture = (service?: AgentService) =>
+        prepareInvocationExecutionBinding(deps.invocationDeps, {
+          catId,
+          threadId,
+          userId,
+          ownerAuthProvenance: options.ownerAuthProvenance,
+          service,
+          toolExecutionPolicy: options.toolExecutionPolicy,
+          signal: catSignal,
+        });
+      const current = pinnedServices.get(catId);
+      const preparationError = servicePreparationErrors.get(catId);
+      if (!current && terminalExecutionBindingFailure(preparationError) && options.onExecutionBindingRejected)
+        throw preparationError;
+      if (!current) return capture();
+      const admitted = await invocationServices.admit(
+        current,
+        () => getService(deps.services, catId, deps.unavailableServices),
+        capture,
+        catSignal,
+        deps.refreshServices,
+      );
+      pinnedServices.set(catId, admitted.service);
+      return admitted.executionBinding;
+    }),
   );
   const executionBindings = new Map<CatId, Awaited<ReturnType<typeof prepareInvocationExecutionBinding>>>();
   for (const [index, result] of prepared.entries()) {
     const catId = targetCats[index];
     if (!catId) continue;
     if (result.status === 'fulfilled') executionBindings.set(catId, result.value);
-    else
+    else {
+      const error = result.reason;
+      const terminalReason = terminalExecutionBindingFailure(error);
+      if (
+        executionControls.get(catId)?.signal.aborted ||
+        (terminalReason && (await options.onExecutionBindingRejected?.(catId, terminalReason)))
+      )
+        continue;
       yield {
         type: 'error',
         catId,
-        errorCode: 'execution_binding_unavailable',
-        error: result.reason instanceof Error ? result.reason.message : 'Execution binding is unavailable',
+        errorCode:
+          error instanceof ExecutionAdmissionConflict ? 'execution_binding_conflict' : 'execution_binding_unavailable',
+        error: error instanceof Error ? error.message : 'Execution binding is unavailable',
         timestamp: Date.now(),
       };
+    }
   }
   targetCats = targetCats.filter((catId) => executionBindings.has(catId));
   if (targetCats.length === 0) {
@@ -270,7 +313,16 @@ async function* routeParallelPrepared(
     const requestedTargetCats = [...targetCats];
     const routingPreflight = await preflightRoutingDispatch(deps.routingDispatchPreflight, {
       ownerId: userId,
+      threadId,
       targetCatIds: requestedTargetCats,
+      cacheExecutionBindings: requestedTargetCats.map((catId) => {
+        const binding = executionBindings.get(catId);
+        return {
+          catId,
+          runtime: sessionCacheRuntimeKey(binding?.hostExecutionBoundary) ?? '',
+          model: binding?.executionPreferences?.model ?? binding?.catConfig?.defaultModel ?? '',
+        };
+      }),
       executionBindings: requestedTargetCats.map((catId) => {
         const binding = executionBindings.get(catId);
         const accountRevision = binding?.executionAccount?.accountRevision;
@@ -280,6 +332,9 @@ async function* routeParallelPrepared(
           modelId: binding?.modelId,
           principalVerified: binding?.principalVerified,
           ...(accountRevision ? { accountRevision } : {}),
+          ...(binding?.executionAccount?.credentialVersion
+            ? { credentialVersion: binding.executionAccount.credentialVersion }
+            : {}),
         };
       }),
       ...(isRoutingOwnerAttempt(options, targetCats.length === 1 ? targetCats[0] : undefined)
@@ -324,13 +379,6 @@ async function* routeParallelPrepared(
     return;
   }
   const ownerAuthProvenance = options.ownerAuthProvenance ?? 'unknown';
-  const triggerMessageId = currentUserMessageId ?? options.a2aTriggerMessageId;
-  const collectiveBoundTurn =
-    Boolean(deps.dotReplyTarget) &&
-    isCollectiveBoundResponse(
-      options.executionScope,
-      triggerMessageId ? await deps.messageStore.getById(triggerMessageId) : null,
-    );
   const thinkingMode = options.thinkingMode ?? 'play';
   const turnExecutionKind = 'ordinary';
   const exactA2ACallerCatId = options.a2aTriggerMessageId ? options.a2aCallerCatId : undefined;
@@ -342,7 +390,7 @@ async function* routeParallelPrepared(
   const causalTriggerMessage = causalTriggerMessageId ? await deps.messageStore.getById(causalTriggerMessageId) : null;
   const causalTriggerThreadId = causalTriggerMessage?.threadId === threadId ? threadId : undefined;
   // P2-3 fix: also consider default MCP server path (ClaudeAgentService has fallback resolution)
-  const mcpServerPath = process.env.CAT_CAFE_MCP_SERVER_PATH || resolveDefaultClaudeMcpServerPath();
+  const mcpServerPath = process.env.CAT_CAFE_MCP_SERVER_PATH || resolveDefaultMcpServerPath();
   const incrementalMode = Boolean(currentUserMessageId && deps.deliveryCursorStore);
   const parallelBatchId = options.parallelBatchId ?? crypto.randomUUID();
   const exactPromptMessageIdsByCat = new Map<string, string[]>();
@@ -350,15 +398,6 @@ async function* routeParallelPrepared(
   const degradationMsgs: AgentMessage[] = [];
   const boundaryByCat = new Map<CatId, string | undefined>();
 
-  // F042 Wave 3: Fetch thread participant activity once (shared across all cats).
-  let activeParticipants: { catId: CatId; lastMessageAt: number; messageCount: number }[] = [];
-  if (deps.invocationDeps.threadStore) {
-    try {
-      activeParticipants = await deps.invocationDeps.threadStore.getParticipantsWithActivity(threadId);
-    } catch {
-      /* best-effort */
-    }
-  }
   // F042: Fetch thread routingPolicy once (shared across all cats).
   let routingPolicy: ThreadRoutingPolicyV1 | undefined;
   // F073 P4: SOP stage hint from workflow-sop (告示牌 — info only, cats decide actions)
@@ -414,7 +453,7 @@ async function* routeParallelPrepared(
   });
 
   // F229: Concierge interceptor — load duty-cat 岗位 context for concierge threads
-  const conciergeCtx = await prepareConciergeContext(routeThread, userId, deps.invocationDeps.conciergeConfigStore);
+  const conciergeCtx = await prepareConciergeContext(routeThread, deps.invocationDeps.companionSettings);
 
   // F229 KD-23: Pre-fetch search context → per-invocation handle table + prompt context
   let conciergeSearchContextString = '';
@@ -424,13 +463,10 @@ async function* routeParallelPrepared(
       const searchResult = await buildConciergeSearchContext({
         userMessage: message,
         threadId,
-        evidenceStore: deps.evidenceStore,
-        messageSearch: createConciergeMessageSearch({
-          evidenceStore: deps.evidenceStore,
-          threadStore: deps.invocationDeps.threadStore,
-          messageStore: deps.messageStore,
+        messageSearch: deps.conciergeMessageSearch?.({
           userId,
-          ...(currentUserMessageId ? { source: { threadId, messageId: currentUserMessageId } } : {}),
+          threadId,
+          ...(currentUserMessageId ? { sourceMessageId: currentUserMessageId } : {}),
         }),
       });
       conciergeSearchContextString = searchResult.contextString;
@@ -440,99 +476,6 @@ async function* routeParallelPrepared(
     }
   }
 
-  // F260 AC-B8: Entity nudge — scan HUMAN input only.
-  // P1-1 R2 fix: Gate on frustrationAutoIssueEligible (typed user-origin flag).
-  // routeParallel is NOT always human-originated — routeExecution dispatches
-  // connector and callback multi-mention fallback to parallel too.
-  // P1-2 R2 fix: Use shared singletons from entity-nudge-state.ts.
-  const cueOccurredAt = Date.now();
-  const memoryCueOpportunitySeeds = [...(options.memoryCueOpportunitySeeds ?? [])];
-  const memoryCueLegacyFallbacks: Array<{
-    seed: MemoryCueOpportunitySeed;
-    promptContext: string;
-  }> = [];
-  let entityNudgePresentation:
-    | { service: EntityNudgeService; candidates: EntityNudgeCandidateBatch; sourceMessageId: string }
-    | undefined;
-  let entityNudgeCuePresentation:
-    | {
-        service: EntityNudgeService;
-        candidates: EntityNudgeCandidateBatch;
-        sourceMessageId: string;
-        seeds: readonly Extract<MemoryCueOpportunitySeed, { kind: 'subject_seen' }>[];
-      }
-    | undefined;
-  let entityNudgePromptTokenEstimate = 0;
-  let routeOwnedNudgePromptContext = '';
-  let preparedProactiveMemoryNudge: PreparedProactiveMemoryNudge | null = null;
-  if (deps.evidenceStore && options.frustrationAutoIssueEligible !== false) {
-    try {
-      const evidenceDb = (deps.evidenceStore as { getDb?: () => import('better-sqlite3').Database }).getDb?.();
-      if (evidenceDb) {
-        const nudgeService = new EntityNudgeService(evidenceDb, sharedNudgeCooldown(), sharedEventStore(evidenceDb));
-        const nudgeResult = nudgeService.detectCandidates({
-          text: message,
-          threadId,
-          ownerUserId: userId,
-        });
-        const subjectCueSeeds = deps.invocationDeps.memoryCuePromptService
-          ? subjectSeenCueSeeds({
-              result: nudgeResult,
-              sourceMessageId: currentUserMessageId,
-              occurredAt: cueOccurredAt,
-            })
-          : [];
-        memoryCueOpportunitySeeds.push(...subjectCueSeeds);
-        const subjectCueEntityIds = new Set(subjectCueSeeds.map((seed) => seed.payload.entityId));
-        const subjectCueCandidates: EntityNudgeCandidateBatch = {
-          ...nudgeResult,
-          nudges: nudgeResult.nudges.filter((nudge) => nudge.entityId && subjectCueEntityIds.has(nudge.entityId)),
-        };
-        if (currentUserMessageId && subjectCueCandidates.nudges.length > 0) {
-          entityNudgeCuePresentation = {
-            service: nudgeService,
-            candidates: subjectCueCandidates,
-            sourceMessageId: currentUserMessageId,
-            seeds: subjectCueSeeds,
-          };
-        }
-        for (const seed of subjectCueSeeds) {
-          const nudge = nudgeResult.nudges.find(
-            (candidate) =>
-              candidate.entityId === seed.payload.entityId && candidate.matchedAlias === seed.payload.matchedAlias,
-          );
-          if (nudge) {
-            memoryCueLegacyFallbacks.push({
-              seed,
-              promptContext: EntityNudgeService.formatForPrompt({ ...nudgeResult, nudges: [nudge] }),
-            });
-          }
-        }
-        const cueEntityIds = new Set(subjectCueSeeds.map((seed) => seed.payload.entityId));
-        const presentationCandidates: EntityNudgeCandidateBatch = {
-          ...nudgeResult,
-          nudges: nudgeResult.nudges.filter((nudge) => !nudge.entityId || !cueEntityIds.has(nudge.entityId)),
-        };
-        if (currentUserMessageId && presentationCandidates.nudges.length > 0) {
-          entityNudgePresentation = {
-            service: nudgeService,
-            candidates: presentationCandidates,
-            sourceMessageId: currentUserMessageId,
-          };
-          entityNudgePromptTokenEstimate = estimateTokens(EntityNudgeService.formatForPrompt(presentationCandidates));
-        }
-      }
-    } catch (nudgeErr) {
-      log.warn({ err: nudgeErr, threadId }, '[F260] entity nudge hook failed — fail-open, no nudges this invocation');
-    }
-  }
-  if (deps.proactiveMemoryNudgeService && currentUserMessageId && options.frustrationAutoIssueEligible !== false) {
-    preparedProactiveMemoryNudge = await deps.proactiveMemoryNudgeService.prepare({
-      ownerUserId: userId,
-      currentUserMessageId,
-    });
-    routeOwnedNudgePromptContext += preparedProactiveMemoryNudge.context;
-  }
   let humanDispositionFeedbackPromptContext = '';
   if (
     deps.humanDispositionFeedbackContextService &&
@@ -550,27 +493,9 @@ async function* routeParallelPrepared(
       );
     }
   }
-  if (deps.invocationDeps.memoryCuePromptService) {
-    memoryCueOpportunitySeeds.push(
-      ...judgmentSurfaceCueSeeds({
-        sopStageHint,
-        promptTags: options.frustrationAutoIssueEligible !== false ? promptTags : undefined,
-        occurredAt: cueOccurredAt,
-      }),
-      ...operationalKnowledgeCueSeeds({
-        message,
-        sourceMessageId: currentUserMessageId,
-        ownerOriginEligible: options.frustrationAutoIssueEligible !== false,
-        sopStageHint,
-        occurredAt: cueOccurredAt,
-      }),
-    );
-  }
-  const routeLevelNudgePromptContext = routeOwnedNudgePromptContext + humanDispositionFeedbackPromptContext;
 
   // F148 OQ-2: briefing→invocation link per cat (must be before Promise.all — TDZ fix)
   const catBriefingMessageId = new Map<string, string>();
-  const pushRecallPresentationsByCat = new Map<string, PushRecallPresentation[]>();
   const catOutputMessageId = new Map<string, string>();
   // F148 OQ-2: Collect tool names and coverage maps per cat for context eval
   const catToolNames = new Map<string, string[]>();
@@ -603,12 +528,6 @@ async function* routeParallelPrepared(
       // lose identity/家规 entirely (云端 Codex P1-cloud-1, 2026-05-16).
       // mcpAvailable still gates the per-message HTTP callback fallback.
       const mcpAvailable = (catConfig?.mcpSupport ?? false) && !!mcpServerPath;
-      // F129: Load active pack blocks (best-effort)
-      let packBlocks: import('@cat-cafe/shared').CompiledPackBlocks | null = null;
-      if (deps.packStore) {
-        const { getActivePackBlocks } = await import('../../../../packs/getActivePackBlocks.js');
-        packBlocks = await getActivePackBlocks(deps.packStore);
-      }
       let service: AgentService;
       try {
         if (servicePreparationErrors.has(catId)) throw servicePreparationErrors.get(catId);
@@ -661,9 +580,7 @@ async function* routeParallelPrepared(
       const hasNativeL0 = service.injectsL0Natively?.() ?? false;
       // Staging is injected in invoke-single-cat independently of staticIdentity
       // (Cloud R2 P1 #2237 L1099). See route-serial.ts for the architecture rationale.
-      const staticIdentity = hasNativeL0
-        ? buildStaticIdentityPackOnly(catId, { packBlocks })
-        : buildStaticIdentity(catId, { mcpAvailable, packBlocks });
+      const staticIdentity = hasNativeL0 ? '' : buildStaticIdentity(catId, { mcpAvailable });
       // F041: inject HTTP callback only when MCP is NOT actually available (fallback)
       const mcpInstructions = needsMcpInjection(mcpAvailable, catConfig?.clientId)
         ? buildMcpCallbackInstructions({
@@ -673,34 +590,6 @@ async function* routeParallelPrepared(
         : '';
       // Signal articles are retrieved through explicit signal tools, not ordinary delivery.
 
-      // F163 AC-A3: always_on constitutional docs injection (fail-open, flag-gated)
-      // shadow: query but do NOT inject into prompt (record-only for experiment diff)
-      // on: query AND inject into prompt
-      // off: skip entirely
-      let alwaysOnDocs: readonly { anchor: string; title: string; summary: string }[] | undefined;
-      let alwaysOnInjectionMode: 'off' | 'shadow' | 'on' = 'off';
-      if (deps.evidenceStore) {
-        try {
-          const { freezeFlags } = await import('../../../../../domains/memory/f163-types.js');
-          const f163Flags = freezeFlags();
-          alwaysOnInjectionMode = f163Flags.alwaysOnInjection;
-          if (alwaysOnInjectionMode !== 'off') {
-            const evStore = deps.evidenceStore as {
-              queryAlwaysOn?: () => Array<{ anchor: string; title: string; summary: string }>;
-            };
-            if (typeof evStore.queryAlwaysOn === 'function') {
-              const docs = evStore.queryAlwaysOn();
-              if (docs.length > 0) alwaysOnDocs = docs;
-            }
-          }
-        } catch {
-          /* fail-open: always_on lookup failure does not block invocation */
-        }
-      }
-
-      const personMemoryProposalStatusContext = deps.personMemoryProposalStatusContextResolver
-        ? await deps.personMemoryProposalStatusContextResolver.resolve(userId, threadId, message)
-        : '';
       const invocationContext = [
         buildInvocationContext({
           catId,
@@ -709,16 +598,13 @@ async function* routeParallelPrepared(
           mcpAvailable,
           nativeL0Injected: hasNativeL0,
           ...(promptTags && promptTags.length > 0 ? { promptTags } : {}),
-          ...(activeParticipants.length > 0 ? { activeParticipants } : {}),
           ...(routingPolicy ? { routingPolicy } : {}),
           ...(sopStageHint ? { sopStageHint } : {}),
           ...(voiceMode ? { voiceMode } : {}),
           ...(bootcampState ? { bootcampState, threadId, bootcampMemberCount } : {}),
-          ...(alwaysOnDocs && alwaysOnInjectionMode === 'on' ? { alwaysOnDocs } : {}),
           ...guideContextForCat(guideCtx, catId, targetCatIds, threadId),
           ...catConciergeContext,
         }),
-        personMemoryProposalStatusContext,
       ]
         .filter(Boolean)
         .join('\n\n');
@@ -765,11 +651,13 @@ async function* routeParallelPrepared(
         incrementalMode &&
         Boolean(deps.invocationDeps.contextEpochOwner) &&
         catConfig?.provider !== 'openai-chatgpt-pro';
+      let continuityOptionalTokenBudget: number | undefined;
       const rebuildSessionBootstrap =
         !isParReborn && bootstrapSessionChainStore && bootstrapTranscriptReader
           ? async (contextProjection?: Parameters<typeof buildSessionBootstrap>[0]['contextProjection']) => {
               const bootstrapDepth = sessionPolicySnapshot.config.handoff?.bootstrapDepth;
-              return buildSessionBootstrap(
+              continuityOptionalTokenBudget = undefined;
+              const bootstrap = await buildSessionBootstrap(
                 {
                   sessionChainStore: bootstrapSessionChainStore,
                   transcriptReader: bootstrapTranscriptReader,
@@ -782,6 +670,8 @@ async function* routeParallelPrepared(
                 catId,
                 threadId,
               );
+              continuityOptionalTokenBudget = bootstrap?.optionalContextTokenBudget;
+              return bootstrap;
             }
           : undefined;
       if (rebuildSessionBootstrap && !defersProjection) {
@@ -789,12 +679,6 @@ async function* routeParallelPrepared(
           const bootstrap = await rebuildSessionBootstrap();
           if (bootstrap) {
             bootstrapCtx = bootstrap.text;
-            if (bootstrap.pushRecallPresentations?.length) {
-              pushRecallPresentationsByCat.set(catId, [
-                ...(pushRecallPresentationsByCat.get(catId) ?? []),
-                ...bootstrap.pushRecallPresentations,
-              ]);
-            }
           }
         } catch {
           // Best-effort: bootstrap failure doesn't block invocation
@@ -811,25 +695,21 @@ async function* routeParallelPrepared(
       let exactPromptMessageIds: string[] = [];
       const pendingContextProjectionMessages = createIdempotentPendingProjectionQueue<AgentMessage>();
       let briefingProjectionMessage: AgentMessage | undefined;
-      let pendingBriefingInput: AppendMessageInput | undefined;
+      let pendingBriefingInput: (() => AppendMessageInput) | undefined;
+      let contextWindowSupplement: import('./context-transport.js').ContextWindowSupplement | undefined;
       let bootstrapPresentationCounts: PresentationCounts | undefined;
-      let proactiveMemoryNudgeFinalized = false;
       const appendRoutePromptAdditions = (basePrompt: string): string => {
         let projectedPrompt = basePrompt;
         if (conciergeSearchContextForCat) projectedPrompt = `${projectedPrompt}\n${conciergeSearchContextForCat}`;
-        if (routeLevelNudgePromptContext) {
-          projectedPrompt = `${projectedPrompt}\n${routeLevelNudgePromptContext}`;
-          if (preparedProactiveMemoryNudge && !proactiveMemoryNudgeFinalized) {
-            deps.proactiveMemoryNudgeService?.finalize(preparedProactiveMemoryNudge);
-            proactiveMemoryNudgeFinalized = true;
-          }
+        if (humanDispositionFeedbackPromptContext) {
+          projectedPrompt = `${projectedPrompt}\n${humanDispositionFeedbackPromptContext}`;
         }
         return projectedPrompt;
       };
       const materializeFinalGenerationBriefing = async (): Promise<void> => {
         if (!pendingBriefingInput || briefingProjectionMessage) return;
         try {
-          const stored = await deps.messageStore.append(pendingBriefingInput);
+          const stored = await deps.messageStore.append(pendingBriefingInput());
           catBriefingMessageId.set(catId, stored.id);
           briefingProjectionMessage = {
             type: 'system_info' as AgentMessageType,
@@ -862,15 +742,13 @@ async function* routeParallelPrepared(
           ) + (rebuildSessionBootstrap ? MAX_SESSION_BOOTSTRAP_TOKENS : estimateTokens(bootstrapCtx));
         const parIncMessageTokens = estimateTokens([message, conciergeSearchContextForCat].filter(Boolean).join('\n'));
         // P1 R7 fix: use shared budget helper (parallel incremental path)
-        const parIncNudgeTokens =
-          (routeLevelNudgePromptContext ? estimateTokens(routeLevelNudgePromptContext) : 0) +
-          entityNudgePromptTokenEstimate;
+        const parIncAdditionTokens = estimateTokens(humanDispositionFeedbackPromptContext);
         const parEffectiveContextBudget = computeContextBudget({
           inputCeilingTokens,
           historyTokenCeiling: deriveHistoryContextTokenCeiling(inputCeilingTokens),
           systemPartsTokens: parIncSystemTokens,
           promptTokens: parIncMessageTokens,
-          nudgeTokens: parIncNudgeTokens,
+          additionTokens: parIncAdditionTokens,
         });
 
         const parCatModePrompt = modeSystemPromptByCat?.[catId as string] ?? modeSystemPrompt;
@@ -889,12 +767,6 @@ async function* routeParallelPrepared(
               const bootstrap = await rebuildSessionBootstrap(contextProjection);
               bootstrapCtx = bootstrap?.text ?? '';
               bootstrapPresentationCounts = bootstrap?.presentationCounts;
-              if (bootstrap?.pushRecallPresentations?.length) {
-                pushRecallPresentationsByCat.set(catId, [
-                  ...(pushRecallPresentationsByCat.get(catId) ?? []),
-                  ...bootstrap.pushRecallPresentations,
-                ]);
-              }
             } catch {
               bootstrapCtx = '';
               bootstrapPresentationCounts = undefined;
@@ -912,6 +784,9 @@ async function* routeParallelPrepared(
               canonicalFeatureId: sopStageHint?.featureId,
               threadTitle: routeThread?.title ?? undefined,
               projectPath: routeThread?.projectPath,
+              exactA2ATriggerMessageId: options.a2aTriggerMessageId,
+              invocationInputMessageIds: options.persistedPromptMessageIds,
+              nowMs: Date.now(),
               cursorOverlay: options.cursorBoundaries?.get(catId as string),
               ...(options.resolvePendingWakeMessageIds
                 ? {
@@ -920,25 +795,23 @@ async function* routeParallelPrepared(
                 : {}),
               ...(currentUserMessageId ? { sameUserWaveTriggerMessageId: currentUserMessageId } : {}),
               ...(contextProjection ? { contextProjection } : {}),
+              ...(epochInput?.replaySealedHistory && !isParReborn ? { replaySealedHistory: true } : {}),
             },
           );
           boundaryByCat.set(catId, inc.boundaryId);
+          contextWindowSupplement = inc.contextWindowSupplement;
           incrementallyExposedMessageIds = inc.exposedMessageIds;
-          if (inc.pushRecallPresentations?.length) {
-            pushRecallPresentationsByCat.set(catId, [
-              ...(pushRecallPresentationsByCat.get(catId) ?? []),
-              ...inc.pushRecallPresentations,
-            ]);
-          }
 
-          // F254 Phase A (AC-A3 seed): Initialize seenCursor from delivery boundary.
-          if (inc.boundaryId && deps.deliveryCursorStore) {
+          const seenBoundary = inc.boundaryId;
+          const acknowledgeSeenCursor = async () => {
+            if (!seenBoundary || !deps.deliveryCursorStore) return;
             try {
-              await deps.deliveryCursorStore.ackSeenCursor(userId, catId, threadId, inc.boundaryId);
+              await deps.deliveryCursorStore.ackSeenCursor(userId, catId, threadId, seenBoundary);
             } catch (err) {
               log.warn({ catId: catId as string, err }, '[F254] seenCursor seed failed');
             }
-          }
+          };
+          if (!epochInput?.deferSeenUntilPromptExposure) await acknowledgeSeenCursor();
 
           if (inc.degradation) {
             pendingContextProjectionMessages.enqueue(`degradation:${inc.degradation}`, {
@@ -961,10 +834,14 @@ async function* routeParallelPrepared(
                   ),
                 }
               : undefined;
-            pendingBriefingInput = buildBriefingMessage(inc.coverageMap, threadId, {
-              ...inc.briefingContext,
-              ...(contextSurfaceProjection ? { contextSurfaceProjection } : {}),
-            });
+            const briefingCoverage = inc.coverageMap;
+            pendingBriefingInput = () =>
+              buildBriefingMessage(briefingCoverage, threadId, {
+                ...inc.briefingContext,
+                receiverCatId: catId,
+                receiverDisplayName: catConfig?.displayName,
+                ...(contextSurfaceProjection ? { contextSurfaceProjection } : {}),
+              });
           } else {
             pendingBriefingInput = undefined;
           }
@@ -1007,6 +884,7 @@ async function* routeParallelPrepared(
             prompt: projectedPrompt,
             ...(rebuildContextPrompt ? { rebuildContextPrompt } : {}),
             promptMessageIds: exactPromptMessageIds,
+            ...(epochInput?.deferSeenUntilPromptExposure ? { acknowledgeSeenCursor } : {}),
             ...(inc.surfaceProjection ? { deltaSize: inc.surfaceProjection.deltaSize } : {}),
           };
         };
@@ -1034,15 +912,13 @@ async function* routeParallelPrepared(
             ) + (rebuildSessionBootstrap ? MAX_SESSION_BOOTSTRAP_TOKENS : estimateTokens(bootstrapCtx));
           const parPromptTokens = estimateTokens([message, conciergeSearchContextForCat].filter(Boolean).join('\n'));
           // P1 R7 fix: use shared budget helper (parallel legacy path)
-          const parLegacyNudgeTokens =
-            (routeLevelNudgePromptContext ? estimateTokens(routeLevelNudgePromptContext) : 0) +
-            entityNudgePromptTokenEstimate;
+          const parLegacyAdditionTokens = estimateTokens(humanDispositionFeedbackPromptContext);
           const budgetForContext = computeContextBudget({
             inputCeilingTokens,
             historyTokenCeiling: deriveHistoryContextTokenCeiling(inputCeilingTokens),
             systemPartsTokens: parSystemTokens,
             promptTokens: parPromptTokens,
-            nudgeTokens: parLegacyNudgeTokens,
+            additionTokens: parLegacyAdditionTokens,
           });
           const { contextText, messageCount } = assembleContext(history, {
             maxTotalTokens: budgetForContext,
@@ -1085,12 +961,6 @@ async function* routeParallelPrepared(
                 );
               } else {
                 bootstrapCtx = refreshed.text;
-                if (refreshed.pushRecallPresentations?.length) {
-                  pushRecallPresentationsByCat.set(catId, [
-                    ...(pushRecallPresentationsByCat.get(catId) ?? []),
-                    ...refreshed.pushRecallPresentations,
-                  ]);
-                }
               }
               return rebuildPromptWithBootstrap
                 ? appendRoutePromptAdditions(rebuildPromptWithBootstrap(bootstrapCtx))
@@ -1118,7 +988,7 @@ async function* routeParallelPrepared(
 
       // F-parallel-cancel: each concurrent cat listens to ITS OWN slot signal, not the
       // shared primaryController.signal — canceling one cat must not abort its siblings.
-      const catSignal = signalForCat?.(catId) ?? signal;
+      const catSignal = executionControls.get(catId)?.signal;
       // F-parallel-cancel (cloud P2): skip invoke for a cat already cancelled BEFORE this route
       // started it (tombstone aborted signal — e.g. user clicked Stop on this cat pre-invoke).
       // Otherwise invokeSingleCat turns the aborted iterator into error+done, broadcasting /
@@ -1131,6 +1001,7 @@ async function* routeParallelPrepared(
       const remoteCancellation = createRemoteCancellationObserver();
       catRemoteCancellation.set(catId, remoteCancellation);
       const invocationStream = invokeSingleCat(deps.invocationDeps, {
+        toolEventLog: deps.toolEventLog,
         executionBinding: executionBindings.get(catId),
         ...(options.routingAdmission ? { routingAdmission: options.routingAdmission } : {}),
         ...(options.routeIntent ? { routeIntent: options.routeIntent } : {}),
@@ -1142,18 +1013,21 @@ async function* routeParallelPrepared(
         sessionPolicySnapshot,
         prompt,
         ...(contextPromptFactory ? { contextPromptFactory } : {}),
+        ...(rebuildSessionBootstrap ? { continuityOptionalTokenBudget: () => continuityOptionalTokenBudget } : {}),
+        contextWindowSupplement: () => contextWindowSupplement,
         ...(rebuildPromptAfterSessionSeal ? { rebuildPromptAfterSessionSeal } : {}),
         ...(rebuildContextPrompt ? { rebuildContextPrompt } : {}),
         userId,
         ownerAuthProvenance,
         threadId,
         invocationOrigin: resolveInvocationOrigin(options.humanDispositionInvocationOrigin),
-        contextSourceIngress:
-          options.contextSourceIngress ??
-          (options.humanDispositionInvocationOrigin === 'direct_owner' && options.currentUserMessageId
-            ? { kind: 'owner', sourceMessageId: options.currentUserMessageId }
+        ownerInput:
+          options.ownerInput ??
+          (options.humanDispositionInvocationOrigin === 'direct_owner' && isRoutingOwnerAttempt(options)
+            ? 'interactive'
             : undefined),
         routeTopology: 'parallel',
+        routeGroupId: options.parentInvocationId ?? parallelBatchId,
         ...(targetContentBlocks ? { contentBlocks: targetContentBlocks } : {}),
         ...(targetUploadDir ? { uploadDir: targetUploadDir } : {}),
         ...(catSignal ? { signal: catSignal } : {}),
@@ -1177,11 +1051,6 @@ async function* routeParallelPrepared(
         ...(options.requiresExactCloudDispatchProvenance ? { requiresExactCloudDispatchProvenance: true } : {}),
         ...(options.a2aTriggerMessageId ? { a2aTriggerMessageId: options.a2aTriggerMessageId } : {}),
         continuityCapsule,
-        ...(memoryCueOpportunitySeeds.length > 0 ? { memoryCueOpportunitySeeds } : {}),
-        ...(entityNudgePresentation ? { entityNudgePresentation } : {}),
-        ...(entityNudgeCuePresentation ? { entityNudgeCuePresentation } : {}),
-        ...(options.asrPersonMemoryScenes?.length ? { asrPersonMemoryScenes: options.asrPersonMemoryScenes } : {}),
-        ...(memoryCueLegacyFallbacks.length > 0 ? { memoryCueLegacyFallbacks } : {}),
         ...(options.toolExecutionPolicy ? { toolExecutionPolicy: options.toolExecutionPolicy } : {}),
         executionKind: turnExecutionKind,
         ...(options.beforeOutputCommit ? { outputFenced: true } : {}),
@@ -1191,7 +1060,12 @@ async function* routeParallelPrepared(
         promptMessageIds: exactPromptMessageIds,
         ...(options.onPromptMessagesExposed ? { onPromptMessagesExposed: options.onPromptMessagesExposed } : {}),
         ...(options.onLifecycleInvocationStarted
-          ? { onLifecycleInvocationStarted: options.onLifecycleInvocationStarted }
+          ? {
+              // Claimed before R exists, so no stop can find it admitted and unclaimed.
+              onLifecycleInvocationStarted: routeResponseProducers.claimingAdmission(
+                options.onLifecycleInvocationStarted,
+              ),
+            }
           : {}),
         ...(options.onAgentClientActiveRunReady
           ? { onAgentClientActiveRunReady: options.onAgentClientActiveRunReady }
@@ -1242,6 +1116,7 @@ async function* routeParallelPrepared(
   const catActivityUpdated = new Set<string>();
   // F22 R2 P1-1: Capture own invocationId per cat from stream
   const catInvocationId = new Map<string, string>();
+  const observedInvocations: Array<{ catId: string; invocationId: string }> = [];
   const catLifecycleResponse = new Map<string, { messageId: string; priorFrontierMessageId: string | null }>();
   const turnExecutionProjectionByInvocation = new Map<string, TurnExecutionMessageProjection>();
   const projectLiveTurnExecution = (event: AgentMessage, invocationId: string | undefined): AgentMessage => {
@@ -1256,11 +1131,11 @@ async function* routeParallelPrepared(
       },
     };
   };
-  const completedCatInvocationIds: Array<[string, string]> = [];
   const catOutputTransforms = new Map<string, ReturnType<typeof createRoutingMessageTransform>>();
   const catOutputProjections = new Map<string, RoutingMessageOutputProjection>();
   let completedCount = 0;
   let yieldedFinalDone = false;
+  const unconfirmedProviderCats = new Set<string>();
   // F153: Accumulate total tokens across all parallel streams for route aggregate
   let routeTotalTokens = 0;
 
@@ -1303,8 +1178,19 @@ async function* routeParallelPrepared(
       log.error({ streamIndex: idx, catId: targetCats[idx], err }, 'Parallel stream error (post-recovery)');
     },
     {
-      ...(signal ? { signal } : {}),
-      ...(signalForCat ? { signalForIndex: (index: number) => signalForCat(requireTargetCat(targetCats, index)) } : {}),
+      // Adapter-owned cancellation must finish the real child iterator. Legacy
+      // streams retain the existing abort shortcut, scoped to each child.
+      signalForIndex: (index: number) => {
+        const catId = requireTargetCat(targetCats, index);
+        if (pinnedServices.get(catId)?.cancellationMode === 'drain') return undefined;
+        return executionControls.get(catId)?.signal;
+      },
+      ownedControllerForIndex: (index: number) => {
+        const catId = requireTargetCat(targetCats, index);
+        return pinnedServices.get(catId)?.cancellationMode === 'drain'
+          ? executionControls.get(catId)?.controller
+          : undefined;
+      },
       valueForAbort: (index: number): AgentMessage => ({
         type: 'done',
         catId: requireTargetCat(targetCats, index),
@@ -1313,6 +1199,11 @@ async function* routeParallelPrepared(
     },
   );
   for await (const msg of mergedStreams) {
+    if (msg.providerTeardown === 'unconfirmed') {
+      unconfirmedProviderCats.add(msg.catId);
+      yield msg;
+      continue;
+    }
     const transform = msg.catId ? getOutputTransform(msg.catId) : undefined;
     if (msg.type === 'done' && msg.catId && msg.metadata) {
       catMeta.set(msg.catId, mergeMessageMetadataSnapshots(catMeta.get(msg.catId), msg.metadata));
@@ -1438,7 +1329,7 @@ async function* routeParallelPrepared(
       if (
         effectiveMsg.type === 'error' &&
         effectiveMsg.catId &&
-        (signalForCat?.(effectiveMsg.catId) ?? signal)?.aborted
+        executionControls.get(effectiveMsg.catId)?.signal.aborted
       ) {
         continue;
       }
@@ -1447,7 +1338,7 @@ async function* routeParallelPrepared(
         // #267: errors before abort are real provider failures; errors after abort are cleanup
         // F-parallel-cancel: judge abort with THIS cat's own signal, not the shared one —
         // else canceling one concurrent cat mislabels a sibling's real error as cleanup.
-        if (!(signalForCat?.(effectiveMsg.catId) ?? signal)?.aborted) catHadProviderError.add(effectiveMsg.catId);
+        if (!executionControls.get(effectiveMsg.catId)?.signal.aborted) catHadProviderError.add(effectiveMsg.catId);
         if (effectiveMsg.error) {
           const prev = catErrorText.get(effectiveMsg.catId) ?? '';
           catErrorText.set(effectiveMsg.catId, `${prev}${prev ? '\n' : ''}${effectiveMsg.error}`);
@@ -1520,7 +1411,9 @@ async function* routeParallelPrepared(
         // 砚砚 cloud-3 P1: propagate toolUseId into summary (as _toolUseId) so
         // updateSummary can do exact match when provider emits it on tool_result.
         // Falls back to FIFO toolName+catId match when toolUseId absent.
-        const baseSummary = (msg.toolInput ?? {}) as Record<string, unknown>;
+        const baseSummary = isRecallLookupTool(normalizedToolName)
+          ? recallToolInputSummary(normalizedToolName, msg.toolInput)
+          : (msg.toolInput ?? {});
         const summary: Record<string, unknown> = msg.toolUseId
           ? { ...baseSummary, _toolUseId: msg.toolUseId }
           : baseSummary;
@@ -1596,47 +1489,32 @@ async function* routeParallelPrepared(
             }
           }
         }
-        // F200 HW-4 根因①: per-cat pending FIFO. Nameless result-side
-        // (Claude/Opus parallel) → FIFO fallback (mirrors route-serial.ts:197-227
-        // pure-FIFO branch). Resolved name → splice its FIFO entry so a later
-        // nameless result can't mis-pair (砚砚 R1 review: queue-drift guard).
-        {
-          const resultMsg2 = effectiveMsg as { catId?: string; toolUseId?: string };
-          const cq = resultMsg2.catId ? pendingToolResultsByCat.get(resultMsg2.catId) : undefined;
-          if (toolNameCandidate) {
-            if (cq) {
-              // 砚砚 HW-4 R1-2: exact result → splice its OWN entry by
-              // toolUseId when present (precise); else first same-name.
-              // Prevents same-name drift (search→graph→search).
-              let si = -1;
-              if (resultMsg2.toolUseId) {
-                si = cq.findIndex((e) => e.toolUseId === resultMsg2.toolUseId);
-              }
-              if (si < 0) {
-                const nn = normalizeMcpToolName(toolNameCandidate);
-                si = cq.findIndex((e) => e.toolName === nn);
-              }
-              if (si >= 0) cq.splice(si, 1);
-            }
-          } else if (cq && cq.length > 0) {
-            toolNameCandidate = cq.shift()!.toolName;
-          }
+        const pending = pendingToolResultsByCat.get(effectiveMsg.catId);
+        if (pending?.length) {
+          // Native IDs take precedence, including on nameless out-of-order results.
+          const index = effectiveMsg.toolUseId
+            ? pending.findIndex((call) => call.toolUseId === effectiveMsg.toolUseId)
+            : toolNameCandidate
+              ? pending.findIndex((call) => call.toolName === normalizeMcpToolName(toolNameCandidate))
+              : 0;
+          if (index >= 0) toolNameCandidate ??= pending[index]!.toolName;
+          if (index >= 0) pending.splice(index, 1);
         }
         if (toolNameCandidate) {
           const normalizedName = normalizeMcpToolName(toolNameCandidate);
-          const resultSummary = deriveResultSummary(normalizedName, msg.content);
+          const resultSummary = deriveToolEventResultSummary(normalizedName, effectiveMsg);
           if (Object.keys(resultSummary).length > 0) {
-            // 砚砚 六审 P1-B: scope updateSummary match to specific cat (parallel
-            // route runs multiple cats concurrently; same tool name can collide).
-            // 砚砚 cloud-3 P1: also pass toolUseId for exact match when available;
-            // otherwise FIFO toolName+catId match handles same-name parallel calls.
-            const resultMsg = effectiveMsg as { catId?: string; toolUseId?: string };
-            const matcher: { toolUseId?: string; toolName?: string; catId?: string } = resultMsg.toolUseId
-              ? { toolUseId: resultMsg.toolUseId }
-              : resultMsg.catId
-                ? { toolName: normalizedName, catId: resultMsg.catId }
-                : { toolName: normalizedName };
-            deps.toolEventLog.updateSummary(threadId, matcher, resultSummary).catch(() => {});
+            deps.toolEventLog
+              .updateSummary(
+                threadId,
+                {
+                  catId: effectiveMsg.catId,
+                  invocationId: effectiveMsg.invocationId ?? catInvocationId.get(effectiveMsg.catId),
+                  ...(effectiveMsg.toolUseId ? { toolUseId: effectiveMsg.toolUseId } : { toolName: normalizedName }),
+                },
+                resultSummary,
+              )
+              .catch(() => {});
           }
         }
       }
@@ -1671,7 +1549,7 @@ async function* routeParallelPrepared(
               catId: effectiveMsg.catId as CatId,
               content: curText,
               ...(catMeta.get(effectiveMsg.catId) ? { metadata: catMeta.get(effectiveMsg.catId) } : {}),
-              extra: outputLayoutExtra(catOutputProjections.get(effectiveMsg.catId), curText),
+              ...draftOutputFields(catOutputProjections.get(effectiveMsg.catId), curText),
               ...(curTools && curToolLen > 0 ? { toolEvents: curTools } : {}),
               ...(curThinking && curThinking.length > 0 ? { thinking: renderThinkingChunks(curThinking) } : {}),
               updatedAt: now,
@@ -1698,7 +1576,7 @@ async function* routeParallelPrepared(
                 catId: effectiveMsg.catId as CatId,
                 content: curText,
                 ...(catMeta.get(effectiveMsg.catId) ? { metadata: catMeta.get(effectiveMsg.catId) } : {}),
-                extra: outputLayoutExtra(catOutputProjections.get(effectiveMsg.catId), curText),
+                ...draftOutputFields(catOutputProjections.get(effectiveMsg.catId), curText),
                 ...(curTools && curToolLen > 0 ? { toolEvents: curTools } : {}),
                 ...(curThinkingTool && curThinkingTool.length > 0
                   ? { thinking: renderThinkingChunks(curThinkingTool) }
@@ -1760,11 +1638,21 @@ async function* routeParallelPrepared(
       // blocks must be persisted even when the cat emits no text (cloud Codex P1).
       const ownInvId = catInvocationId.get(msg.catId);
       let turnStoredMessageId: string | undefined;
-      if (ownInvId) completedCatInvocationIds.push([msg.catId, ownInvId]);
+      if (ownInvId) {
+        observedInvocations.push({ catId: msg.catId, invocationId: ownInvId });
+        recordStoppedRecallCalls(
+          deps.toolEventLog,
+          threadId,
+          ownInvId,
+          msg.catId,
+          pendingToolResultsByCat.get(msg.catId) ?? [],
+          executionControls.get(msg.catId)?.signal,
+        );
+      }
       // Forget the completed cat's turn: a late event for it must not upsert its draft again after R's
       // commit deleted it. Drafts no longer expire (F117 KD-23), so a recreated one would leak.
       catInvocationId.delete(msg.catId);
-      const bufferedBlocks = getRichBlockBuffer().consume(threadId, msg.catId, ownInvId);
+      const bufferedBlocks = await getRichBlockBuffer().consume(threadId, msg.catId, ownInvId);
       // #573 parallel variant: socket broadcasts in messages.ts use the OUTER
       // parentInvocationId for live bubble identity. Persist formal messages with
       // the same id; otherwise IDB/live bubbles use parent id while hydration uses
@@ -1798,7 +1686,7 @@ async function* routeParallelPrepared(
         await requireTurnOutputAllowed(fencedTurnStore, ownInvId);
       }
       const lifecycleAdmission = catLifecycleResponse.get(msg.catId);
-      const completedSignal = signalForCat?.(msg.catId as CatId) ?? signal;
+      const completedSignal = executionControls.get(msg.catId as CatId)?.signal;
       // F117 KD-22: a member stopped by its output timeout failed, like a provider failure. Its own
       // error after the stop was dropped above, so its failure text and diagnostics come from what
       // its timer kept before stopping it.
@@ -1825,6 +1713,7 @@ async function* routeParallelPrepared(
         aborted: completedSignal?.aborted === true,
         abortReason: completedSignal?.reason,
         failed: catHadProviderError.has(msg.catId) || (typeof msg.errorCode === 'string' && msg.errorCode.length > 0),
+        providerOutcome: msg.providerOutcome,
         errorCode: msg.errorCode,
         outputCommitRejected: !actionOutputCommitAllowed,
       });
@@ -1858,25 +1747,6 @@ async function* routeParallelPrepared(
         ? appendRemoteCancellationNotice(providerFailureText ?? '')
         : lifecycleResponse && providerFailureText
           ? providerFailureText
-          : undefined;
-      const completedDotReturnCommit =
-        lifecycleResponse?.status === 'completed' && ownInvId && !collectiveBoundTurn && deps.dotReplyTarget
-          ? (message: AppendMessageInput) =>
-              commitCompletedRouteResponse(deps, {
-                responseMessageId: lifecycleResponse.messageId,
-                invocationId: ownInvId,
-                terminal: { status: 'completed', completedAt: lifecycleResponse.completedAt },
-                message,
-                targetCats: [],
-                allowDotReturn: true,
-                triggerMessageId,
-                admitWake: options.commitCompletedA2AWake,
-                userId,
-                ownerAuthProvenance,
-                threadId,
-                callerCatId: msg.catId as CatId,
-                ...(options.parentInvocationId ? { parentInvocationId: options.parentInvocationId } : {}),
-              })
           : undefined;
       const failedA2AReportCommit =
         lifecycleResponse?.status === 'failed' &&
@@ -1938,9 +1808,16 @@ async function* routeParallelPrepared(
       } else if (text) {
         catProducedOutput = true;
         const meta = catMeta.get(msg.catId);
-        const sanitized = sanitizeInjectedContent(text);
-        // F22: Extract cc_rich blocks from text + merge with buffered
-        let { cleanText: storedContent, blocks: textBlocks } = extractRichFromText(sanitized);
+        const preparedText = prepareResponseText(
+          text,
+          catOutputProjections.get(msg.catId),
+          Boolean(
+            'conciergeConfig' in conciergeCtx &&
+              conciergeContextForCat(conciergeCtx, msg.catId as string)?.conciergeConfig,
+          ),
+        );
+        const authoredContent = preparedText.authoredContent;
+        const { content: persistedContent, blocks: textBlocks, conciergeActionSourceContent } = preparedText;
         let allRichBlocks = [...bufferedBlocks, ...textBlocks, ...(catStreamRichBlocks.get(msg.catId) ?? [])];
         // F34-b: synthesize text-only audio blocks (voice messages)
         // F111: skip synthesis in voiceMode — frontend streams via /api/tts/stream
@@ -1955,18 +1832,6 @@ async function* routeParallelPrepared(
           }
         }
         const catTools = catToolEvents.get(msg.catId);
-        const conciergeActionSourceContent =
-          'conciergeConfig' in conciergeCtx &&
-          conciergeContextForCat(conciergeCtx, msg.catId as string)?.conciergeConfig &&
-          storedContent
-            ? storedContent
-            : undefined;
-        if (conciergeActionSourceContent) {
-          storedContent = stripTriagePlanMarkers(storedContent);
-        }
-        const persistedContent = conciergeActionSourceContent
-          ? projectConciergeStoredContent(storedContent)
-          : storedContent;
         persistedDoneContent = persistedContent;
         // F167 L2 AC-A5: parallel mode has no routing semantics, so persist mentions=[]
         // to keep parallel @ mentions out of MessageStore.getMentionsFor() / pending-mentions flow.
@@ -1974,7 +1839,7 @@ async function* routeParallelPrepared(
 
         // F079 Phase 2: Vote interception for parallel routing.
         // @all / multi-cat requests route here, so [VOTE:xxx] must be handled too.
-        const votedOption = extractVoteFromText(storedContent);
+        const votedOption = extractVoteFromText(authoredContent);
         if (votedOption && deps.invocationDeps.threadStore) {
           try {
             const voteState = await deps.invocationDeps.threadStore.getVotingState(threadId);
@@ -2119,7 +1984,7 @@ async function* routeParallelPrepared(
           const streamMessageInput: AppendMessageInput = {
             from: { kind: 'agent', catId: msg.catId as CatId },
             userId,
-            content: terminalFailureContent ? `${storedContent}\n\n${terminalFailureContent}` : storedContent,
+            content: terminalFailureContent ? `${persistedContent}\n\n${terminalFailureContent}` : persistedContent,
             mentions: [],
             origin: 'stream',
             timestamp: invocationStartedAt,
@@ -2155,7 +2020,7 @@ async function* routeParallelPrepared(
               ...(msg.tracing ? { tracing: msg.tracing } : {}),
             },
           };
-          const terminalCommit = completedDotReturnCommit ?? failedA2AReportCommit;
+          const terminalCommit = failedA2AReportCommit;
           let storedMsg = null;
           if (deps.freshnessOutputCommitCoordinator && ownInvId) {
             outputCommitDecision = await deps.freshnessOutputCommitCoordinator.commit({
@@ -2190,20 +2055,6 @@ async function* routeParallelPrepared(
             storedMsg = await deps.messageStore.append(streamMessageInput);
           }
 
-          if (
-            storedMsg &&
-            ownInvId &&
-            actionOutputCommitAllowed &&
-            lifecycleTerminalStatus === 'completed' &&
-            deps.messageSearchAnswerService
-          ) {
-            try {
-              storedMsg = await deps.messageSearchAnswerService.publishResponse(storedMsg, ownInvId);
-              allRichBlocks = [...(storedMsg.extra?.rich?.blocks ?? allRichBlocks)];
-            } catch {
-              log.warn({ threadId, messageId: storedMsg.id }, 'Search answer binding pending on committed response');
-            }
-          }
           turnStoredMessageId = storedMsg?.id;
 
           const triagePlanStore = deps.invocationDeps.conciergeTriagePlanStore;
@@ -2320,8 +2171,7 @@ async function* routeParallelPrepared(
             };
             const answerBearingNoText =
               hasRichBlocks || Boolean(thinking && renderThinkingChunks(thinking).trim().length > 0);
-            const terminalCommit =
-              (answerBearingNoText ? completedDotReturnCommit : undefined) ?? failedA2AReportCommit;
+            const terminalCommit = failedA2AReportCommit;
             let storedNoText = null;
             let noTextOutputCommitDecision: OutputCommitDecision | undefined;
             if (answerBearingNoText && deps.freshnessOutputCommitCoordinator && ownInvId) {
@@ -2358,25 +2208,6 @@ async function* routeParallelPrepared(
               // Reviewed read-only tool-only audit remains non-routable and does not become
               // a normal answer. Unknown or mutating tools enter the freshness gate above.
               storedNoText = await deps.messageStore.append(noTextMessageInput);
-            }
-            if (
-              storedNoText &&
-              ownInvId &&
-              actionOutputCommitAllowed &&
-              lifecycleTerminalStatus === 'completed' &&
-              deps.messageSearchAnswerService
-            ) {
-              try {
-                storedNoText = await deps.messageSearchAnswerService.publishResponse(storedNoText, ownInvId);
-                const bound = storedNoText.extra?.messageSearchAnswer;
-                const block = bound && storedNoText.extra?.rich?.blocks.find((block) => block.id === bound.blockId);
-                if (block && !noTextBlocks.some((current) => current.id === block.id)) noTextBlocks.push(block);
-              } catch {
-                log.warn(
-                  { threadId, messageId: storedNoText.id },
-                  'Search answer binding pending on committed response',
-                );
-              }
             }
             // F088-P3: Stash rich blocks for outbound delivery (no-text branch)
             if (storedNoText && options.persistenceContext && noTextBlocks.length > 0) {
@@ -2420,7 +2251,7 @@ async function* routeParallelPrepared(
               });
             }
           }
-        } else if (!(signalForCat?.(msg.catId) ?? signal)?.aborted && !sawUserFacingSystemInfo) {
+        } else if (!executionControls.get(msg.catId)?.signal.aborted && !sawUserFacingSystemInfo) {
           // No persisted message for fully silent turns.
           if (deps.draftStore && ownInvId) {
             deps.draftStore.delete(userId, threadId, ownInvId)?.catch?.(noop);
@@ -2637,7 +2468,7 @@ async function* routeParallelPrepared(
             'conciergeConfig' in conciergeCtx && conciergeContextForCat(conciergeCtx, cid as string)?.conciergeConfig
               ? stripTriagePlanMarkers(text)
               : text;
-          const ms = parseA2AMentions(visibleText, cid as CatId);
+          const ms = parseA2AMentions(visibleText, cid as CatId, await deps.addressedPlugins?.list());
           if (ms.length > 0) {
             log.info(
               { threadId, cat: cid, suppressedMentions: ms, suppressedInParallel: true },
@@ -2652,6 +2483,25 @@ async function* routeParallelPrepared(
       // Re-querying the map here returns undefined → done event yielded without
       // invocationId → downstream broadcaster falls back to parent → bubble
       // identity / liveness wrongly attached to parent (instead of own turn).
+      if (ownInvId) {
+        await settleChildResponse(
+          { messageStore: deps.messageStore, turnStore: deps.invocationDeps.turnExecutionStore },
+          {
+            invocationId: ownInvId,
+            ...((turnStoredMessageId ?? lifecycleAdmission?.messageId)
+              ? { responseMessageId: turnStoredMessageId ?? lifecycleAdmission?.messageId }
+              : {}),
+            ...(!catProducedOutput && !turnStoredMessageId && !lifecycleAdmission
+              ? {
+                  noResponseReason: 'empty_turn' as const,
+                  noResponseProof: 'route_completed_without_response_admission' as const,
+                }
+              : {}),
+          },
+        ).catch((err) => log.warn({ err, invocationId: ownInvId }, 'Child response settlement retained for recovery'));
+      }
+      // This turn's R has had its one terminal commit from this route; a stop may end it from here on.
+      if (ownInvId) routeResponseProducers.leave(ownInvId);
       const stampedDone = ownInvId && !msg.invocationId ? { ...msg, invocationId: ownInvId } : msg;
       // F117 KD-22: the response is committed; report the timeout before the done, so the Queue
       // counts this member failed (not cancelled) and releases its slot. The done names the
@@ -2702,8 +2552,8 @@ async function* routeParallelPrepared(
   // terminal, while a provider error observed before abort remains unhealthy.
   if (deps.invocationDeps.threadStore) {
     for (const catId of targetCats) {
-      const catSignal = signalForCat?.(catId) ?? signal;
-      if (!catSignal?.aborted || catActivityUpdated.has(catId)) continue;
+      const catSignal = executionControls.get(catId)?.signal;
+      if (!catSignal?.aborted || catActivityUpdated.has(catId) || unconfirmedProviderCats.has(catId)) continue;
       try {
         await deps.invocationDeps.threadStore.updateParticipantActivity(
           threadId,
@@ -2723,33 +2573,29 @@ async function* routeParallelPrepared(
     options.routeSpan.setAttribute(ROUTE_TOTAL_TOKENS, routeTotalTokens);
   }
 
-  // F200 AC-A1: fire-and-forget recall correlation after all cats complete.
-  // TD 2026-08-12: bounded tail read — full-thread reads of large keys
-  // (observed 221MB) froze the API event loop every round-end.
-  if (deps.toolEventLog && deps.evidenceStore && completedCatInvocationIds.length > 0) {
-    const evidenceDb = (deps.evidenceStore as { getDb?: () => import('better-sqlite3').Database }).getDb?.();
-    if (evidenceDb) {
-      deps.toolEventLog
-        .readRecentByThread(threadId, RECALL_CORRELATION_EVENT_WINDOW)
-        .then((events) => {
-          const raw = events as unknown as Parameters<typeof triggerRecallCorrelation>[1];
-          for (const [catId, invId] of completedCatInvocationIds) {
-            const withPush = mergePushRecallPresentations(
-              raw,
-              pushRecallPresentationsByCat.get(catId) ?? [],
-              invId,
-              catId,
-              threadId,
-            );
-            triggerRecallCorrelation(evidenceDb, withPush, invId, catId).catch(() => {});
-          }
-        })
-        .catch(() => {});
-    }
+  // An aborted stream may have no done event for the merge loop to consume.
+  for (const [catId, invocationId] of catInvocationId) {
+    const signal = executionControls.get(catId as CatId)?.signal;
+    if (!signal?.aborted) continue;
+    observedInvocations.push({ catId, invocationId });
+    recordStoppedRecallCalls(
+      deps.toolEventLog,
+      threadId,
+      invocationId,
+      catId,
+      pendingToolResultsByCat.get(catId) ?? [],
+      signal,
+    );
   }
 
+  void deps.invocationDeps.turnLifecycleHooks?.emitInvocationObservations(
+    { ownerUserId: userId, threadId },
+    observedInvocations,
+    deps.toolEventLog,
+  );
+
   // done-guarantee safety net: synthesize final done if loop exited without one
-  if (!yieldedFinalDone && targetCats.length > 0) {
+  if (!yieldedFinalDone && targetCats.length > 0 && unconfirmedProviderCats.size === 0) {
     yield {
       type: 'done' as AgentMessageType,
       catId: targetCats[targetCats.length - 1]!,

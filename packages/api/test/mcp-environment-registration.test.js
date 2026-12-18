@@ -3,16 +3,18 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import {
+  captureSessionMcpServers,
+  materializeSessionMcpServers,
+} from '../dist/config/capabilities/agent-mcp/acp-mcp-materialization.js';
+import { resolveAcpMcpServers } from '../dist/config/capabilities/agent-mcp/acp-mcp-resolver.js';
 import { resolveServersForCat } from '../dist/config/capabilities/capability-orchestrator.js';
 import { readInvocationMcpConfig } from '../dist/config/capabilities/invoke-mcp-config.js';
-import { resolveAcpMcpServers } from '../dist/domains/cats/services/agents/providers/acp/acp-mcp-resolver.js';
-import { materializeSessionMcpServers } from '../dist/domains/cats/services/agents/providers/acp/acp-session-env.js';
-import { resolveKimiMcpSurface } from '../dist/domains/cats/services/agents/providers/kimi-mcp-surface.js';
-import { buildOpenCodeMcpSync } from '../dist/domains/cats/services/agents/providers/opencode-mcp-injection.js';
-import { resolveProviderMcpConfig } from '../dist/domains/cats/services/agents/providers/provider-mcp-config.js';
 import { probeMcpCapability } from '../dist/routes/mcp-probe.js';
 import { resolveEnvReferences } from '../dist/utils/env-references.js';
 import { directMcpContract } from './helpers/direct-mcp-contract.js';
+import { resolveKimiMcpFixture } from './helpers/kimi-native-fixture.js';
+import { resolveProviderMcpConfig } from './helpers/native-mcp-resolution.js';
 
 function root(t) {
   const p = mkdtempSync(join(tmpdir(), 'mcp-env-registration-'));
@@ -118,7 +120,7 @@ test('registration references leave project access, transport overrides and lite
   assert.equal(readInvocationMcpConfig(root(t), project).accessScope, 'project');
 });
 
-test('client config adapters share generic env expansion, including ACP session callback materialization', async (t) => {
+test('client config adapters expand env references before ACP session callback materialization', async (t) => {
   const host = root(t),
     project = root(t);
   const saved = Object.fromEntries(
@@ -153,7 +155,7 @@ test('client config adapters share generic env expansion, including ACP session 
   assert.equal(sharedContract.launchEnv.CUSTOM, 'prefix:current-value');
   assert.equal(sharedContract.upstream.command, entry.mcpServer.command);
   assert.deepEqual(sharedContract.upstream.args, entry.mcpServer.args);
-  const kimi = await resolveKimiMcpSurface({
+  const kimi = await resolveKimiMcpFixture({
     workingDirectory: project,
     mcpServerPath,
     callbackEnv,
@@ -165,17 +167,12 @@ test('client config adapters share generic env expansion, including ACP session 
   assert.equal(kimiContract.launchEnv.CUSTOM, 'prefix:current-value');
   assert.equal(kimiContract.upstream.command, entry.mcpServer.command);
   assert.deepEqual(kimiContract.upstream.args, entry.mcpServer.args);
-  const openCode = buildOpenCodeMcpSync(mcpServerPath, 'codex', host, project);
-  // OpenCode interpolates native references at launch; its config must not persist the resolved value.
-  assert.equal(openCode.fixture.environment.CUSTOM, 'prefix:{env:MCP_FIXTURE_TOKEN}');
-  assert.doesNotMatch(JSON.stringify(openCode), /current-value/);
-  assert.deepEqual(openCode.fixture.command, [entry.mcpServer.command, ...entry.mcpServer.args]);
   const config = readInvocationMcpConfig(host, project).config;
-  const acp = await resolveAcpMcpServers(host, ['fixture'], undefined, {
+  const acp = await resolveAcpMcpServers(host, ['fixture'], {
     capabilitiesConfig: config,
     configSourceRoot: project,
   });
-  const acpContract = directMcpContract(materializeSessionMcpServers(acp)[0]);
+  const acpContract = directMcpContract((await materializeSessionMcpServers(captureSessionMcpServers(acp)))[0]);
   assert.equal(acpContract.upstream.env.CUSTOM, 'prefix:current-value');
   assert.equal(acpContract.launchEnv.CUSTOM, 'prefix:current-value');
   assert.equal(acpContract.upstream.command, entry.mcpServer.command);
@@ -193,7 +190,7 @@ test('client config adapters share generic env expansion, including ACP session 
       ],
     },
   ];
-  const result = materializeSessionMcpServers(native, {
+  const result = await materializeSessionMcpServers(captureSessionMcpServers(native), {
     CAT_CAFE_CALLBACK_TOKEN: 'current-callback',
     CAT_CAFE_INVOCATION_ID: 'current-invocation',
   });
@@ -208,17 +205,22 @@ test('client config adapters share generic env expansion, including ACP session 
   assert.equal(native[0].env[0].value, '${MCP_FIXTURE_TOKEN}');
 });
 
-test('ACP expands references once at session launch, preserving replacement values verbatim', (t) => {
-  const old = process.env.MCP_FIXTURE_VALUE;
+test('ACP captures references before session launch, preserving replacement values verbatim', async (t) => {
+  const saved = Object.fromEntries(['MCP_FIXTURE_VALUE', 'NOT_A_SECOND_LOOKUP'].map((key) => [key, process.env[key]]));
   process.env.MCP_FIXTURE_VALUE = 'literal:${NOT_A_SECOND_LOOKUP}';
   t.after(() => {
-    if (old === undefined) delete process.env.MCP_FIXTURE_VALUE;
-    else process.env.MCP_FIXTURE_VALUE = old;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   });
   const base = [
     { name: 'ordinary', command: process.execPath, args: [], env: [{ name: 'VALUE', value: '${MCP_FIXTURE_VALUE}' }] },
   ];
-  const materialized = materializeSessionMcpServers(base);
+  const captured = captureSessionMcpServers(base);
+  process.env.MCP_FIXTURE_VALUE = 'changed-after-capture';
+  process.env.NOT_A_SECOND_LOOKUP = 'must-not-expand';
+  const materialized = await materializeSessionMcpServers(captured);
   const { launchEnv, upstream } = directMcpContract(materialized[0]);
   assert.equal(upstream.command, base[0].command);
   assert.deepEqual(upstream.args, base[0].args);

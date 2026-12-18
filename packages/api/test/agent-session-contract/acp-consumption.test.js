@@ -1,7 +1,4 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
@@ -14,7 +11,7 @@ after(async () => {
   trace.disable();
 });
 const { invokeSingleCat } = await import('../../dist/domains/cats/services/agents/invocation/invoke-single-cat.js');
-const { AcpAgentService } = await import('../../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js');
+const { scriptedAcpMember } = await import('../helpers/configured-acp-member.js');
 const { AgentSessionBridgeService } = await import(
   '../../dist/domains/cats/services/agents/session-contract/AgentSessionBridgeService.js'
 );
@@ -24,9 +21,9 @@ const { AcpSessionProvider } = await import(
 const { SessionChainStore } = await import('../../dist/domains/cats/services/stores/ports/SessionChainStore.js');
 const { toStoredToolEvent } = await import('../../dist/domains/cats/services/agents/routing/route-helpers.js');
 
-function acpService(updates, { workspace = '/tmp', home } = {}) {
-  const resumes = [];
+function acpService(updates, { workspace = '/tmp' } = {}) {
   const configOptions = [{ id: 'model', currentValue: 'model', options: [{ value: 'model' }] }];
+  const session = (sessionId) => ({ sessionId, configOptions });
   const client = {
     isAlive: true,
     agentCapabilities: {
@@ -39,39 +36,21 @@ function acpService(updates, { workspace = '/tmp', home } = {}) {
     offCapacity() {},
     clearRecentCapacitySignal() {},
     setSessionPermissionHandler() {},
-    newSession: async () => ({ sessionId: 'native', configOptions }),
-    resumeSession: async (id) => {
-      resumes.push(id);
-      return { sessionId: id, configOptions };
-    },
-    loadSession: async (id) => {
-      resumes.push(id);
-      return { sessionId: id, configOptions };
-    },
+    newSession: async () => session('native'),
+    resumeSession: async (id) => session(id),
+    loadSession: async (id) => session(id),
     async *promptStream() {
       for (const update of updates) yield { sessionId: 'native', update };
       return 'end_turn';
     },
   };
-  const service = new AcpAgentService({
-    catId: 'codex',
-    providerName: 'fixture-acp',
-    modelName: 'model',
-    sessionModel: 'model',
-    projectRoot: workspace,
-    poolKey: { projectPath: workspace, providerProfile: 'test' },
-    pool: { acquire: async () => ({ client, release() {}, canResumeRequestedSession: true }), rememberSession() {} },
-    ...(home
-      ? {
-          antigravity: {
-            profile: { carrier: 'acp', enabled: true, profileId: 'fixture', model: 'model', autoApprove: true },
-            profileHome: home,
-            l0CompilerFn: async () => 'CANONICAL-L0',
-          },
-        }
-      : {}),
-  });
-  return { service, resumes };
+  return {
+    service: scriptedAcpMember({
+      config: { id: 'codex', clientId: 'acp', provider: 'fixture-acp', defaultModel: 'model', mcpSupport: false },
+      client,
+      projectRoot: workspace,
+    }),
+  };
 }
 
 function consumer(service, plugin, workspace = '/tmp') {
@@ -144,52 +123,6 @@ const usageEvents = (messages) =>
       }
     })
     .map((m) => JSON.parse(m.content));
-
-test('AGY ACP binding is committed and reaches the next validated native resume on both paths', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'acp-binding-consumption-'));
-  try {
-    const workspace = join(root, 'work'),
-      home = join(root, 'profile');
-    await mkdir(workspace);
-    await mkdir(home);
-    const results = [];
-    for (const plugin of [false, true]) {
-      const { service, resumes } = acpService([answer], { workspace, home });
-      const c = consumer(service, plugin, workspace);
-      const first = await c.run();
-      assert.equal(
-        first.some((m) => m.type === 'error'),
-        false,
-      );
-      const binding = c.record().nativeSessionBinding;
-      assert.equal(binding?.carrier, 'agy_acp');
-      assert.equal(binding.workspaceRoot, await realpath(workspace));
-      assert.equal(binding.profileHome, await realpath(home));
-      assert.equal(binding.cliSessionId, 'native');
-      const second = await c.run();
-      assert.equal(
-        second.some((m) => m.type === 'error'),
-        false,
-      );
-      assert.deepEqual(c.inputs[1].nativeSessionBinding, binding);
-      assert.equal(c.inputs[1].sessionId, 'native');
-      assert.deepEqual(resumes, ['native']);
-      const rejected = await Array.fromAsync(
-        service.invoke('hello', {
-          ...c.inputs[1],
-          signal: new AbortController().signal,
-          nativeSessionBinding: { ...binding, l0Hash: 'mismatched' },
-        }),
-      );
-      assert.ok(rejected.some((m) => m.type === 'error' && m.error.includes('binding differs')));
-      assert.deepEqual(resumes, ['native'], 'a mismatched binding must never reach native resume');
-      results.push(binding);
-    }
-    assert.deepEqual(results[1], results[0]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
 
 test('failed native MCP tools retain status and facts in delivery, spans, transcript and tool history', async () => {
   const update = {

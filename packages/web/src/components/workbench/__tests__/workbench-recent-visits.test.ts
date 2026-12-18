@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
 import { createMessagePublicationSurface } from '../message-publication-surface';
 import { createPublicationSurface } from '../publication-surface';
@@ -228,20 +229,6 @@ describe('canonical per-thread recent visits', () => {
     }
     expect(state.recentlyClosed).toHaveLength(5);
     expect(recent(state)).toEqual([b.id]);
-  });
-
-  it('does not visit a background sidecar, but records a promotion that actually takes foreground', () => {
-    const state = visit(activate(createInitialWorkbenchState([a]), a.id), {
-      type: 'open-sidecar',
-      surface: b,
-      entitlement: user,
-    });
-    expect(recent(state)).toEqual([a.id]);
-    expect(recent(visit(state, { type: 'promote-sidecar', destination: 'split', entitlement: user }))).toEqual([a.id]);
-    expect(recent(visit(state, { type: 'promote-sidecar', destination: 'tab', entitlement: user }))).toEqual([
-      b.id,
-      a.id,
-    ]);
   });
 
   it('persists visits with original layout TTL0, admits descriptors first and keeps topology on corrupt MRU', () => {

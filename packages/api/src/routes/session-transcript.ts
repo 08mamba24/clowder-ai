@@ -13,6 +13,7 @@ import type { FastifyInstance } from 'fastify';
 import { resolveCanonicalInvocationSummaries } from '../domains/cats/services/session/CanonicalInvocationTrajectoryResolver.js';
 import { projectInvocationPromptInput } from '../domains/cats/services/session/InvocationPromptInputProjector.js';
 import { resolveScopedSessionTrajectory } from '../domains/cats/services/session/scoped-session-trajectory.js';
+import { catMayReadSession } from '../domains/cats/services/session/session-scope.js';
 import { formatEventsChat } from '../domains/cats/services/session/TranscriptFormatter.js';
 import {
   canReadThreadRecord,
@@ -52,8 +53,11 @@ export async function sessionTranscriptRoutes(
     transcriptWriter,
     messageStore,
     turnExecutionStore,
-    profileRepository,
-    memoryCueSourceReader,
+    readProfile,
+    peopleSourceProvider,
+    tasteSourceProvider,
+    cueSourceProvider,
+    readOwnedSeedAvailability,
   } = opts;
 
   const invocationReader = new TranscriptInvocationReader(transcriptReader, transcriptWriter);
@@ -88,22 +92,35 @@ export async function sessionTranscriptRoutes(
 
   registerInvocationTrajectoryRoutes(app, {
     stores: { invocationRecordStore, turnExecutionStore, sessionChainStore, threadStore },
-    listInvocationSummaries: async (sessions, limit, userId, signal) => {
-      const page = await invocationReader.list(sessions, limit, signal);
+    listInvocationSummaries: async (sessions, limit, userId, signal, before) => {
+      const ordered = [...sessions].sort((a, b) => b.createdAt - a.createdAt);
+      const page = await invocationReader.list(ordered, limit, signal, before);
+      const byId = new Map(sessions.map((session) => [session.id, session]));
       const invocations = await Promise.all(
         page.invocations.map(async (summary) => {
-          const session = await sessionChainStore.get(summary.sessionId);
+          const session = byId.get(summary.sessionId);
           return session ? resolveInvocationSummary(summary, session, userId) : summary;
         }),
       );
-      return { ...page, invocations };
+      const pinned = page.pinned?.length
+        ? await Promise.all(
+            page.pinned.map(async (summary) => {
+              const session = byId.get(summary.sessionId);
+              return session ? resolveInvocationSummary(summary, session, userId) : summary;
+            }),
+          )
+        : undefined;
+      return { ...page, invocations, ...(pinned?.length ? { pinned } : {}) };
     },
     readInvocationEvents,
     createReadObserver: diagnostics.beginRead,
     ...(messageStore ? { messageStore } : {}),
     ...(transcriptWriter ? { keyedContentDigest: transcriptWriter.keyedContentDigest.bind(transcriptWriter) } : {}),
-    ...(profileRepository ? { profileRepository } : {}),
-    ...(memoryCueSourceReader ? { memoryCueSourceReader } : {}),
+    ...(readProfile ? { readProfile } : {}),
+    peopleSourceProvider,
+    tasteSourceProvider,
+    cueSourceProvider,
+    readOwnedSeedAvailability,
   });
 
   // GET /api/sessions/:sessionId/events — Paginated event read (F98: view modes)
@@ -137,7 +154,7 @@ export async function sessionTranscriptRoutes(
       return reply.status(403).send(threadRecordAccessDeniedBody());
     }
 
-    const callerCatIdErr = checkTranscriptCatAccess(request, session.catId);
+    const callerCatIdErr = checkTranscriptCatAccess(request, session);
     if (callerCatIdErr) {
       reply.status(403);
       return { error: callerCatIdErr };
@@ -266,7 +283,7 @@ export async function sessionTranscriptRoutes(
       return reply.status(403).send(threadRecordAccessDeniedBody());
     }
 
-    const callerCatIdErr2 = checkTranscriptCatAccess(request, session.catId);
+    const callerCatIdErr2 = checkTranscriptCatAccess(request, session);
     if (callerCatIdErr2) {
       reply.status(403);
       return { error: callerCatIdErr2 };
@@ -335,7 +352,7 @@ export async function sessionTranscriptRoutes(
       return reply.status(403).send(threadRecordAccessDeniedBody());
     }
 
-    const callerCatIdErr3 = checkTranscriptCatAccess(request, session.catId);
+    const callerCatIdErr3 = checkTranscriptCatAccess(request, session);
     if (callerCatIdErr3) {
       reply.status(403);
       return { error: callerCatIdErr3 };
@@ -410,11 +427,14 @@ export async function sessionTranscriptRoutes(
     const callerCatId = request.headers['x-cat-id'] as string | undefined;
     const catsArr = callerCatId ? [callerCatId] : cats?.split(',').filter(Boolean);
     const requestedSessionIds = sessionIds?.split(',').filter(Boolean);
-    const accessibleSessions = filterThreadRecords(access, await sessionChainStore.getChainByThread(threadId));
+    const accessibleSessions = filterThreadRecords(access, await sessionChainStore.getChainByThread(threadId)).filter(
+      (session) => catMayReadSession(callerCatId, session),
+    );
     const accessibleSessionIds = new Set(accessibleSessions.map((session) => session.id));
+    // A cat's search is pinned to its own readable sessions, so panel-watcher transcripts never match.
     const sessionIdsArr = requestedSessionIds
       ? requestedSessionIds.filter((sessionId) => accessibleSessionIds.has(sessionId))
-      : access.scope === 'user'
+      : access.scope === 'user' || callerCatId
         ? [...accessibleSessionIds]
         : undefined;
 

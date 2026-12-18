@@ -1,6 +1,7 @@
 /** F295 canonical read projection shared by API and every running-work UI surface. */
 
 import type { LifecycleInputCapabilities } from './message-lifecycle.js';
+import type { TurnExecutionKind } from './turn-execution.js';
 
 export type ActiveExecutionKind = 'live_invocation' | 'managed_command';
 export type ManagedCommandActivity = 'full_gate' | 'test' | 'build' | 'lint' | 'check' | 'command';
@@ -40,6 +41,10 @@ export interface ActiveExecutionProjection {
   readonly projectPath?: string;
   readonly catId: string;
   readonly kind: ActiveExecutionKind;
+  /** The host is preparing the invocation or verifying provider shutdown after its reply. */
+  readonly phase?: 'preparing' | 'finalizing';
+  /** Human running-work UI role from the exact durable child, never a display-name guess. */
+  readonly executionKind?: TurnExecutionKind;
   /** Allowlisted category only; raw managed-command text never crosses this boundary. */
   readonly activity?: ManagedCommandActivity;
   readonly startedAt: number;
@@ -48,10 +53,38 @@ export interface ActiveExecutionProjection {
   readonly inputCapabilities?: LifecycleInputCapabilities;
 }
 
+/**
+ * A held ball: the cat's process has exited and a wake is armed. It is waiting, not running, so it never appears in
+ * `executions` (whose consumers treat every entry as stoppable running work).
+ */
+export interface ActiveHoldWaitProjection {
+  /** The hold task id when the viewer owns it; a masked, unresolvable occupancy id otherwise. */
+  readonly waitId: string;
+  readonly threadId: string;
+  readonly threadTitle: string | null;
+  /** Owning project from the readable thread; supplied by all-project snapshots. */
+  readonly projectPath?: string;
+  readonly catId: string;
+  /** When the hold was registered. */
+  readonly since: number;
+  /** When the scheduler will wake the cat; a busy thread re-arms this later. */
+  readonly wakeAt: number;
+  readonly cancelability:
+    | { readonly state: 'cancelable'; readonly target: { readonly kind: 'hold_ball'; readonly taskId: string } }
+    | { readonly state: 'not_cancelable'; readonly reason: 'foreign_principal' };
+}
+
 export type ActiveExecutionListResponse =
-  | { readonly scope?: 'project'; readonly projectPath: string; readonly executions: ActiveExecutionProjection[] }
+  | {
+      readonly scope?: 'project';
+      readonly projectPath: string;
+      readonly executions: ActiveExecutionProjection[];
+      /** Absent from servers that predate hold projection; read as none. */
+      readonly waits?: readonly ActiveHoldWaitProjection[];
+    }
   | {
       readonly scope: 'all';
       readonly executions: ActiveExecutionProjection[];
+      readonly waits?: readonly ActiveHoldWaitProjection[];
       readonly unavailableProjectPaths?: readonly string[];
     };

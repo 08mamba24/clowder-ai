@@ -15,7 +15,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
 import * as pty from 'node-pty';
@@ -24,6 +24,17 @@ import { resolveForClient } from '../config/account-resolver.js';
 import { type CodexAccountLaunchDescriptor, resolveCodexAccountLaunch } from '../config/codex-account-launch.js';
 import type { RoutingQuotaSnapshotObserver } from '../domains/routing-context/F051QuotaRoutingSignalAdapter.js';
 import { resolveCliCommand } from '../utils/cli-resolve.js';
+import { quotaCredentialVersion } from './accounts-quota-feedback.js';
+import { fetchCodexQuota, readCodexWhamUsage } from './codex-quota-fetch.js';
+import { type CodexQuotaAccess, readCodexQuotaViaAdapter } from './codex-quota-worker.js';
+import {
+  hasUnclosedSynchronizedOutput,
+  parseKimiCliUsageOutput,
+  parseKimiRelativeDurationMs,
+  renderTerminalScreenRows,
+} from './kimi-cli-usage-parser.js';
+
+export { parseKimiCliUsageOutput, parseKimiRelativeDurationMs, renderTerminalScreenRows };
 
 const execFileAsync = promisify(execFile);
 
@@ -240,7 +251,7 @@ const CODEX_CREDENTIALS_PATH_ENV = 'CODEX_CREDENTIALS_PATH';
 const KIMI_AUTH_TOKEN_ENV = 'KIMI_AUTH_TOKEN';
 const KIMI_QUOTA_API_FALLBACK_ENABLED_ENV = 'KIMI_QUOTA_API_FALLBACK_ENABLED';
 const KIMI_CLI_PROBE_TIMEOUT_MS = 15_000;
-const KIMI_CLI_IDLE_SETTLE_MS = 350;
+const KIMI_CLI_IDLE_SETTLE_MS = 2_500;
 
 function isTruthyFlag(raw: string | undefined): boolean {
   if (!raw) return false;
@@ -362,42 +373,6 @@ export function listQuotaProbeDescriptors(env: NodeJS.ProcessEnv = process.env):
   ];
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
-}
-
-export function parseKimiCliUsageOutput(text: string): CodexUsageItem[] {
-  const cleaned = stripAnsi(text);
-  const items: CodexUsageItem[] = [];
-  for (const line of cleaned.split(/\r?\n/)) {
-    const lower = line.toLowerCase();
-    const percentMatch = line.match(/(\d+)%\s+left/i);
-    if (!percentMatch) continue;
-    const remaining = normalizePercent(Number.parseInt(percentMatch[1] ?? '', 10));
-    const resetMatch = line.match(/\(resets\s+in\s+(.+?)\)/i);
-    if (lower.includes('weekly')) {
-      items.push({
-        label: '每周使用限额',
-        usedPercent: remaining,
-        percentKind: 'remaining',
-        poolId: 'kimi-weekly',
-        ...(resetMatch?.[1] ? { resetsText: `Resets in ${resetMatch[1].trim()}` } : {}),
-      });
-      continue;
-    }
-    if (lower.includes('5h') || lower.includes('5 hour') || lower.includes('5-hour')) {
-      items.push({
-        label: '5小时使用限额',
-        usedPercent: remaining,
-        percentKind: 'remaining',
-        poolId: 'kimi-rate-limit',
-        ...(resetMatch?.[1] ? { resetsText: `Resets in ${resetMatch[1].trim()}` } : {}),
-      });
-    }
-  }
-  return items;
-}
-
 const KIMI_BILLING_URL = 'https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingService/GetUsages';
 
 interface KimiUsageResponse {
@@ -430,30 +405,66 @@ function resolveKimiAuthToken(env: NodeJS.ProcessEnv = process.env): string | nu
   return null;
 }
 
-async function probeKimiQuotaViaCli(env: NodeJS.ProcessEnv = process.env): Promise<CodexUsageItem[]> {
-  if (kimiCliProbeOverrideForTests) return kimiCliProbeOverrideForTests(env);
+export interface KimiCliProbeOptions {
+  cliCommand?: string;
+  observedAtMs?: number;
+  onObservedAt?: (observedAtMs: number) => void;
+  sendDelayMs?: number;
+  submitDelayMs?: number;
+  startFallbackMs?: number;
+  idleSettleMs?: number;
+  probeTimeoutMs?: number;
+  isolatedEnv?: boolean;
+  spawnPty?: typeof pty.spawn;
+}
 
-  const kimiCommand = resolveCliCommand('kimi');
+export async function probeKimiQuotaViaCli(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: KimiCliProbeOptions,
+): Promise<CodexUsageItem[]> {
+  if (kimiCliProbeOverrideForTests && !options?.spawnPty) {
+    const sampledAt = options?.observedAtMs ?? Date.now();
+    options?.onObservedAt?.(sampledAt);
+    return kimiCliProbeOverrideForTests(env);
+  }
+
+  const kimiCommand = options?.cliCommand ?? resolveCliCommand('kimi');
   if (!kimiCommand) throw new Error('Kimi CLI not found in PATH');
+
+  const spawnPty = options?.spawnPty ?? pty.spawn;
+  const sendDelayMs = options?.sendDelayMs ?? 150;
+  const submitDelayMs = options?.submitDelayMs ?? 200;
+  const startFallbackMs = options?.startFallbackMs ?? 4_500;
+  const idleSettleMs = options?.idleSettleMs ?? KIMI_CLI_IDLE_SETTLE_MS;
+  const probeTimeoutMs = options?.probeTimeoutMs ?? KIMI_CLI_PROBE_TIMEOUT_MS;
+  const childEnv: Record<string, string> = {};
+  const rawEnv = options?.isolatedEnv ? env : { ...process.env, ...env };
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (typeof v === 'string') childEnv[k] = v;
+  }
 
   return await new Promise<CodexUsageItem[]>((resolve, reject) => {
     let settled = false;
     let sentUsage = false;
+    let submittedUsage = false;
+    let enterTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let output = '';
 
-    const proc = pty.spawn(kimiCommand, [], {
+    const proc = spawnPty(kimiCommand, [], {
       name: 'xterm-color',
       cols: 120,
       rows: 40,
       cwd: process.cwd(),
-      env: { ...process.env, ...env },
+      env: childEnv,
     });
 
     const finish = (value: CodexUsageItem[] | null, error?: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(startTimer);
-      clearTimeout(idleTimer);
+      if (enterTimer) clearTimeout(enterTimer);
+      if (idleTimer) clearTimeout(idleTimer);
       clearTimeout(timeoutTimer);
       try {
         proc.kill();
@@ -464,9 +475,24 @@ async function probeKimiQuotaViaCli(env: NodeJS.ProcessEnv = process.env): Promi
       else resolve(value ?? []);
     };
 
-    const tryParse = (): boolean => {
-      const items = parseKimiCliUsageOutput(output);
-      if (items.length > 0) {
+    const armIdleSettle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (hasUnclosedSynchronizedOutput(output)) return;
+        if (!tryParse(false)) {
+          finish(null, new Error('Kimi CLI /usage output did not contain quota data'));
+        }
+      }, idleSettleMs);
+    };
+
+    const tryParse = (requireComplete = false): boolean => {
+      if (hasUnclosedSynchronizedOutput(output)) return false;
+      const sampledAt = options?.observedAtMs ?? Date.now();
+      const items = parseKimiCliUsageOutput(output, sampledAt);
+      const pools = new Set(items.map((item) => item.poolId));
+      const complete = pools.has('kimi-rate-limit') && pools.has('kimi-weekly');
+      if (requireComplete ? complete : items.length >= 1) {
+        options?.onObservedAt?.(sampledAt);
         finish(items);
         return true;
       }
@@ -476,39 +502,51 @@ async function probeKimiQuotaViaCli(env: NodeJS.ProcessEnv = process.env): Promi
     const sendUsage = () => {
       if (settled || sentUsage) return;
       sentUsage = true;
-      try {
-        proc.write('/usage\r');
-      } catch (error) {
-        finish(null, error instanceof Error ? error : new Error(String(error)));
-      }
+      enterTimer = setTimeout(() => {
+        if (settled) return;
+        try {
+          proc.write('/usage');
+          enterTimer = setTimeout(() => {
+            if (settled) return;
+            submittedUsage = true;
+            try {
+              proc.write('\r');
+              armIdleSettle();
+            } catch (error) {
+              finish(null, error instanceof Error ? error : new Error(String(error)));
+            }
+          }, submitDelayMs);
+        } catch (error) {
+          finish(null, error instanceof Error ? error : new Error(String(error)));
+        }
+      }, sendDelayMs);
     };
 
-    const startTimer = setTimeout(sendUsage, 500);
-    let idleTimer = setTimeout(() => {
-      if (!tryParse()) {
-        finish(null, new Error('Kimi CLI /usage output did not contain quota data'));
-      }
-    }, KIMI_CLI_IDLE_SETTLE_MS);
+    const startTimer = setTimeout(sendUsage, startFallbackMs);
     const timeoutTimer = setTimeout(() => {
-      finish(null, new Error(`Kimi CLI quota probe timed out after ${Math.round(KIMI_CLI_PROBE_TIMEOUT_MS / 1000)}s`));
-    }, KIMI_CLI_PROBE_TIMEOUT_MS);
+      finish(null, new Error(`Kimi CLI quota probe timed out after ${Math.round(probeTimeoutMs / 1000)}s`));
+    }, probeTimeoutMs);
 
     proc.onData((chunk) => {
       output += chunk;
-      if (!sentUsage && /💫|weekly limit|5h limit|api usage/i.test(output)) {
+      const cleaned = renderTerminalScreenRows(output)
+        .map((r) => r.text)
+        .join('\n');
+      if (!sentUsage && (cleaned.includes('│ >') || /💫|weekly limit|5h limit|api usage/i.test(cleaned))) {
         sendUsage();
       }
-      clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        if (!tryParse()) {
-          finish(null, new Error('Kimi CLI /usage output did not contain quota data'));
-        }
-      }, KIMI_CLI_IDLE_SETTLE_MS);
+      if (tryParse(true)) return;
+      if (submittedUsage) {
+        armIdleSettle();
+      }
     });
 
     proc.onExit(() => {
-      if (!tryParse()) {
-        finish(null, new Error('Kimi CLI exited before quota data was parsed'));
+      if (!tryParse(false)) {
+        const message = hasUnclosedSynchronizedOutput(output)
+          ? 'Kimi CLI exited with an unclosed synchronized output frame'
+          : 'Kimi CLI exited before quota data was parsed';
+        finish(null, new Error(message));
       }
     });
   });
@@ -1156,20 +1194,69 @@ function readCodexCredentialsFile(credPath: string): CodexOAuthCredentials | nul
   }
 }
 
-function loadCodexCredentials(
-  envPath?: string,
-  accountLaunch?: CodexAccountLaunchDescriptor,
-): CodexOAuthCredentials | null {
-  if (accountLaunch) return readCodexCredentialsFile(join(accountLaunch.credentialHome, 'auth.json'));
-  const explicitPath = envPath?.trim();
-  // CODEX_CREDENTIALS_PATH is an operator-selected account boundary. When it is
-  // present, its native or legacy file is the only allowed source; missing or
-  // malformed content fails closed instead of silently switching to an ambient
-  // CODEX_HOME account.
-  if (explicitPath) return readCodexCredentialsFile(explicitPath);
+function codexQuotaCredentialsPath(explicitPath?: string, accountLaunch?: CodexAccountLaunchDescriptor) {
+  if (accountLaunch) return join(accountLaunch.credentialHome, 'auth.json');
+  if (explicitPath?.trim()) return resolve(explicitPath.trim());
+  return join(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'auth.json');
+}
 
-  const nativePath = join(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'auth.json');
-  return readCodexCredentialsFile(nativePath);
+function selectedCodexQuotaCredentials(projectRoot: string) {
+  // The operator-selected file is authoritative even when it is missing or unreadable.
+  const explicitPath = process.env[CODEX_CREDENTIALS_PATH_ENV]?.trim();
+  const account = explicitPath ? undefined : resolveForClient(projectRoot, 'openai', 'codex');
+  const path = codexQuotaCredentialsPath(
+    explicitPath ? resolve(projectRoot, explicitPath) : undefined,
+    account ? resolveCodexAccountLaunch(account) : undefined,
+  );
+  const credentials = readCodexCredentialsFile(path);
+  return credentials ? { path, credentials } : null;
+}
+
+function dashboardCodexQuotaReader(
+  access: () => CodexQuotaAccess,
+  projectRoot: string,
+  selection: NonNullable<ReturnType<typeof selectedCodexQuotaCredentials>>,
+) {
+  const { path, credentials } = selection;
+  const credentialVersion = quotaCredentialVersion(credentials.accessToken);
+  const accountRevision = createHash('sha256')
+    .update(JSON.stringify([path, credentials.accountId ?? credentialVersion]))
+    .digest('hex');
+  const assertCurrent = () => {
+    const current = selectedCodexQuotaCredentials(projectRoot);
+    if (
+      current?.path !== path ||
+      current.credentials.accountId !== credentials.accountId ||
+      quotaCredentialVersion(current.credentials.accessToken) !== credentialVersion
+    )
+      throw new Error('Codex login changed while reading quota; retry');
+  };
+  return async () => {
+    let status: number | undefined;
+    try {
+      return await readCodexQuotaViaAdapter({
+        access: access(),
+        account: { projectRoot, accountRef: 'codex', accountRevision, credentialVersion },
+        assertCurrent,
+        secrets: [
+          credentials.accessToken,
+          credentials.refreshToken,
+          ...(credentials.accountId ? [credentials.accountId] : []),
+        ],
+        async read(signal) {
+          const response = await readCodexWhamUsage(credentials, signal);
+          status = response.status;
+          return response;
+        },
+      });
+    } catch (error) {
+      assertCurrent();
+      if (status === 401) throw new Error('API returned 401; refresh the Codex CLI login and retry');
+      if (status !== undefined && (status < 200 || status >= 300)) throw new Error(`API returned ${status}`);
+      if (status !== undefined) throw new Error('Codex Wham API returned no usage items');
+      throw error;
+    }
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -1180,12 +1267,12 @@ function readNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
-export const loadCodexCredentialsForTests = loadCodexCredentials;
+export const loadCodexCredentialsForTests = (envPath?: string, accountLaunch?: CodexAccountLaunchDescriptor) =>
+  readCodexCredentialsFile(codexQuotaCredentialsPath(envPath, accountLaunch));
 
 const ANTHROPIC_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const ANTHROPIC_TOKEN_REFRESH_URL = 'https://platform.claude.com/v1/oauth/token';
 const ANTHROPIC_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
-const OPENAI_WHAM_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
 
 interface OAuthCredentials {
   accessToken: string;
@@ -1282,6 +1369,7 @@ function markMissingRequestedCredentials(
 interface RefreshOAuthOptions {
   claudeCredentials: OAuthCredentials | null;
   codexCredentials: CodexOAuthCredentials | null;
+  codexQuotaReader?: () => Promise<{ items: CodexUsageItem[]; observedAt: number }>;
   kimiAuthToken?: string | null;
   fetchLike?: typeof globalThis.fetch;
 }
@@ -1354,6 +1442,23 @@ async function fetchProviderUsage(
   return { json, status: response.status, headers: response.headers };
 }
 
+/** Compatibility helper for embedders that supply their own quota transport. */
+async function readLegacyDashboardCodexQuota(credentials: CodexOAuthCredentials, fetcher = fetchCodexQuota) {
+  const response = await readCodexWhamUsage(credentials, AbortSignal.timeout(8_000), fetcher);
+  if (response.status === 401) {
+    // Only official Codex may renew its rotating credentials.
+    throw new Error('API returned 401; refresh the Codex CLI login and retry');
+  }
+  if (!response.ok) throw new Error(`API returned ${response.status}`);
+  return {
+    items: parseCodexWhamUsageResponse(
+      (await response.json()) as Parameters<typeof parseCodexWhamUsageResponse>[0],
+      response.headers,
+    ),
+    observedAt: Date.now(),
+  };
+}
+
 export async function refreshOfficialQuotaViaOAuth(options: RefreshOAuthOptions): Promise<RefreshOAuthResult> {
   const fetchFn = options.fetchLike ?? globalThis.fetch.bind(globalThis);
   const result: RefreshOAuthResult = {};
@@ -1407,35 +1512,19 @@ export async function refreshOfficialQuotaViaOAuth(options: RefreshOAuthOptions)
     tasks.push(
       (async () => {
         const creds = options.codexCredentials!;
-        const token = creds.accessToken;
-        const extraHeaders: Record<string, string> = {};
-        if (creds.accountId) {
-          extraHeaders['ChatGPT-Account-Id'] = creds.accountId;
-        }
         try {
-          let json: unknown;
-          let headers: Headers | undefined;
-          try {
-            ({ json, headers } = await fetchProviderUsage(OPENAI_WHAM_USAGE_URL, token, extraHeaders, fetchFn));
-          } catch (err) {
-            if (err instanceof TokenExpiredError) {
-              // Codex refresh tokens rotate. Refreshing here without atomically updating
-              // Codex's auth store would consume the token and break the CLI login. The
-              // Codex CLI owns that lifecycle; this read-only probe reloads auth.json on
-              // the next request after Codex refreshes it.
-              throw new Error('API returned 401; refresh the Codex CLI login and retry');
-            } else {
-              throw err;
-            }
-          }
-          const items = parseCodexWhamUsageResponse(json as Parameters<typeof parseCodexWhamUsageResponse>[0], headers);
+          const readings = options.codexQuotaReader
+            ? await options.codexQuotaReader()
+            : await readLegacyDashboardCodexQuota(creds, options.fetchLike);
+          const { items, observedAt } = readings;
+
           if (items.length === 0) {
             throw new Error('Codex Wham API returned no usage items');
           }
           codexCache = {
             platform: 'codex',
             usageItems: items,
-            lastChecked: new Date().toISOString(),
+            lastChecked: new Date(observedAt).toISOString(),
           };
           result.codex = { items: items.length };
         } catch (err) {
@@ -1609,6 +1698,7 @@ export function mergeClaudeCliUsage(
 export interface QuotaRoutesOptions {
   routingQuotaObserver?: RoutingQuotaSnapshotObserver;
   routingOwnerId?: string;
+  codexQuotaAccess?: () => CodexQuotaAccess;
 }
 
 function sanitizedRoutingQuotaItems(items: readonly CodexUsageItem[]) {
@@ -1732,17 +1822,9 @@ export async function quotaRoutes(app: FastifyInstance, options: QuotaRoutesOpti
     const claudeCredentials = requestedProviders.has('claude')
       ? loadClaudeCredentials(process.env[CLAUDE_CREDENTIALS_PATH_ENV])
       : null;
-    // Legacy operator path remains authoritative for the aggregate endpoint; a selected descriptor never falls back to it.
-    const codexAccount =
-      requestedProviders.has('codex') && !process.env[CODEX_CREDENTIALS_PATH_ENV]?.trim()
-        ? resolveForClient(process.cwd(), 'openai', 'codex')
-        : null;
-    const codexCredentials = requestedProviders.has('codex')
-      ? loadCodexCredentials(
-          process.env[CODEX_CREDENTIALS_PATH_ENV],
-          codexAccount ? resolveCodexAccountLaunch(codexAccount) : undefined,
-        )
-      : null;
+    const projectRoot = process.cwd();
+    const codexSelection = requestedProviders.has('codex') ? selectedCodexQuotaCredentials(projectRoot) : null;
+    const codexCredentials = codexSelection?.credentials ?? null;
     if (!claudeCredentials && !codexCredentials) {
       const message = `No official quota credentials found for requested providers. ${requestedCredentialHints(requestedProviders)}`;
       const checkedAt = new Date().toISOString();
@@ -1756,7 +1838,13 @@ export async function quotaRoutes(app: FastifyInstance, options: QuotaRoutesOpti
       new Date().toISOString(),
     );
 
-    const result = await refreshOfficialQuotaViaOAuth({ claudeCredentials, codexCredentials });
+    const result = await refreshOfficialQuotaViaOAuth({
+      claudeCredentials,
+      codexCredentials,
+      ...(codexSelection && options.codexQuotaAccess
+        ? { codexQuotaReader: dashboardCodexQuotaReader(options.codexQuotaAccess, projectRoot, codexSelection) }
+        : {}),
+    });
     if ((result.claude?.items ?? 0) > 0) {
       await observeCanonicalRefresh('claude', claudeCache.usageItems ?? [], claudeCache.lastChecked);
     }

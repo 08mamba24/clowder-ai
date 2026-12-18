@@ -12,16 +12,11 @@
  * route, authenticated by a real InvocationRegistry record, whose origin trigger is a real
  * scheduler wake row appended the way infrastructure/scheduler/delivery.ts appends it.
  *
- * The five `server_attested` producers must publish. F221 — deliberately `forbidden` — must
- * still be rejected on the identical path, which is what keeps the exemption a boundary
- * rather than a blanket.
+ * Host producers publish through ApprovalIngress. Plugin producers forward the authenticated wake coordinate; their private publication and eligibility are tested in the plugin.
  */
 
 import '../helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import Fastify from 'fastify';
 import { proposedTaskAction } from './helpers.js';
@@ -180,145 +175,113 @@ describe('F167 scheduler-origin exemption over real callback routes', () => {
     }
   });
 
-  it('F231 — a scheduler-woken turn can propose a profile update', async () => {
-    const { InvocationRegistry } = await load('domains/cats/services/agents/invocation/InvocationRegistry');
-    const { MessageStore } = await load('domains/cats/services/stores/ports/MessageStore');
-    const { InMemoryProfileUpdateProposalStore } = await load(
-      'domains/cats/services/stores/ports/ProfileUpdateProposalStore',
-    );
-    const { FileProfileRepository } = await load('domains/cats/services/profile/ProfileRepository');
-    const { registerCallbackAuthHook } = await load('routes/callback-auth-prehandler');
-    const { registerCallbackProposeProfileUpdateRoutes } = await load('routes/callback-propose-profile-update-routes');
-
-    const registry = new InvocationRegistry();
-    const messageStore = new MessageStore();
-    const store = new InMemoryProfileUpdateProposalStore();
-    const dataDir = mkdtempSync(join(tmpdir(), 'f167-scheduler-origin-'));
-
-    const app = Fastify();
-    registerCallbackAuthHook(app, registry);
-    registerCallbackProposeProfileUpdateRoutes(app, {
-      registry,
-      proposalStore: store,
-      messageStore,
-      socketManager: socket(),
-      repository: new FileProfileRepository({ dataDir, relationshipKeyForCat: () => 'ragdoll' }),
-    });
-    await app.ready();
-
-    try {
-      const wake = await appendSchedulerWakeRow(messageStore, 'thread_1');
-      const auth = await schedulerWokenAuth(registry, 'thread_1', wake.id);
-
-      const res = await post(app, '/api/callbacks/propose-profile-update', auth, {
-        afterContent: 'NEW primer written during a timer-driven turn',
-        rationale: 'Observed while the scheduler had the ball',
+  for (const { feature, action, register, body, result, expected } of [
+    {
+      feature: 'F231',
+      action: 'profile.propose',
+      expected: 200,
+      async register(app, provider, registry) {
+        const { registerCallbackAuthHook } = await load('routes/callback-auth-prehandler');
+        const { registerProfileProposalPluginCapture } = await load('routes/memory/profile-proposal-plugin-routes');
+        registerCallbackAuthHook(app, registry);
+        registerProfileProposalPluginCapture(app, provider, registry, () => {});
+      },
+      body: {
+        afterContent: 'New profile',
+        rationale: 'Observed during timer turn',
         signalKind: 'cat-declared',
-      });
-
-      assert.equal(res.statusCode, 200, res.body);
-      const [proposal] = await store.listPending(OWNER);
-      assert.ok(proposal, 'the profile-update route must have created a proposal');
-      await assertAnchoredToWakeRow(store, proposal.proposalId, 'thread_1', wake);
-    } finally {
-      await app.close();
-      rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
-
-  it('F260 — a scheduler-woken turn can propose an entity', async () => {
-    const { ApprovalIngress } = await load('domains/approval-hub/ApprovalIngress');
-    const { InvocationRegistry } = await load('domains/cats/services/agents/invocation/InvocationRegistry');
-    const { MessageStore } = await load('domains/cats/services/stores/ports/MessageStore');
-    const { InMemoryEntityProposalStore } = await load('domains/approval-hub/stores/ports/IEntityProposalStore');
-    const { callbackProposeEntityRoutes } = await load('routes/callback-propose-entity-routes');
-
-    const registry = new InvocationRegistry();
-    const messageStore = new MessageStore();
-    const store = new InMemoryEntityProposalStore();
-
-    const app = Fastify();
-    await app.register(callbackProposeEntityRoutes, {
-      registry,
-      entityProposalStore: store,
-      messageStore,
-      socketManager: socket(),
-      approvalIngress: new ApprovalIngress({ messageStore, socketManager: socket() }),
-    });
-    await app.ready();
-
-    try {
-      const wake = await appendSchedulerWakeRow(messageStore, 'thread_1');
-      const auth = await schedulerWokenAuth(registry, 'thread_1', wake.id);
-
-      const res = await post(app, '/api/callbacks/propose-entity', auth, {
+        clientRequestId: 'scheduler-profile',
+      },
+      result: {
+        proposalId: 'profile-on-wake',
+        status: 'pending',
+        messageId: 'profile-card',
+        diff: {
+          beforeRevision: '',
+          afterRevision: 'sha256:' + 'a'.repeat(64),
+          identical: false,
+          initialWrite: true,
+          addedLineCount: 1,
+          removedLineCount: 0,
+          hunkCount: 1,
+          unifiedDiff: '+New profile',
+        },
+      },
+    },
+    {
+      feature: 'F260',
+      action: 'entity.propose',
+      expected: 200,
+      async register(app, provider, registry) {
+        const { entityProposalPluginRoutes } = await load('routes/memory/entity-proposal-plugin-routes');
+        await app.register(entityProposalPluginRoutes, { provider, registry });
+      },
+      body: {
         entityId: 'concept:hold-ball-wake',
         entityType: 'concept',
         canonicalName: 'Hold-ball wake',
         aliases: ['持球唤醒'],
         stance: 'endorsed',
         visibilityScope: 'workspace',
-        provenance: [{ source: 'f167-scheduler-origin-integration' }],
-        rationale: 'Named during a timer-driven turn',
-        clientRequestId: 'f167-scheduler-origin-entity',
-      });
-
-      assert.equal(res.statusCode, 200, res.body);
-      await assertAnchoredToWakeRow(store, res.json().proposalId, 'thread_1', wake);
-    } finally {
-      await app.close();
-    }
-  });
-
-  it('F221 — a producer whose adapter permits a body-chosen origin gets no exemption on the same path', async () => {
-    // Not "this request's origin is unbound" — here it comes off the record exactly as F225's
-    // does. The catalog gate is per PRODUCER, not per request: F221's deriveTasteOriginRef
-    // prefers a body-supplied sourceMessageId with no equality check, so no request of its
-    // shape can be attested. This is the negative the earlier fabricated-F128 case should
-    // have been, and it is the case that dies if anyone widens the exemption back to global.
-    const { ApprovalIngress } = await load('domains/approval-hub/ApprovalIngress');
-    const { InvocationRegistry } = await load('domains/cats/services/agents/invocation/InvocationRegistry');
-    const { MessageStore } = await load('domains/cats/services/stores/ports/MessageStore');
-    const { InMemoryTasteProposalStore } = await load('domains/taste/stores/InMemoryTasteProposalStore');
-    const { callbackProposeTasteRoutes } = await load('routes/callback-propose-taste-routes');
-
-    const registry = new InvocationRegistry();
-    const messageStore = new MessageStore();
-    const store = new InMemoryTasteProposalStore();
-
-    const app = Fastify();
-    await app.register(callbackProposeTasteRoutes, {
-      registry,
-      tasteProposalStore: store,
-      socketManager: socket(),
-      approvalIngress: new ApprovalIngress({ messageStore, socketManager: socket() }),
-    });
-    await app.ready();
-
-    try {
-      const wake = await appendSchedulerWakeRow(messageStore, 'thread_1');
-      const auth = await schedulerWokenAuth(registry, 'thread_1', wake.id);
-
-      const res = await post(app, '/api/callbacks/propose-taste', auth, {
-        scene: 'A timer-driven turn tried to record a taste',
-        quote: 'The exemption must not follow the origin across producers',
+        provenance: [{ source: 'f167-scheduler-origin' }],
+        rationale: 'Named during timer turn',
+        clientRequestId: 'scheduler-entity',
+      },
+      result: { proposalId: 'entity-on-wake', status: 'pending', entityId: 'concept:hold-ball-wake' },
+    },
+    {
+      feature: 'F221',
+      action: 'taste.propose',
+      expected: 409,
+      async register(app, provider, registry) {
+        const { tasteProposalPluginRoutes } = await load('routes/memory/taste-proposal-plugin-routes');
+        await app.register(tasteProposalPluginRoutes, { provider, registry });
+      },
+      body: {
+        scene: 'Scheduled turn',
+        quote: 'Wake row is a system source',
         tags: ['cognitive-honesty'],
         dimension: 'cognitive-honesty',
         privacy: 'public',
-        clientRequestId: 'f167-scheduler-origin-taste',
-      });
-
-      assert.ok(res.statusCode >= 500, `expected the ingress to reject, got ${res.statusCode}`);
-      assert.match(
-        res.body,
-        /owner mismatch/i,
-        'must fail on the owner check specifically — any other 500 would pass this case for the wrong reason',
-      );
-      for (const proposal of await store.listPending(OWNER)) {
-        assert.notEqual((await store.getPublication(proposal.id))?.state, 'anchored');
-      }
-    } finally {
-      await app.close();
-    }
-  });
+        clientRequestId: 'scheduler-taste',
+      },
+      result: { statusCode: 409, error: 'origin_not_eligible' },
+    },
+  ]) {
+    it(
+      feature + ' forwards the authentic scheduler wake coordinate to the plugin and preserves its HTTP result',
+      async (t) => {
+        const { InvocationRegistry } = await load('domains/cats/services/agents/invocation/InvocationRegistry');
+        const { MessageStore } = await load('domains/cats/services/stores/ports/MessageStore');
+        const registry = new InvocationRegistry();
+        const wake = await appendSchedulerWakeRow(new MessageStore(), 'thread_1');
+        const auth = await schedulerWokenAuth(registry, 'thread_1', wake.id);
+        const app = Fastify();
+        t.after(() => app.close());
+        let forwarded = 0;
+        await register(
+          app,
+          {
+            async attempt(command, caller) {
+              await caller.assertCurrent();
+              assert.equal(command.operation, action);
+              assert.equal(command.input.clientRequestId, body.clientRequestId);
+              assert.equal(caller.originTriggerMessageId, wake.id);
+              assert.equal(caller.userId, OWNER);
+              assert.equal(caller.threadId, wake.threadId);
+              assert.equal(caller.invocationId, auth.invocationId);
+              forwarded++;
+              return { status: 'returned', value: result };
+            },
+          },
+          registry,
+        );
+        const slug = { F231: 'profile-update', F260: 'entity', F221: 'taste' }[feature];
+        const response = await post(app, '/api/callbacks/propose-' + slug, auth, body);
+        assert.equal(response.statusCode, expected, response.body);
+        assert.deepEqual(response.json(), expected === 409 ? { error: result.error } : result);
+        assert.equal(forwarded, 1);
+      },
+    );
+  }
 });

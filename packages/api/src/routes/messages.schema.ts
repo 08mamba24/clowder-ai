@@ -8,7 +8,6 @@ import {
   CONTEXT_ATTACHMENT_COMMENT_MAX_LENGTH,
   type ContextAttachment,
   ContextAttachmentsSchema,
-  catIdSchema,
   entrustedWorkClosureSpecV1Schema,
   entrustedWorkV1Schema,
   type FileContent,
@@ -114,20 +113,22 @@ export const sendMessageSchema = z
     contextAttachments: requestContextAttachmentsSchema,
     /** Legacy fallback only; preferred identity source is X-Cat-Cafe-User header. */
     userId: z.string().min(1).max(100).optional(),
-    /** Explicit structured targets (for example the composer Steer member picker). */
-    mentions: z.array(catIdSchema()).optional(),
+    /** Wire IDs outlive catalog membership; AgentRouter validates every first admission. */
+    mentions: z.array(z.string().min(1)).optional(),
+    /** Human-approved replacement recipients; public admission must not substitute them again. */
+    confirmedTargetCats: z.array(z.string().min(1)).min(1).max(50).optional(),
     threadId: z.string().min(1).max(100).optional(),
     /** Client-provided idempotency key (UUID). Optional — server generates one if absent. */
     idempotencyKey: z.string().uuid().optional(),
-    /** The authenticated sender consumes only this mounted owner draft revision on acceptance. */
+    /** A mounted revision, or `current` to capture the authenticated owner draft at admission. */
     composerDraftRevision: z.preprocess(
       (value) => (typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value),
-      z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+      z.union([z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), z.literal('current')]).optional(),
     ),
     /** F35: Message visibility. Default 'public'. 'whisper' requires whisperTo. */
     visibility: z.enum(['public', 'whisper']).optional(),
     /** F35: Whisper recipients. Required when visibility='whisper'. */
-    whisperTo: z.array(catIdSchema()).optional(),
+    whisperTo: z.array(z.string().min(1)).optional(),
     /** F264: author-declared work disposition. Missing uses the server product default. */
     messageDisposition: z.enum(['continue_current', 'next_work']).optional(),
     /** #699: ID of message being replied to (quote). */
@@ -155,6 +156,13 @@ export const sendMessageSchema = z
         path: ['whisperTo'],
       });
     }
+    if (data.confirmedTargetCats && data.visibility === 'whisper') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['confirmedTargetCats'],
+        message: 'Whispers retain their own exact recipients',
+      });
+    }
     if (!data.messageBundle) return;
 
     const incompatible: Array<[boolean, keyof typeof data, string]> = [
@@ -165,6 +173,7 @@ export const sendMessageSchema = z
         'messageBundle cannot include contextAttachments',
       ],
       [(data.mentions?.length ?? 0) > 0, 'mentions', 'messageBundle routes only through targetCats'],
+      [data.confirmedTargetCats !== undefined, 'confirmedTargetCats', 'messageBundle retains its own exact recipients'],
       [data.visibility === 'whisper', 'visibility', 'messageBundle cannot be a whisper'],
       [(data.whisperTo?.length ?? 0) > 0, 'whisperTo', 'messageBundle cannot include whisperTo'],
       [data.replyTo !== undefined, 'replyTo', 'messageBundle cannot include replyTo'],

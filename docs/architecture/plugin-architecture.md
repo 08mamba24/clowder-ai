@@ -151,6 +151,35 @@ before cleanup. Validation failures precede inventory writes. Standalone directo
 package.json retain the existing bounded copy path. Git installation can prepare a source through its
 existing declared build workflow; direct admission does not run source install/build scripts.
 
+## Optional panel close callback
+
+An opaque plugin panel can register `close.guard` with `value: true` through the existing
+`clowder-plugin-ui/v1` bridge. Host acknowledges the request. X and Escape then keep the iframe
+and its HTTP lifetime alive while sending `{channel, nonce, type: 'before-close'}` to that frame.
+The plugin finishes its current work and persists editable data before requesting `close`.
+On failure it sends `close.cancel` to enable another close attempt and shows the error inside its
+own editor. Source-window and nonce checks also apply to these messages. Unregistered panels
+keep their existing immediate close behavior. Plugin deactivation still invalidates the panel
+immediately; this callback cannot extend an installation's authority.
+Host waits 200ms before showing slow-save controls, while `close.cancel` offers recovery
+immediately. Discard confirmation reuses `ConfirmDialog` inside the native panel dialog,
+so it remains visible and usable when an embedding frame forbids native browser modals.
+The Host toolbar reserves its own themed surface above the plugin instead of covering it.
+
+## Conversation lifecycle contributions
+
+The Host dispatches declared `session.init`, `turn.init` and `turn.ended` hooks within
+the admitted conversation scope. The opening hook is read-only. To contribute
+`identity_context`, a package must declare `sessionIdentityWrite: true`, pass verified
+catalog admission and run within the admitted Owner scope. The Owner profile uses
+the same canonical renderer in native admission, preview and budget audit. A native session's
+accepted L0 remains frozen for that session's lifetime. Changes to a plugin, its
+opening contribution settings or the Owner profile affect the next native session.
+Disabling a contribution, disabling its plugin or uninstalling the plugin revokes its
+lifetime immediately. The Host emits observed delivery evidence only for a current
+lifetime and content that the provider actually accepted. Already accepted native
+L0 stays in the open session until the session is replaced.
+
 ## Verification boundaries
 
 Exercise package admission and lifecycle against isolated data, including invalid archives, revoked

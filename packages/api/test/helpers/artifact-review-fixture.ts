@@ -1,16 +1,16 @@
 import { createCatId, type TaskItem } from '@cat-cafe/shared';
 import type { StoredMessage } from '../../src/domains/cats/services/stores/ports/MessageStore.js';
 import type { Thread } from '../../src/domains/cats/services/stores/ports/ThreadStore.js';
-import type { ArtifactReviewStore } from '../../src/domains/collaborative-content/artifact-review/store.js';
+import type { ArtifactReviewStore } from '../../src/domains/collaborative-content/artifact-review/storage/store.js';
 import { ModificationPublicationGrants } from '../../src/domains/collaborative-content/modification/request-authority.js';
-import { F232PreparedArtifactReader } from '../../src/domains/growing/F232PreparedArtifactReader.js';
 import {
   type MediaReviewPrincipal,
   PublishedMediaAccess,
-} from '../../src/domains/video-studio/content-owner/published-media-access.js';
-import { PublishedMediaService } from '../../src/domains/video-studio/content-owner/published-media-service.js';
-import { PublishedMediaSource } from '../../src/domains/video-studio/content-owner/published-media-source.js';
-import { ProjectContentOwnerService } from '../../src/domains/video-studio/content-owner/service.js';
+} from '../../src/domains/content-owner/published-media-access.js';
+import { PublishedMediaService } from '../../src/domains/content-owner/published-media-service.js';
+import { PublishedMediaSource } from '../../src/domains/content-owner/published-media-source.js';
+import { ProjectContentOwnerService } from '../../src/domains/content-owner/service.js';
+import { F232PreparedArtifactReader } from '../../src/domains/growing/F232PreparedArtifactReader.js';
 
 export const reviewHuman: MediaReviewPrincipal = { userId: 'operator', actor: { kind: 'human', actorId: 'operator' } };
 export const reviewCat: MediaReviewPrincipal = {

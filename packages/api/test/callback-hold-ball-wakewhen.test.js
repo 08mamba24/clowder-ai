@@ -25,6 +25,7 @@ import {
   readDurableTerminalReceipt,
   settleDurableManagedGateJobFromRunner,
 } from '../dist/domains/managed-job/durable-managed-gate-job-store.js';
+import { readManagedJobRecovery } from '../dist/domains/managed-job/managed-job-recovery-ledger.js';
 import { tryAutoCancelPendingHolds } from '../dist/routes/messages.js';
 import { isolateManagedJobData } from './helpers/isolated-managed-job-data.js';
 
@@ -39,6 +40,16 @@ isolateManagedJobData();
  */
 function assertStatesTerminal(message, label) {
   assert.equal(message?.source?.meta?.cancelable, false, `${label} must state cancelable: false on its card`);
+}
+
+function productionWakeKey(task) {
+  const job = resolveManagedCommandJob(task);
+  assert.ok(job, 'the original hold must retain its durable job reference');
+  assert.equal(job.originTaskId, task.id);
+  const intent = readManagedJobRecovery(job)?.recovery.wakeIntent;
+  assert.equal(typeof intent?.key, 'string', 'the terminal job owns the production wake identity');
+  assert.equal(task.params.holdLifecycle.managedCommand.productionIntentKey, intent.key);
+  return intent.key;
 }
 
 describe('F167 Phase P: wakeWhen cancel/replace/delivery tests', () => {
@@ -328,11 +339,8 @@ describe('F167 Phase P: wakeWhen cancel/replace/delivery tests', () => {
         assert.equal(record.result.exitCode, 0);
         assert.equal(record.result.tailOutput, actorUserId);
         assert.deepEqual(deliveries, [{ threadId: thread.id, catId: 'codex', userId: thread.createdBy }]);
-        assert.equal(
-          deps._appendedMessages.filter((message) => message.idempotencyKey === `hold-ball-completion:${body.taskId}`)
-            .length,
-          1,
-        );
+        const wakeKey = productionWakeKey(deps.dynamicTaskStore.getById(body.taskId));
+        assert.equal(deps._appendedMessages.filter((message) => message.idempotencyKey === wakeKey).length, 1);
       } finally {
         cancelWakeWhenRunner(thread.id, 'codex');
         await app.close();
@@ -487,14 +495,16 @@ describe('F167 Phase P: wakeWhen cancel/replace/delivery tests', () => {
     },
     async () => {
       const { default: Database } = await import('better-sqlite3');
-      const { applyMigrations } = await import('../dist/domains/memory/schema.js');
+      const { initializeHostSchedulerSchema } = await import(
+        '../dist/infrastructure/scheduler/schema/host-scheduler-schema.js'
+      );
       const { DynamicTaskStore } = await import('../dist/infrastructure/scheduler/DynamicTaskStore.js');
       const { createServer } = await import('../../mcp-server/dist/index.js');
       const { handleHoldBall } = await import('../../mcp-server/dist/tools/callback-tools.js');
       const root = mkdtempSync(path.join(os.tmpdir(), 'f306-readonly-entry-'));
       const dbPath = path.join(root, 'scheduler.sqlite');
       const db = new Database(dbPath);
-      applyMigrations(db);
+      initializeHostSchedulerSchema(db);
       const store = new DynamicTaskStore(db);
       const deps = makeStubDeps({ dynamicTaskStore: store, threadStore });
       const app = await createApp(deps);
@@ -523,8 +533,8 @@ describe('F167 Phase P: wakeWhen cancel/replace/delivery tests', () => {
         });
       let heldId;
       try {
-        const command = `python3 -c 'import sqlite3; c=sqlite3.connect("file:${dbPath}?mode=ro",uri=True);print(c.execute("select count(*) from schema_version").fetchone()[0])'`;
-        const expected = String(db.prepare('select count(*) as n from schema_version').get().n);
+        const command = `python3 -c 'import sqlite3; c=sqlite3.connect("file:${dbPath}?mode=ro",uri=True);print(c.execute("select user_version from pragma_user_version").fetchone()[0])'`;
+        const expected = String(db.pragma('user_version', { simple: true }));
         const denied = await fetch(`${apiUrl}/api/callbacks/hold-ball`, {
           method: 'POST',
           headers: {
@@ -1515,7 +1525,7 @@ describe('F167 Phase P: wakeWhen cancel/replace/delivery tests', () => {
       'queued',
       'the wake remains under Queue custody until its canonical response terminal',
     );
-    assert.equal(wakeReceipts[0].idempotencyKey, `hold-ball-completion:${taskId}`);
+    assert.equal(wakeReceipts[0].idempotencyKey, productionWakeKey(managedHold));
     assert.equal(wakeReceipts[0].source?.meta?.taskId, taskId);
     assert.match(wakeReceipts[0].content, /completed-after-user-message/);
   });

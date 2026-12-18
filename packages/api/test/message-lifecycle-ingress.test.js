@@ -48,11 +48,14 @@ function createDependencies(overrides = {}) {
       emitToUser: mock.fn(),
     },
     router: {
+      previewTargets: async () => ({ targetCats: [], reason: { kind: 'default_cat' } }),
       resolveTargetsAndIntent: mock.fn(async () => ({
         targetCats: ['opus'],
+        routing_warnings: [],
         intent: { intent: 'execute' },
       })),
       resolveExplicitTargets: mock.fn(async (cats) => cats),
+      resolveAdmissionTargets: mock.fn((cats) => cats),
       resolveConversationTargetsAtAdmission: mock.fn(async (cats) => (cats.length > 0 ? cats : ['opus'])),
       routeExecution: mock.fn(async function* () {
         yield { type: 'done', catId: 'opus', timestamp: Date.now() };
@@ -575,6 +578,7 @@ describe('canonical message lifecycle ingress', () => {
   it('keeps whisper visibility while routing an idle target through the same Queue', async () => {
     dependencies.router.resolveTargetsAndIntent.mock.mockImplementation(async () => ({
       targetCats: ['codex'],
+      routing_warnings: [],
       intent: { intent: 'execute' },
     }));
 
@@ -599,6 +603,7 @@ describe('canonical message lifecycle ingress', () => {
   it('keeps an all-idle multi-target input in one source Queue row', async () => {
     dependencies.router.resolveTargetsAndIntent.mock.mockImplementation(async () => ({
       targetCats: ['opus', 'codex'],
+      routing_warnings: [],
       intent: { intent: 'execute' },
       hasMentions: true,
     }));
@@ -689,12 +694,13 @@ describe('canonical message lifecycle ingress', () => {
     }
   });
 
-  it('detects magic words against the durable Queue source identity', async () => {
+  it('notifies a declared consumer of the durable Queue source identity', async () => {
     await app.close();
     const detected = [];
     dependencies = createDependencies({
-      onMagicWordDetected: (hits, threadId, catId, messageId, ownerUserId) => {
-        detected.push({ hits, threadId, catId, messageId, ownerUserId });
+      inputAdmissions: {
+        active: () => true,
+        committed: (entry) => detected.push(entry),
       },
     });
     app = Fastify();
@@ -713,5 +719,7 @@ describe('canonical message lifecycle ingress', () => {
     assert.equal(detected.length, 1);
     assert.equal(detected[0].messageId, 'message-1');
     assert.equal(detected[0].ownerUserId, 'user-1');
+    assert.equal(detected[0].threadId, 'thread-1');
+    assert.deepEqual(Object.keys(detected[0]).sort(), ['catId', 'messageId', 'ownerUserId', 'threadId', 'timestamp']);
   });
 });

@@ -30,11 +30,6 @@ function makeInput(overrides = {}) {
     coCreatorHandles: '`@lang`',
     governanceDigest: '',
     mcpToolsSection: '',
-    packMasksBlock: null,
-    packWorkflowsBlock: null,
-    packGuardrailBlock: null,
-    packDefaultsBlock: null,
-    packWorldDriverSummary: null,
     mode: 'independent',
     chainIndex: null,
     chainTotal: null,
@@ -56,7 +51,6 @@ function makeInput(overrides = {}) {
     bootcampMemberCount: null,
     guidePromptLines: null,
     conciergeLines: null,
-    worldContext: null,
     alwaysOnDocsBlock: null,
     a2aBallCheckContent: null,
     handoffDecisionTreeContent: null,
@@ -254,25 +248,6 @@ describe('Turn resolvers D11-D21, R1-R2, N1', () => {
     assert.equal(result.vars.SKILL_NAME, 'tdd');
   });
 
-  it('D12 fires with a qualifying recent speaker', () => {
-    const input = makeInput({
-      activeParticipants: [
-        { catId: 'codex', label: '缅因猫(codex)', lastMessageAt: 1000 },
-        { catId: 'opus', label: '布偶猫(opus)', lastMessageAt: 2000 },
-      ],
-    });
-    const result = new mod.D12Resolver().resolve(input);
-    assert.equal(result.status, 'fired');
-    assert.equal(result.vars.RECENT_SPEAKER_LABEL, '缅因猫(codex)');
-  });
-
-  it('D12 skips when only self is active', () => {
-    const input = makeInput({
-      activeParticipants: [{ catId: 'opus', label: '布偶猫(opus)', lastMessageAt: 1000 }],
-    });
-    assert.equal(new mod.D12Resolver().resolve(input).status, 'skipped');
-  });
-
   it('D13 fires with routing policy', () => {
     const input = makeInput({ routingPolicyParts: 'review avoid @codex (recent conflict)' });
     const result = new mod.D13Resolver().resolve(input);
@@ -322,25 +297,6 @@ describe('Turn resolvers D11-D21, R1-R2, N1', () => {
   it('D17 fires with guide lines', () => {
     const input = makeInput({ guidePromptLines: '## Guide: Getting Started\nStep 1...' });
     assert.equal(new mod.D17Resolver().resolve(input).status, 'fired');
-  });
-
-  it('D18 fires with world context', () => {
-    const input = makeInput({
-      worldContext: {
-        worldName: 'Testworld',
-        worldStatus: 'active',
-        constitutionLine: 'Constitution: Be kind',
-        sceneName: 'Scene1',
-        sceneStatus: 'active',
-        charactersBlock: 'Characters:\n- Alice',
-        canonBlock: '',
-        recentEventsBlock: '',
-        careHintLine: '',
-      },
-    });
-    const result = new mod.D18Resolver().resolve(input);
-    assert.equal(result.status, 'fired');
-    assert.equal(result.vars.WORLD_NAME, 'Testworld');
   });
 
   it('D19 fires with always-on docs', () => {

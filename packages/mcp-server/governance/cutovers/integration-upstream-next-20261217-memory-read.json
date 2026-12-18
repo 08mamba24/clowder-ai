@@ -1,0 +1,129 @@
+{
+  "resource": {
+    "kind": "tightly-coupled-group",
+    "groupName": "memory-read-and-matter-find-entry",
+    "resourceFamilies": ["identity-proposal", "memory-matter", "memory-cue", "memory-read"],
+    "evidenceRef": "file:docs/architecture/memory/read-entry.md"
+  },
+  "retiredNames": [
+    "cat_cafe_drill_memory_cue",
+    "cat_cafe_propose_entity",
+    "cat_cafe_propose_event_memory_correction",
+    "cat_cafe_propose_profile_update",
+    "cat_cafe_propose_taste",
+    "cat_cafe_read_profile"
+  ],
+  "canonicalNames": ["cat_cafe_prepare_memory_context", "cat_cafe_read_memory"],
+  "expectedProfiles": {
+    "cat_cafe_prepare_memory_context": ["full"],
+    "cat_cafe_read_memory": [
+      "agent-key",
+      "desktop:cloud-pro-phase0",
+      "desktop:fable-phase0",
+      "desktop:live-companion",
+      "full",
+      "readonly"
+    ]
+  },
+  "rollbackRevision": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+  "composition": {
+    "protectedTargetSha": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+    "historicalManifestDigests": ["sha256:ca4ec9658ba180bbf0ae873548bc91537a7a23918c583e1eb1397714ae0b5d80"]
+  },
+  "layers": {
+    "mcp-definition": {
+      "status": "covered",
+      "consumers": [
+        "packages/mcp-server/src/canonical-server-tools.ts",
+        "packages/mcp-server/src/server-toolsets.ts",
+        "packages/mcp-server/src/tools/callback-tools.ts",
+        "packages/mcp-server/src/tools/evidence-tools.ts",
+        "packages/mcp-server/src/tools/file-tools.ts",
+        "packages/mcp-server/src/tools/index.ts",
+        "packages/mcp-server/src/tools/matter-memory-tools.ts",
+        "packages/mcp-server/src/tools/memory-cue-tools.ts",
+        "packages/mcp-server/src/tools/memory-find-matters.ts",
+        "packages/mcp-server/src/tools/memory-find.ts",
+        "packages/mcp-server/src/tools/memory-read-access.ts",
+        "packages/mcp-server/src/tools/read-memory-tools.ts"
+      ]
+    },
+    "runtime-catalog-profile": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/src/domains/cats/services/agents/invocation/RedisWatcherToolTickets.ts",
+        "packages/api/src/domains/cats/services/agents/invocation/WatcherToolTicket.ts",
+        "packages/api/src/domains/concierge/watcher/context/watcher-directory-read.ts",
+        "packages/api/src/domains/concierge/watcher/watcher-native-run.ts",
+        "packages/mcp-server/governance/mcp-surface-baseline.json",
+        "packages/mcp-server/src/canonical-server-tools.ts",
+        "packages/mcp-server/src/server-toolsets.ts"
+      ]
+    },
+    "prompt-l0": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/src/domains/memory/cue/format-memory-cues.ts",
+        "packages/api/src/domains/memory/cue/preparation/WorkPreparationService.ts",
+        "packages/api/src/domains/memory/matters/matter-opening-directory.ts",
+        "packages/shared/src/l0-input-capture.ts"
+      ]
+    },
+    "skill-convention": {
+      "status": "covered",
+      "consumers": [
+        "cat-cafe-skills/memory-search-best-practices/SKILL.md",
+        "cat-cafe-skills/refs/memory-routing-partial.md",
+        "cat-cafe-skills/rich-messaging/SKILL.md",
+        "packages/mcp-server/src/tools/remember-tool.ts"
+      ]
+    },
+    "fixture-test": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/test/f296-b3b3-post-compact-hook.test.js",
+        "packages/api/test/memory-read-production.test.js",
+        "packages/api/test/memory/matter-context.test.js",
+        "packages/api/test/watcher-budget-native.test.js",
+        "packages/api/test/watcher-budget-progress.test.js",
+        "packages/api/test/watcher-native-material-replay.test.js",
+        "packages/api/test/watcher-quiet-memory-native.test.js",
+        "packages/api/test/watcher-tool-policy.test.js",
+        "packages/mcp-server/test/matter-memory-tools.test.js",
+        "packages/mcp-server/test/memory-cue-tools.test.js",
+        "packages/mcp-server/test/memory-entry-subtraction.test.js",
+        "packages/mcp-server/test/memory-find.test.js",
+        "packages/mcp-server/test/read-find-cutover-manifest.test.ts",
+        "packages/mcp-server/test/read-memory-tools.test.js",
+        "packages/mcp-server/test/read-profile-tool.test.js",
+        "packages/mcp-server/test/remember-tool.test.js",
+        "packages/mcp-server/test/secret-tool-guard.test.ts",
+        "scripts/compile-system-prompt-l0.test.mjs"
+      ]
+    },
+    "eval": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": [
+        "cat_cafe_drill_memory_cue",
+        "cat_cafe_propose_entity",
+        "cat_cafe_propose_event_memory_correction",
+        "cat_cafe_propose_profile_update",
+        "cat_cafe_propose_taste",
+        "cat_cafe_read_profile"
+      ]
+    },
+    "observability": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": [
+        "cat_cafe_drill_memory_cue",
+        "cat_cafe_propose_entity",
+        "cat_cafe_propose_event_memory_correction",
+        "cat_cafe_propose_profile_update",
+        "cat_cafe_propose_taste",
+        "cat_cafe_read_profile"
+      ]
+    }
+  }
+}

@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import type { CodexAppServerJsonObject } from '../../cats/services/agents/providers/CodexAppServerEventMapper.js';
+import { join } from 'node:path';
+import { resolveActiveProjectRoot } from '../../../utils/active-project-root.js';
+import type { JsonRecord } from '../../../utils/json-record.js';
 import type { LiveNativeCredentials } from './live-native-credentials.js';
 
 export const LIVE_MEETING_TOOL_NAMES = [
@@ -18,8 +19,8 @@ export const LIVE_TASK_TOOL_NAMES = [
   'cat_cafe_close_entrusted_work',
 ] as const;
 
-function collabToolPolicy(household: boolean, meeting: boolean): CodexAppServerJsonObject {
-  const tools: CodexAppServerJsonObject = {};
+function collabToolPolicy(household: boolean, meeting: boolean): JsonRecord {
+  const tools: JsonRecord = {};
   if (household)
     Object.assign(tools, {
       cat_cafe_page_action_inspect: { approval_mode: 'approve' },
@@ -42,15 +43,15 @@ export async function buildLiveMcpConfig(input: {
   callbackEnv: Record<string, string>;
   mcpDistDir: string;
   allowedDirectories: readonly string[];
-  screenServer?: CodexAppServerJsonObject;
+  screenServer?: JsonRecord;
   householdToolsEnabled?: boolean;
   /** Enabled by the composition only after the meeting bundle and governed tools are loaded. */
   meetingToolsEnabled?: boolean;
-}): Promise<CodexAppServerJsonObject> {
+}): Promise<JsonRecord> {
   await input.credentials.bind(input.callbackEnv);
   if (!input.callbackEnv.CAT_CAFE_API_URL || input.allowedDirectories.length === 0)
     throw new Error('Live scope unavailable');
-  const servers: CodexAppServerJsonObject = {};
+  const servers: JsonRecord = {};
   const families =
     input.householdToolsEnabled === false ? (input.meetingToolsEnabled ? ['collab'] : []) : ['collab', 'memory'];
   for (const family of families) {
@@ -62,7 +63,7 @@ export async function buildLiveMcpConfig(input: {
       command: process.execPath,
       args: [entry],
       // Search returns repository-relative docs paths; file authority remains the explicit roots below.
-      cwd: resolve(input.mcpDistDir, '../../..'),
+      cwd: resolveActiveProjectRoot(),
       // Codex otherwise asks for approval of truthful open-world inspection, which Live cannot prompt for.
       // This only permits selection; the Host still requires a separate owner confirmation before any page effect.
       ...(family === 'collab'

@@ -5,13 +5,10 @@ import {
   respondContentTextSchema,
 } from '@cat-cafe/shared';
 import type { IMessageStore } from '../../../cats/services/stores/ports/MessageStore.js';
-import type {
-  MediaReviewPrincipal,
-  PublishedMediaAccess,
-} from '../../../video-studio/content-owner/published-media-access.js';
+import type { MediaReviewPrincipal, PublishedMediaAccess } from '../../../content-owner/published-media-access.js';
 import type { WorkspaceContentSourceService } from '../../../workspace/workspace-content-source.js';
-import type { TextModificationReturnIntent } from '../../artifact-review/return-store.js';
-import type { ArtifactReviewStore } from '../../artifact-review/store.js';
+import type { TextModificationReturnIntent } from '../../artifact-review/storage/return-store.js';
+import type { ArtifactReviewStore } from '../../artifact-review/storage/store.js';
 import { assertModificationSourceAuthority } from '../request-authority.js';
 import { ModificationTextExecution } from './text-execution.js';
 import { applyContentTextEdits, ModificationTextError } from './text-store.js';

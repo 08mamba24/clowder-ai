@@ -3,12 +3,12 @@ import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import Fastify from 'fastify';
 import { SHARED_MCP_FAMILIES } from '../../mcp-server/dist/shared-invocation-context.js';
-import { resolveConfiguredMemberMcpFamilies } from '../dist/config/capabilities/member-mcp-families.js';
-import { InvocationRegistry } from '../dist/domains/cats/services/agents/invocation/InvocationRegistry.js';
 import {
   prepareSessionCredentialFile,
   releaseInvocationCredentialFile,
-} from '../dist/domains/cats/services/agents/providers/session-credential-file.js';
+} from '../dist/config/capabilities/agent-mcp/mcp-session-credentials.js';
+import { resolveConfiguredMemberMcpFamilies } from '../dist/config/capabilities/member-mcp-families.js';
+import { InvocationRegistry } from '../dist/domains/cats/services/agents/invocation/InvocationRegistry.js';
 import { registerMemberMcpRoutes } from '../dist/routes/member-mcp.js';
 
 const root = process.env.F333_BENCH_ROOT;
@@ -80,7 +80,7 @@ process.on('message', async (message) => {
         CAT_CAFE_USER_ID: 'fixture-user',
         CAT_CAFE_THREAD_ID: `fixture-thread-${message.index}`,
       };
-      const prepared = prepareSessionCredentialFile('f333-benchmark', env);
+      const prepared = await prepareSessionCredentialFile('f333-benchmark', env);
       if (!prepared) throw new Error('fixture credential projection failed');
       scopes.set(message.index, { ...credentials, path: prepared.path });
       process.send({ id: message.id, ok: true, value: { apiUrl, workspaceRoot, credentialFile: prepared.path } });

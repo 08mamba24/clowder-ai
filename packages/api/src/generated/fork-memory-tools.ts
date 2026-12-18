@@ -3,9 +3,7 @@
 // from the canonical MCP tool registry. Regenerate after changing the registry.
 // The count is derived from the registry; never pin a literal length here.
 export const QODER_READONLY_MEMORY_TOOLS = Object.freeze([
-  'cat_cafe_graph_resolve',
   'cat_cafe_list_external_runtime_sessions',
-  'cat_cafe_list_recent',
   'cat_cafe_list_session_chain',
   'cat_cafe_read_external_runtime_session',
   'cat_cafe_read_file_slice',

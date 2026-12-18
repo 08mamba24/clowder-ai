@@ -5,7 +5,6 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { ManagedCommandWakeRecoverySweep } from '../dist/domains/ball-custody/ManagedCommandWakeRecoverySweep.js';
 import {
@@ -15,8 +14,8 @@ import {
   writeDurableGateRecord,
 } from '../dist/domains/managed-job/durable-managed-gate-job-store.js';
 import { ManagedJobService } from '../dist/domains/managed-job/ManagedJobService.js';
-import { applyMigrations } from '../dist/domains/memory/schema.js';
 import { DynamicTaskStore } from '../dist/infrastructure/scheduler/DynamicTaskStore.js';
+import { openHostSchedulerDatabase } from '../dist/infrastructure/scheduler/host-scheduler-database.js';
 import { registerHoldBallCancelRoutes } from '../dist/routes/callback-hold-ball-cancel-routes.js';
 
 async function fixture(t, { state = 'consumed', exitCode = 0, live = false } = {}) {
@@ -24,7 +23,7 @@ async function fixture(t, { state = 'consumed', exitCode = 0, live = false } = {
   const previous = { data: process.env.CAT_CAFE_DATA_DIR, locale: process.env.LC_ALL };
   process.env.CAT_CAFE_DATA_DIR = root;
   process.env.LC_ALL = 'zh_CN.UTF-8';
-  const db = new Database(':memory:');
+  const db = await openHostSchedulerDatabase(':memory:');
   t.after(() => {
     db.close();
     if (previous.data === undefined) delete process.env.CAT_CAFE_DATA_DIR;
@@ -33,7 +32,6 @@ async function fixture(t, { state = 'consumed', exitCode = 0, live = false } = {
     else process.env.LC_ALL = previous.locale;
     rmSync(root, { recursive: true, force: true });
   });
-  applyMigrations(db);
   const store = new DynamicTaskStore(db);
   const service = new ManagedJobService(root);
   const principal = { userId: 'fixture-user', threadId: 'fixture-thread', catId: 'fixture-cat' };

@@ -9,7 +9,17 @@ const RUNTIME_BRANCH = /(^|[\s'"=:/])runtime\/main-sync(?:[\s'";&|()<>{}]|$)/i;
 const REDIS_6399 =
   /(?:\b(?:redis-cli|redis-server|lsof|localhost|127\.0\.0\.1)\b[^\n;&|]*\b6399\b|\b6399\b[^\n;&|]*\b(?:redis|lsof|kill)\b)/i;
 
-export function classifyNativeTarget(raw, cwd, effect, ordinaryValueFallback, resolveSymlink) {
+/**
+ * The fifth argument carries two independent capabilities that both sides of the
+ * merge rely on: `isFilePath` (upstream: the operand is a filesystem path, so a
+ * Windows separator still names a runtime component) and `resolveSymlink`
+ * (fork: resolve a path alias, so a symlink pointing into a sanctuary cannot
+ * project as an ordinary target). A function value is the resolver; a boolean is
+ * the file-path flag.
+ */
+export function classifyNativeTarget(raw, cwd, effect, ordinaryValueFallback, isFilePath = false) {
+  const resolveSymlink = typeof isFilePath === 'function' ? isFilePath : undefined;
+  const filePath = typeof isFilePath === 'function' ? false : Boolean(isFilePath);
   const fetchTargets = fetchTargetText(raw);
   raw = fetchTargets ?? raw;
   const combined = `${cwd ?? ''}\n${raw}`;
@@ -17,7 +27,7 @@ export function classifyNativeTarget(raw, cwd, effect, ordinaryValueFallback, re
   // A filesystem-resolved symlink alias must not hide a sanctuary target: when
   // the caller supplies a resolver, an ordinary-looking absolute operand that
   // resolves into a runtime component projects as the sanctuary it points at.
-  if (typeof resolveSymlink === 'function') {
+  if (resolveSymlink) {
     for (const token of shellTargetTokens(raw)) {
       if (token.includes('*')) continue;
       // Absolute operands resolve directly; relative operands join against the
@@ -41,7 +51,8 @@ export function classifyNativeTarget(raw, cwd, effect, ordinaryValueFallback, re
   // A wildcard can select the runtime only for an effect we recognised. For a command we
   // could not read, `**/test/**` is a pathspec, not evidence of a runtime target.
   const runtimeGlob = effect !== 'unknown' ? runtimeComponentGlobTarget(raw, cwd) : undefined;
-  if (RUNTIME_COMPONENT.test(combined) || runtimeGlob) {
+  const runtimePaths = filePath && process.platform === 'win32' ? combined.replaceAll('\\', '/') : combined;
+  if (RUNTIME_COMPONENT.test(runtimePaths) || runtimeGlob) {
     return { kind: 'runtime_sanctuary', value: runtimeGlob ?? firstProtectedValue(raw, cwd) };
   }
   if (REDIS_6399.test(combined)) return { kind: 'redis_sanctuary', value: 'redis://127.0.0.1:6399' };
@@ -65,7 +76,8 @@ function isBroadRootTarget(raw, cwd, effect) {
   if (!['delete', 'repository_rewrite', 'process_control', 'service_mutation'].includes(effect)) {
     return false;
   }
-  if (shellTargetTokens(raw).some(isBroadRootSelector)) return true;
+  const tokens = shellTargetTokens(raw);
+  if (tokens.some(isBroadRootSelector)) return true;
 
   const broadCwd = typeof cwd === 'string' && isBroadRootSelector(cwd);
   if (broadCwd && /\b(?:find|rm|trash|unlink|rmdir|mv)\b[^;&|]*(?:^|\s)(?:\.|\.\/|\*)(?=$|[\s;&|])/i.test(raw)) {
@@ -73,7 +85,12 @@ function isBroadRootTarget(raw, cwd, effect) {
   }
   // `git reset --hard` (without -C) rewrites the checkout it runs in; in the shared main
   // checkout that discards other cats' uncommitted work.
-  return effect === 'repository_rewrite' && insideMainCheckout(cwd) && /^\s*git\s+reset\s+--hard\b/i.test(raw);
+  return (
+    effect === 'repository_rewrite' &&
+    insideMainCheckout(cwd) &&
+    (/^\s*git\s+reset\s+--hard\b/i.test(raw) ||
+      (tokens[0] === 'git' && tokens[1] === 'reset' && tokens.includes('--hard')))
+  );
 }
 
 export function insideMainCheckout(cwd) {

@@ -1,0 +1,130 @@
+{
+  "resource": {
+    "kind": "family",
+    "resourceFamily": "evidence-navigation"
+  },
+  "retiredNames": ["cat_cafe_graph_resolve", "cat_cafe_list_recent", "cat_cafe_prepare_message_search_answer"],
+  "canonicalNames": [],
+  "expectedProfiles": {},
+  "rollbackRevision": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+  "composition": {
+    "protectedTargetSha": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+    "historicalManifestDigests": [
+      "sha256:1d3c50a29c3837fd30a5204834a2c4e22f48b6021f3bb078eca3ea0642b2a06a",
+      "sha256:24298ec546350a9f6b5ea51b95b89cfb9c88970d97ea6c59c0313dfa9eb3cfc0"
+    ]
+  },
+  "layers": {
+    "mcp-definition": {
+      "status": "covered",
+      "consumers": [
+        "packages/mcp-server/src/agent-key-collaboration-contract.ts",
+        "packages/mcp-server/src/canonical-server-tools.ts",
+        "packages/mcp-server/src/tool-response-budget.ts",
+        "packages/mcp-server/src/tools/callback-tools.ts",
+        "packages/mcp-server/src/tools/evidence-tools.ts",
+        "packages/mcp-server/src/tools/index.ts",
+        "packages/mcp-server/src/tools/memory-find-context.ts",
+        "packages/mcp-server/src/tools/memory-find-graph.ts",
+        "packages/mcp-server/src/tools/memory-find-group.ts",
+        "packages/mcp-server/src/tools/memory-find-messages.ts",
+        "packages/mcp-server/src/tools/memory-find-recent.ts",
+        "packages/mcp-server/src/tools/memory-find.ts",
+        "packages/mcp-server/src/tools/source-reply.ts"
+      ]
+    },
+    "runtime-catalog-profile": {
+      "status": "covered",
+      "consumers": [
+        "desktop/companion-live/surface.mjs",
+        "packages/api/src/domains/concierge/live/live-native-work.ts",
+        "packages/mcp-server/governance/mcp-surface-baseline.json",
+        "packages/mcp-server/src/server-toolsets.ts"
+      ]
+    },
+    "prompt-l0": {
+      "status": "covered",
+      "consumers": [
+        ".claude/hooks/user-level/session-start-recall.sh",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "OPENCODE.md",
+        "assets/prompt-templates/l5-mcp-tools-index.md",
+        "packages/api/src/domains/cats/services/agents/routing/context-transport.ts",
+        "packages/api/src/domains/cats/services/context/rich-block-rules.ts",
+        "packages/api/src/domains/concierge/ConciergePromptSection.ts",
+        "packages/api/src/domains/concierge/conversation-duty.ts",
+        "packages/api/src/routes/perspectives.ts"
+      ]
+    },
+    "skill-convention": {
+      "status": "covered",
+      "consumers": [
+        "cat-cafe-skills/BOOTSTRAP.md",
+        "cat-cafe-skills/co-creation-storytelling/SKILL.md",
+        "cat-cafe-skills/convention-graph-discovery/SKILL.md",
+        "cat-cafe-skills/manifest.yaml",
+        "cat-cafe-skills/memory-search-best-practices/SKILL.md",
+        "cat-cafe-skills/refs/chatgpt-cloud-onboarding-guide.md",
+        "cat-cafe-skills/refs/gpt-pro-custom-instructions.md",
+        "cat-cafe-skills/refs/memory-routing-partial.md",
+        "cat-cafe-skills/refs/rich-blocks.md",
+        "cat-cafe-skills/refs/shared-rules.md",
+        "cat-cafe-skills/rich-messaging/SKILL.md",
+        "packages/web/src/lib/capability-tips.seed.json"
+      ]
+    },
+    "fixture-test": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/source-tests/f188-cold-start-fixtures.test.js",
+        "packages/api/test/agy-native-finish.test.js",
+        "packages/api/test/agy-native-progress.test.js",
+        "packages/api/test/f188-harness-consistency.test.js",
+        "packages/api/test/f317-live-native-work.test.ts",
+        "packages/api/test/fixtures/agy-stream-json/denied-mcp-turn.ndjson",
+        "packages/api/test/l0-compiler.test.js",
+        "packages/api/test/memory/coverage-search.test.js",
+        "packages/api/test/message-search-answer-callback.test.js",
+        "packages/api/test/message-search-answer-routing.test.js",
+        "packages/api/test/message-source-reply-flow.test.js",
+        "packages/api/test/root-md-slim.test.js",
+        "packages/api/test/system-prompt-builder.test.js",
+        "packages/mcp-server/test/deployment-brand.test.js",
+        "packages/mcp-server/test/desktop-mode.test.ts",
+        "packages/mcp-server/test/evidence-tools-nudge.test.js",
+        "packages/mcp-server/test/evidence-tools.test.js",
+        "packages/mcp-server/test/fixtures/f321-experience-tools-server.mjs",
+        "packages/mcp-server/test/live-companion-profile.test.ts",
+        "packages/mcp-server/test/memory-find-groups.test.js",
+        "packages/mcp-server/test/memory-find.test.js",
+        "packages/mcp-server/test/server-toolsets-annotations.test.ts",
+        "packages/mcp-server/test/source-reply-tools.test.js",
+        "packages/mcp-server/test/tool-registration.test.js",
+        "packages/web/src/components/reply-layers/__tests__/tool-action.test.ts",
+        "packages/web/src/hooks/__tests__/useRecallEvents.test.ts",
+        "test/hooks/session-start-recall.test.sh"
+      ]
+    },
+    "eval": {
+      "status": "covered",
+      "consumers": [
+        "docs/eval/f188-phase-f-cold-start-fixtures.md",
+        "packages/api/src/infrastructure/harness-eval/capability-wakeup/eval-capability-wakeup-trace-normalizers.ts",
+        "packages/api/src/infrastructure/harness-eval/capability-wakeup/eval-capability-wakeup-types.ts"
+      ]
+    },
+    "observability": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/src/domains/cats/services/tool-usage/ToolEventLog.ts",
+        "packages/api/src/domains/cats/services/tool-usage/derive-result-summary.ts",
+        "packages/api/src/domains/memory/RecallEventCorrelator.ts",
+        "packages/api/src/domains/memory/ToolUsageMetricsAggregator.ts",
+        "packages/web/src/components/reply-layers/tool-action.ts",
+        "packages/web/src/hooks/recall-tool-events.ts"
+      ]
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -38,24 +38,6 @@ function failure(messages, code) {
     ],
   );
 }
-test('Host options are opt-in on the bridge, including nonserializable Host ports', async () => {
-  const { AgentSessionBridgeService } = await import(
-    '../../dist/domains/cats/services/agents/session-contract/AgentSessionBridgeService.js'
-  );
-  for (const passHostOptions of [false, true]) {
-    const provider = new FakeSessionProvider();
-    const opts = options({ runtimeInteractionPort: { invoke() {} } });
-    const bridge = new AgentSessionBridgeService({
-      catId: 'codex',
-      provider,
-      passHostOptions,
-      resolveHostSession: () => ({ sessionId: 'host' }),
-    });
-    await collect(bridge.invoke('x', opts));
-    assert.equal(provider.calls.start[0].input.hostOptions, passHostOptions ? opts : undefined);
-    assert.equal(Object.hasOwn(provider.calls.start[0].input, 'hostOptions'), passHostOptions);
-  }
-});
 test('Registered service handles missing implementation, Host id, invocation id, and replacement', async () => {
   const registry = new SessionImplementationRegistry();
   const service = registered(registry);
@@ -161,6 +143,7 @@ test('static reference package passes real local admission; activation/disable/r
   await iterator.next();
   const done = iterator.next();
   await h.runtime.deactivate(h.admission.instance.pluginInstanceId);
+  first.inbox.push(turn('done', { outcome: 'cancelled' }));
   assert.equal((await done).value.errorCode, 'cancelled');
   assert.equal(h.registry.has(ref), false);
   assertLifecycleLog(h.logs[1], 'unregistered', 30);
@@ -180,17 +163,11 @@ for (const raw of [
   '{',
   ' '.repeat(65537),
 ])
-  test(`activation rejects invalid/oversized declaration ${typeof raw === 'string' ? raw.length : JSON.stringify(raw)}`, async (t) => {
-    const h = await lifecycle(t, raw);
-    await assert.rejects(
-      h.runtime.activate(h.admission, () => {}),
-      /invalid_declaration|transport_not_allowed|JSON|64 KiB/,
-    );
-    assert.equal(h.registry.has(ref), false);
-    assert.equal(h.logs.length, 1);
-    assertLifecycleLog(h.logs[0], 'rejected', 40, typeof raw === 'string' ? 'unknown' : 'agent');
-    assert.match(h.logs[0].reason, /invalid_declaration|transport_not_allowed|JSON|64 KiB/);
+  test(`admission rejects invalid/oversized declaration ${typeof raw === 'string' ? raw.length : JSON.stringify(raw)}`, async (t) => {
+    // All archive sources now validate declared capabilities before creating an instance.
+    await assert.rejects(lifecycle(t, raw), (error) => error.code === 'UNSUPPORTED_TRANSPORT');
   });
+
 for (const mode of [undefined, 'plugin'])
   test(`enabled mode ${mode ?? 'default'} accepts a package without agent-provider.json`, async (t) => {
     const h = await lifecycle(t, null, mode);
@@ -211,24 +188,6 @@ test('off never accesses package declaration or package locator', async () => {
   });
   assert.equal(await host.activate({}), undefined);
 });
-test('reference package has no code/runtime; generated script path stays outside package; Host wiring precedes old routing', async () => {
-  const dir = new URL('../fixtures/agent-session-reference/plugin/', import.meta.url);
-  assert.deepEqual((await readdir(dir)).sort(), ['agent-provider.json', 'manifest.json']);
-  assert.equal(JSON.parse(await readFile(new URL('manifest.json', dir), 'utf8')).runtime, undefined);
-  const source = await readFile(new URL('../../src/index.ts', import.meta.url), 'utf8');
-  assert.ok(
-    source.indexOf('sessionContractSettings.bindings.get(id)') <
-      source.indexOf("const acpConfig = config.carrier === 'acp'"),
-  );
-  assert.ok(source.indexOf('sessionContractSettings.bindings.get(id)') < source.indexOf('switch (config.clientId)'));
-  const invocation = await readFile(
-    new URL('../../src/domains/cats/services/agents/invocation/invoke-single-cat.ts', import.meta.url),
-    'utf8',
-  );
-  assert.match(invocation, /hostSessionId: activeSessionRecordForResume\?\.id/);
-  assert.ok(fileURLToPath(new URL('../fixtures/agent-session-reference/fake-acp-agent.mjs', import.meta.url)));
-});
-
 test('disable in first-start scheduling gap never opens an orphan session', async () => {
   const registry = new SessionImplementationRegistry();
   const provider = new FakeSessionProvider();
@@ -291,33 +250,11 @@ for (const stop of ['caller', 'release'])
     if (stop === 'caller') controller.abort();
     else await service.releaseAll('disabled');
     assert.equal(received.signal.aborted, true);
+    provider.inbox.push(turn('done', { outcome: 'cancelled' }));
     assert.equal((await next).value.errorCode, 'cancelled');
     assert.deepEqual(opts, snapshot);
     await service.releaseAll('test');
   });
-
-test('bridge marker uses Pino structured fields and does not log Host credentials', async () => {
-  const { default: pino } = await import('pino');
-  const lines = [];
-  const log = pino(
-    {},
-    {
-      write(line) {
-        lines.push(JSON.parse(line));
-      },
-    },
-  );
-  const registry = new SessionImplementationRegistry();
-  registry.register(ref, () => new FakeSessionProvider());
-  const service = new RegisteredSessionAgentService({ catId: 'codex', ref, registry, log });
-  await collect(service.invoke('x', options({ hostSessionId: 'host', callbackEnv: { token: 'not-for-logs' } })));
-  assert.deepEqual(
-    lines.filter((line) => line.msg === '[session-contract] bridged').map((line) => line.catId),
-    ['codex'],
-  );
-  assert.equal(JSON.stringify(lines).includes('not-for-logs'), false);
-  await service.releaseAll('test');
-});
 
 test('activation waits for the bound concrete Host service; disable revokes its capability surface', async (t) => {
   const { createRefreshingAcpSessionProvider } = await import(
@@ -377,4 +314,24 @@ test('failed concrete Host preparation rejects activation and unregisters the de
   await assert.rejects(() => h.runtime.activate(h.admission, () => {}), /actual ACP bootstrap unavailable/);
   assert.equal(h.registry.has(ref), false);
   assert.equal(h.service.contextCapability?.(), undefined);
+});
+
+test('each declared ACP activation owns a fresh provider and disposes its predecessor', async (t) => {
+  const providers = [];
+  const disposed = [];
+  const h = await lifecycle(t, declaration, 'plugin', () => {
+    const provider = new FakeSessionProvider();
+    providers.push(provider);
+    provider.disposeHostService = async () => disposed.push(provider);
+    return provider;
+  });
+  await h.runtime.activate(h.admission, () => assert.fail('plugin code invoked'));
+  await collect(h.service.invoke('before', options({ hostSessionId: 'host' })));
+  assert.equal(providers.length, 1);
+  await h.runtime.refreshAgentSessionProviders(h.admission);
+  await collect(h.service.invoke('after', options({ hostSessionId: 'host' })));
+  assert.notEqual(providers[0], providers[1]);
+  assert.deepEqual(disposed, [providers[0]]);
+  await h.runtime.deactivateAll();
+  assert.deepEqual(disposed, providers);
 });

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
+import { GH_COHORT_FILES } from './native-effect-gh-cohort.mjs';
 import { constrainedGhApiOperation } from './native-effect-github-classifier.mjs';
 import { observedGhOperation } from './native-effect-invocation-targets.mjs';
 
@@ -28,10 +29,15 @@ afterEach(() => {
 function runtimeWrapperFixture({ tamper = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gh-wrapper-chain-'));
   roots.push(root);
-  const dir = join(root, 'cat-cafe-runtime', 'scripts', 'guarded-bin');
-  mkdirSync(dir, { recursive: true });
+  const component = join(root, 'cat-cafe-runtime');
+  // The guard trusts a managed entry only together with the package-local modules it
+  // would load (the reviewed cohort), exactly like a staged deployment.
+  for (const file of GH_COHORT_FILES) {
+    mkdirSync(dirname(join(component, file)), { recursive: true });
+    copyFileSync(resolve(file), join(component, file));
+  }
+  const dir = join(component, 'scripts', 'guarded-bin');
   const wrapper = join(dir, 'gh');
-  copyFileSync(resolve('scripts/guarded-bin/gh'), wrapper);
   chmodSync(wrapper, 0o755);
   if (tamper) writeFileSync(wrapper, '#!/bin/sh\nexec gh "$@"\n');
   return { root, wrapper };

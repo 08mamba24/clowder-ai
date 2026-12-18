@@ -9,8 +9,8 @@ describe('Phase 2: Cron trigger + ContextSpec', () => {
 
   beforeEach(async () => {
     db = new Database(':memory:');
-    const schema = await import('../../dist/domains/memory/schema.js');
-    schema.applyMigrations(db);
+    const schema = await import('../../dist/infrastructure/scheduler/schema/host-scheduler-schema.js');
+    schema.initializeHostSchedulerSchema(db);
     RunLedger = (await import('../../dist/infrastructure/scheduler/RunLedger.js')).RunLedger;
     TaskRunnerV2 = (await import('../../dist/infrastructure/scheduler/TaskRunnerV2.js')).TaskRunnerV2;
     ledger = new RunLedger(db);
@@ -62,19 +62,6 @@ describe('Phase 2: Cron trigger + ContextSpec', () => {
       assert.equal(rows.length, 1);
       assert.equal(rows[0].outcome, 'RUN_DELIVERED');
       runner.stop();
-    });
-
-    it('getNextCronMs returns positive ms for valid expression', async () => {
-      const { getNextCronMs } = await import('../../dist/infrastructure/scheduler/cron-utils.js');
-      const ms = getNextCronMs('0 9 * * *');
-      assert.ok(typeof ms === 'number');
-      assert.ok(ms > 0, 'next cron occurrence should be in the future');
-      assert.ok(ms <= 24 * 60 * 60 * 1000, 'daily cron should fire within 24h');
-    });
-
-    it('getNextCronMs throws for invalid expression', async () => {
-      const { getNextCronMs } = await import('../../dist/infrastructure/scheduler/cron-utils.js');
-      assert.throws(() => getNextCronMs('invalid cron'), /invalid|parse|validation|resolve/i);
     });
   });
 

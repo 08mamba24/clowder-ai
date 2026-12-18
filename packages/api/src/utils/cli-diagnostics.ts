@@ -14,6 +14,7 @@
 
 import type { CliDiagnostics, CliErrorReasonCode } from '@cat-cafe/shared';
 import { CLASSIFIER_PATTERNS } from './cli-error-patterns.js';
+import { cliInstallHint, isKnownCliCommand } from './cli-resolve.js';
 import { sanitizeCliStderr } from './sanitize-cli-stderr.js';
 
 // F212 Phase B: CliDiagnostics + CliErrorReasonCode hoisted to @cat-cafe/shared so the web
@@ -100,7 +101,11 @@ const REASON_TEXT: Record<CliErrorReasonCode, { summary: string; hint: string }>
   },
   spawn_failed: {
     summary: 'CLI 进程无法启动',
-    hint: '检查 CLI 是否已安装（`which codex` / `which claude` 等）和文件权限。',
+    hint: 'ENOENT：检查 CLI 入口、工作目录和 PATH（Windows 用 where，其他系统用 which）。EACCES/EPERM：检查文件权限或安全软件拦截。UNKNOWN/ENOEXEC：错误码不能确定具体原因，请检查入口文件完整性与系统兼容性，必要时按 CLI 官方说明重新安装。展开详细诊断查看启动证据，并用 invocationId 关联后端日志。',
+  },
+  cli_not_found: {
+    summary: 'CLI 未找到',
+    hint: '请检查当前执行环境的 PATH 或 CLI 命令配置；若尚未安装，再安装对应 CLI 后重试。',
   },
   context_window_exceeded: {
     summary: '对话上下文超长',
@@ -351,9 +356,27 @@ export function extractUpstreamRequestId(text: string): string | undefined {
   return /\brequest ID\s+([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\b/i.exec(text)?.[1];
 }
 
+/** Recent context has no causal classification and must never trigger recovery. */
+export function buildCliDiagnosticContext(args: {
+  rawText: string;
+  debugRef: CliDiagnostics['debugRef'];
+}): CliDiagnostics | undefined {
+  const safeExcerpt = redactNonHomePaths(sanitizeCliStderr(args.rawText)).trim().slice(0, 1000);
+  if (!safeExcerpt) return undefined;
+  return {
+    publicSummary: '近期 CLI 诊断（仅供排查）',
+    publicHint: '这些日志可能来自先前回合，不代表本轮故障原因。',
+    safeExcerpt,
+    excerptSource: 'unknown_raw',
+    debugRef: args.debugRef,
+  };
+}
+
 export function buildCliDiagnostics(args: {
   rawText: string;
   debugRef: CliDiagnostics['debugRef'];
+  /** A fixed category accepted from a trusted native adapter, without provider text. */
+  classifiedReason?: CliErrorReasonCode;
   /** Harness-owned argv flags for this exact invocation; operator args must never enter this list. */
   managedArgvFlags?: readonly string[];
   /** F212 Phase D (AC-D3): CC structured result error message (errors[] / result fields from a
@@ -397,7 +420,7 @@ export function buildCliDiagnostics(args: {
   const classificationContext: CliErrorClassificationContext = {
     ...(args.managedArgvFlags ? { managedArgvFlags: args.managedArgvFlags } : {}),
   };
-  const reasonCode = classifyCliError(args.rawText, classificationContext);
+  const reasonCode = args.classifiedReason ?? classifyCliError(args.rawText, classificationContext);
   const additionalHomePaths = args.additionalHomePaths;
   const excerptRawText = args.safeExcerptRawText ?? args.rawText;
   const classifierSafeExcerpt = reasonCode
@@ -665,5 +688,35 @@ export function buildSilentCompletionDiagnostic(input: {
           ),
     // Self-built structured payload — safe like Phase D's 'cc_structured' channel
     excerptSource: 'cc_structured',
+  };
+}
+
+/**
+ * Structured diagnostic when the current execution context cannot resolve a provider CLI.
+ *
+ * A missing binary is detected before any spawn, so this payload deliberately carries
+ * no exit code and no `safeExcerpt`: inventing either would claim evidence that does
+ * not exist. Check current-context resolution first; install only if absent. The reasonCode is
+ * excluded from F222 auto-issue triggering (user-environment state, not our defect).
+ *
+ * `publicLabel` is only used for a custom wrapper and must be a fixed, path-safe
+ * description (for example `Codex CLI`). Known commands keep their bare command name
+ * and shared install hint. Never pass a raw configured executable path here.
+ */
+export function buildCliNotFoundDiagnostic(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+  publicLabel?: string,
+): CliDiagnostics {
+  const knownCommand = isKnownCliCommand(command);
+  const label = knownCommand ? `${command} CLI` : (publicLabel ?? '自定义 CLI');
+  const installHint = knownCommand ? cliInstallHint(command, platform) : undefined;
+  return {
+    reasonCode: 'cli_not_found',
+    publicSummary: `${label} 未找到`,
+    publicHint: installHint
+      ? `请检查当前执行环境的 PATH 或该成员的 CLI 命令配置；若尚未安装，可运行 ${installHint} 安装后重试。`
+      : '请检查该成员配置的自定义 CLI 命令或路径，确认可执行后重试。',
+    debugRef: { command: knownCommand ? command : label, signal: null },
   };
 }

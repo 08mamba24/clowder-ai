@@ -23,21 +23,13 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv-provider.js';
 import { SERVER_INSTRUCTIONS } from './server-instructions.js';
-import {
-  registerAudioToolset,
-  registerCollabToolset,
-  registerFinanceToolset,
-  registerLimbToolset,
-  registerMemoryToolset,
-  registerSignalToolset,
-  type ToolsetEnv,
-} from './server-toolsets.js';
+import { registerSessionToolset, type ToolsetEnv } from './server-toolsets.js';
 import { parseSharedInvocationContext, type SharedInvocationContext } from './shared-invocation-context.js';
 import { withInvocationCredentials } from './tools/invocation-auth.js';
 
 export type { ToolsetEnv } from './server-toolsets.js';
 
-export type MemberToolFamily = 'collab' | 'memory' | 'signals' | 'limb' | 'audio' | 'finance';
+export type MemberToolFamily = 'collab' | 'memory' | 'signals' | 'limb' | 'audio';
 
 export interface MemberGatewayCredentialContext {
   invocationId: string;
@@ -100,6 +92,30 @@ const FORWARDED_HEADER_NAMES = [
 
 /** Credentials must never ride in the URL. */
 const QUERY_CREDENTIAL_PARAMS = ['token', 'access_token', 'authorization', 'api_key'] as const;
+const LOOPBACK_ADDRESSES = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];
+
+/**
+ * The local-only boundary every shared Host MCP door keeps: no proxy-forwarded request, and for
+ * shared transport no browser Origin and no non-loopback peer (also used by F333 /api/browser-mcp).
+ */
+export function sharedRequestBoundaryRejection(
+  req: Pick<IncomingMessage, 'headers' | 'socket' | 'url'>,
+  options: { shared: boolean },
+):
+  | { status: 403; error: 'forwarded_headers_rejected' | 'shared_loopback_only' | 'query_credentials_rejected' }
+  | undefined {
+  for (const name of FORWARDED_HEADER_NAMES)
+    if (req.headers[name] !== undefined) return { status: 403, error: 'forwarded_headers_rejected' };
+  if (
+    options.shared &&
+    (req.headers.origin !== undefined || !LOOPBACK_ADDRESSES.includes(req.socket.remoteAddress ?? ''))
+  )
+    return { status: 403, error: 'shared_loopback_only' };
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  for (const key of QUERY_CREDENTIAL_PARAMS)
+    if (url.searchParams.has(key)) return { status: 403, error: 'query_credentials_rejected' };
+  return undefined;
+}
 
 function readHeader(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
@@ -115,12 +131,11 @@ function sendJson(res: ServerResponse, status: number, payload: Record<string, u
 }
 
 const FAMILY_REGISTRARS: Record<MemberToolFamily, (server: McpServer, env: ToolsetEnv) => void> = {
-  collab: registerCollabToolset,
-  memory: registerMemoryToolset,
-  signals: registerSignalToolset,
-  limb: registerLimbToolset,
-  audio: registerAudioToolset,
-  finance: registerFinanceToolset,
+  collab: (server, env) => registerSessionToolset(server, ['collab'], env),
+  memory: (server, env) => registerSessionToolset(server, ['memory'], env),
+  signals: (server, env) => registerSessionToolset(server, ['signals'], env),
+  limb: (server, env) => registerSessionToolset(server, ['limb'], env),
+  audio: (server, env) => registerSessionToolset(server, ['audio'], env),
 };
 
 /**
@@ -151,32 +166,16 @@ export function createMemberGatewayHandler(
       return;
     }
 
-    for (const name of FORWARDED_HEADER_NAMES) {
-      if (req.headers[name] !== undefined) {
-        sendJson(res, 403, { error: 'forwarded_headers_rejected' });
-        return;
-      }
-    }
-
     const url = new URL(req.url ?? '/', 'http://localhost');
     const shared = url.searchParams.get('shared') === '1';
-    if (
-      shared &&
-      (req.headers.origin !== undefined ||
-        !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? ''))
-    ) {
-      sendJson(res, 403, { error: 'shared_loopback_only' });
+    const rejection = sharedRequestBoundaryRejection(req, { shared });
+    if (rejection) {
+      sendJson(res, rejection.status, { error: rejection.error });
       return;
     }
     if (Number(req.headers['content-length'] ?? 0) > 1024 * 1024) {
       sendJson(res, 413, { error: 'request_too_large' });
       return;
-    }
-    for (const key of QUERY_CREDENTIAL_PARAMS) {
-      if (url.searchParams.has(key)) {
-        sendJson(res, 403, { error: 'query_credentials_rejected' });
-        return;
-      }
     }
 
     const invocationId = readHeader(req, INVOCATION_HEADER);
@@ -327,8 +326,14 @@ export function createMemberGatewayHandler(
               : {}),
           },
           async () => {
-            for (const family of new Set(families)) {
-              if (!deps.createMcpServer) FAMILY_REGISTRARS[family]?.(server as McpServer, context.toolsetEnv);
+            if (!deps.createMcpServer) {
+              if (context.toolsetEnv.visibleToolNames) {
+                // One combined registration preserves the projection's global order.
+                registerSessionToolset(server as McpServer, [...new Set(families)], context.toolsetEnv);
+              } else {
+                for (const family of new Set(families))
+                  FAMILY_REGISTRARS[family]?.(server as McpServer, context.toolsetEnv);
+              }
             }
             await server.connect(transport);
             await transport.handleRequest(req, res, parsedBody);

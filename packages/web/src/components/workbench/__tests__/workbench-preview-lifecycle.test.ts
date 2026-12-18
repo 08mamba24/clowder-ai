@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, expect, it } from 'vitest';
 import { createMessagePublicationSurface } from '../message-publication-surface';
 import { createPublicationSurface } from '../publication-surface';
@@ -46,7 +47,6 @@ it('replaces the declared preview at its own index and atomically remaps active 
   expect(replaced.split).toEqual({ primarySurfaceId: file.id, secondarySurfaceId: second.id });
   expect(replaced.surfaces[0]?.navigationOrigin).toBe(originB);
   expect(replaced.recentlyClosed).toContainEqual(first);
-  expect(replaced.sidecar).toBeNull();
 });
 
 it('promotes a preview without remounting its owner or changing its original return coordinate', () => {

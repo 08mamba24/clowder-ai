@@ -4,18 +4,21 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { resolveAcpMcpServers } from '../dist/config/capabilities/agent-mcp/acp-mcp-resolver.js';
 import {
   readCapabilitiesConfigState,
   resolveServersForCat,
 } from '../dist/config/capabilities/capability-orchestrator.js';
-import { bindInvocationPluginMcpView } from '../dist/config/capabilities/invocation-plugin-mcp-view.js';
+import {
+  bindInvocationPluginMcpView,
+  invocationPluginMcpIssues,
+} from '../dist/config/capabilities/invocation-plugin-mcp-view.js';
 import { readInvocationMcpConfig } from '../dist/config/capabilities/invoke-mcp-config.js';
 import {
   pluginMcpExposureProject,
   projectLocalPluginMcpCapabilities,
 } from '../dist/config/capabilities/plugin-mcp-exposure.js';
 import { readCapabilitySnapshot } from '../dist/domains/capabilities/capability-read-service.js';
-import { resolveAcpMcpServers } from '../dist/domains/cats/services/agents/providers/acp/acp-mcp-resolver.js';
 
 const id = 'plugin:dev.local-music:native';
 const config = () => ({ version: 2, capabilities: [] });
@@ -34,6 +37,26 @@ const view = (root, change = {}) => ({
     },
   ],
 });
+
+for (const blocked of [false, true]) {
+  test(`unavailable local policy stays out of config and reports status only to an allowed member: blocked=${blocked}`, async (t) => {
+    const root = await rootFixture(t);
+    const selected = view(root, { isCurrent: () => false });
+    if (blocked) selected.entries[0].installationPolicy.blockedCats = ['codex'];
+    const iterator = bindInvocationPluginMcpView(
+      () =>
+        (async function* () {
+          yield { servers: resolveServersForCat(config(), 'codex'), issues: invocationPluginMcpIssues() };
+        })(),
+      selected,
+      member(root),
+    );
+    const { servers, issues } = (await iterator.next()).value;
+    assert.deepEqual(servers, []);
+    assert.equal(issues.length, blocked ? 0 : 1);
+    if (!blocked) assert.equal(issues[0].reasonCode, 'plugin_activation_unavailable');
+  });
+}
 
 async function rootFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'local-mcp-policy-'));
@@ -141,7 +164,7 @@ test('ordinary ACP discovery consumes the same new local installation policy', a
   const iterator = bindInvocationPluginMcpView(
     () =>
       (async function* () {
-        yield await resolveAcpMcpServers(root, [], undefined, {
+        yield await resolveAcpMcpServers(root, [], {
           mcpSupport: true,
           catId: 'codex',
           capabilitiesConfig: config(),

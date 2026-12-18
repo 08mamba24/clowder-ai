@@ -10,20 +10,16 @@ import { fileURLToPath } from 'node:url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_TEMPLATE_PATH = join(__dirname, '..', '..', '..', '..', 'cat-template.json');
 
-const { createAcpServiceForConfig } = await import(
-  '../../dist/domains/cats/services/agents/providers/acp/AcpServiceFactory.js'
+const { bootstrapCatCatalog } = await import('../../dist/config/cat-catalog-store.js');
+const { prepareConfiguredAcpMember } = await import(
+  '../../dist/domains/cats/services/agents/session-contract/configured-acp-member.js'
 );
-const { resolveAcpMcpServers } = await import(
-  '../../dist/domains/cats/services/agents/providers/acp/acp-mcp-resolver.js'
-);
+const { resolveAcpMcpServers } = await import('../../dist/config/capabilities/agent-mcp/acp-mcp-resolver.js');
 const { getAcpConfig, loadCatConfig, toAllCatConfigs, _resetCachedConfig } = await import(
   '../../dist/config/cat-config-loader.js'
 );
-const { dshOmitsAcpSessionMcp } = await import(
+const { dshOmitsAcpSessionMcp, prepareDshAcpSpawnForProject } = await import(
   '../../dist/domains/cats/services/agents/providers/acp/dsh-acp-bootstrap.js'
-);
-const { resolveZcodeAcpAdapterPath } = await import(
-  '../../dist/domains/cats/services/agents/providers/acp/zcode/zcode-acp-bootstrap.js'
 );
 
 const SLIM_MCP = [
@@ -82,7 +78,6 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
   it('resolves Grok Build to ACP stdio and DSH to dsh-acp-demo with family MCP in --config', async () => {
     const { projectRoot, templatePath } = isolateTemplate();
     const fixture = writeDshFixture();
-    const poolRegistry = new Map();
     _resetCachedConfig();
     await withDshRoot(fixture.root, async () => {
       try {
@@ -121,87 +116,24 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
         assert.equal(zcode.mcpSupport, true, 'parity: zcode receives the family MCP surface like every member');
         assert.deepEqual(zcodeAcp.mcpWhitelist ?? [], []);
 
-        const zcodeBinDir = mkdtempSync(join(tmpdir(), 'zcode-bin-'));
-        const zcodeBin = join(zcodeBinDir, 'zcode.cjs');
-        writeFileSync(zcodeBin, '#!/usr/bin/env node\n');
-        const zcodeHome = join(zcodeBinDir, 'isolated-home');
-        const prevZcodeBin = process.env.CAT_CAFE_ZCODE_BIN;
-        const prevAnthropic = process.env.ANTHROPIC_API_KEY;
-        const prevZcodeHome = process.env.CAT_CAFE_ZCODE_HOME;
-        process.env.CAT_CAFE_ZCODE_BIN = zcodeBin;
-        process.env.ANTHROPIC_API_KEY = 'sk-test-zcode-assembly';
-        process.env.CAT_CAFE_ZCODE_HOME = zcodeHome;
-        const grokService = await createAcpServiceForConfig({
+        assert.ok(grokAcp.startupArgs.includes('agent') && grokAcp.startupArgs.includes('stdio'));
+        const dshSpawn = await prepareDshAcpSpawnForProject({
+          command: dshAcp.command,
+          args: dshAcp.startupArgs,
           projectRoot,
-          profileId: 'grok-build',
-          config: grok,
-          effectiveModel: grok.defaultModel,
-          acpConfig: grokAcp,
-          poolRegistry,
-          log: { info() {}, warn() {} },
+          bootstrapCwd: projectRoot,
+          model: dsh.defaultModel,
+          mcpWhitelist: dshAcp.mcpWhitelist,
+          mcpSupport: true,
+          catId: dsh.id,
         });
-        const dshService = await createAcpServiceForConfig({
-          projectRoot,
-          profileId: 'dsh',
-          config: dsh,
-          effectiveModel: dsh.defaultModel,
-          acpConfig: dshAcp,
-          poolRegistry,
-          log: { info() {}, warn() {} },
-        });
-        const zcodeService = await createAcpServiceForConfig({
-          projectRoot,
-          profileId: 'zcode',
-          config: zcode,
-          effectiveModel: zcode.defaultModel,
-          acpConfig: zcodeAcp,
-          poolRegistry,
-          log: { info() {}, warn() {} },
-        });
-        if (prevZcodeBin === undefined) delete process.env.CAT_CAFE_ZCODE_BIN;
-        else process.env.CAT_CAFE_ZCODE_BIN = prevZcodeBin;
-        if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
-        else process.env.ANTHROPIC_API_KEY = prevAnthropic;
-        if (prevZcodeHome === undefined) delete process.env.CAT_CAFE_ZCODE_HOME;
-        else process.env.CAT_CAFE_ZCODE_HOME = prevZcodeHome;
-        rmSync(zcodeBinDir, { recursive: true, force: true });
-
-        assert.ok(grokService, 'Grok Build AgentService must not be skipped');
-        assert.ok(dshService, 'DeepSeek Harness AgentService must not be skipped when ACP demo is present');
-        assert.ok(zcodeService, 'ZCode AgentService must not be skipped when zcode.cjs is present');
-        assert.equal(grokService.catId, 'grok-build');
-        assert.equal(dshService.catId, 'dsh');
-        assert.equal(zcodeService.catId, 'zcode');
-
-        const grokSpawn = JSON.parse(grokService.pool.spawnSignature);
-        const dshSpawn = JSON.parse(dshService.pool.spawnSignature);
-        const zcodeSpawn = JSON.parse(zcodeService.pool.spawnSignature);
-        assert.notEqual(zcodeSpawn.cmd, 'zcode', 'must not send ACP frames to zcode app-server');
-        assert.equal(zcodeSpawn.cmd, process.execPath);
-        assert.equal(zcodeSpawn.args[0], resolveZcodeAcpAdapterPath());
-        assert.equal(grokSpawn.cmd, 'grok');
-        assert.ok(
-          grokSpawn.args.includes('agent') && grokSpawn.args.includes('stdio'),
-          `Grok spawn args must start ACP stdio, got ${JSON.stringify(grokSpawn.args)}`,
-        );
-        assert.notEqual(dshSpawn.cmd, 'dsh', 'must not speak ACP to the headless dsh CLI');
-        assert.equal(dshSpawn.cmd, process.execPath);
+        assert.ok(dshSpawn.ok, dshSpawn.ok ? undefined : dshSpawn.error.message);
+        assert.equal(dshSpawn.command, process.execPath);
         assert.equal(dshSpawn.args[0], fixture.bin);
-        // Cwd contract (upstream verified-bootstrap model): the spawn runs from
-        // the pool-verified ACP bootstrap cwd, not the dsh composition dir. The
-        // overlay --config path below is absolute, so harness config and plugin
-        // resolution do not depend on the spawn cwd.
-        assert.match(dshSpawn.cwd, /cat-cafe-acp-bootstrap/, 'DSH ACP spawns from the verified bootstrap cwd');
-        const configIdx = dshSpawn.args.indexOf('--config');
-        assert.ok(configIdx >= 0, `DSH spawn must pass --config, got ${JSON.stringify(dshSpawn.args)}`);
-        const overlayPath = dshSpawn.args[configIdx + 1];
+        const overlayPath = dshSpawn.overlayPath;
         assert.equal(dirname(overlayPath), fixture.configDir);
         assert.match(basename(overlayPath), /^cat-cafe-dsh-acp\.[a-f0-9]{64}\.cordis\.yml$/);
-        assert.notEqual(
-          dshSpawn.args[configIdx + 1],
-          join(fixture.root, 'examples', 'acp-agent', 'cordis.yml'),
-          'Hub argv must be the sibling overlay, not official-only cordis.yml',
-        );
+        assert.deepEqual(dshSpawn.args.slice(-2), ['--config', overlayPath]);
         const overlayYaml = readFileSync(overlayPath, 'utf-8');
         assert.match(
           overlayYaml,
@@ -222,7 +154,6 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
         assert.ok(overlayYaml.includes('mcp-client'), 'plugin name must be a path containing mcp-client');
         assert.doesNotMatch(overlayYaml, /name: '@deepseek-ai\/dsh-mcp-client'/);
       } finally {
-        await Promise.all([...poolRegistry.values()].map((pool) => pool.closeAll?.()));
         _resetCachedConfig();
         rmSync(projectRoot, { recursive: true, force: true });
         rmSync(fixture.root, { recursive: true, force: true });
@@ -232,7 +163,6 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
 
   it('skips DSH registration when the official ACP demo is missing', async () => {
     const { projectRoot, templatePath } = isolateTemplate();
-    const poolRegistry = new Map();
     const prevRoot = process.env.CAT_CAFE_DSH_ROOT;
     const prevConfig = process.env.CAT_CAFE_DSH_ACP_CONFIG;
     const prevPath = process.env.PATH;
@@ -244,25 +174,14 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
       const all = toAllCatConfigs(loadCatConfig(templatePath));
       const dshAcp = getAcpConfig('dsh', projectRoot);
       assert.ok(dshAcp);
-      const warnings = [];
-      const dshService = await createAcpServiceForConfig({
-        projectRoot,
-        profileId: 'dsh',
-        config: all.dsh,
-        effectiveModel: all.dsh.defaultModel,
-        acpConfig: dshAcp,
-        poolRegistry,
-        log: {
-          info() {},
-          warn(_payload, message) {
-            warnings.push(String(message ?? _payload));
-          },
-        },
-      });
-      assert.equal(dshService, null, 'missing dsh-acp-demo must skip, not spawn bare dsh');
-      assert.ok(
-        warnings.some((message) => message.includes('dsh-acp-demo') || message.includes('ACP stdio')),
-        `skip warning should mention the ACP demo, got ${JSON.stringify(warnings)}`,
+      await assert.rejects(
+        prepareConfiguredAcpMember({
+          projectRoot,
+          config: all.dsh,
+          model: all.dsh.defaultModel,
+          acpConfig: dshAcp,
+        }),
+        (error) => error.reason?.code === 'ACP_BOOTSTRAP_UNAVAILABLE' && /dsh-acp-demo|ACP stdio/.test(error.message),
       );
     } finally {
       if (prevRoot === undefined) delete process.env.CAT_CAFE_DSH_ROOT;
@@ -270,7 +189,6 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
       if (prevConfig === undefined) delete process.env.CAT_CAFE_DSH_ACP_CONFIG;
       else process.env.CAT_CAFE_DSH_ACP_CONFIG = prevConfig;
       process.env.PATH = prevPath;
-      await Promise.all([...poolRegistry.values()].map((pool) => pool.closeAll?.()));
       _resetCachedConfig();
       rmSync(projectRoot, { recursive: true, force: true });
     }
@@ -282,11 +200,13 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
       const grokAcp = getAcpConfig('grok-build', projectRoot);
       const dshAcp = getAcpConfig('dsh', projectRoot);
       assert.ok(grokAcp && dshAcp);
-      const grokServers = await resolveAcpMcpServers(projectRoot, grokAcp.mcpWhitelist ?? [], undefined, {
+      const grokServers = await resolveAcpMcpServers(projectRoot, grokAcp.mcpWhitelist ?? [], {
+        capabilitiesConfig: null,
         mcpSupport: true,
         catId: 'grok-build',
       });
-      const dshServers = await resolveAcpMcpServers(projectRoot, dshAcp.mcpWhitelist ?? [], undefined, {
+      const dshServers = await resolveAcpMcpServers(projectRoot, dshAcp.mcpWhitelist ?? [], {
+        capabilitiesConfig: null,
         mcpSupport: true,
         catId: 'dsh',
       });
@@ -320,8 +240,8 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
       mkdirSync(dirname(catalogPath), { recursive: true });
       writeFileSync(catalogPath, JSON.stringify({ version: template.version, breeds }));
 
-      // getAcpConfig resolves template + catalog from projectRoot and runs the
-      // read-time migration (with atomic write-back) on the catalog.
+      const original = readFileSync(catalogPath, 'utf-8');
+      // Member reads project compatibility without mutating the stored catalog.
       for (const catId of ['grok-build', 'dsh']) {
         assert.deepEqual(
           getAcpConfig(catId, projectRoot)?.mcpWhitelist,
@@ -330,8 +250,10 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
         );
       }
 
-      // Migration persists to disk (atomic write-back) and is idempotent.
-      const persisted = JSON.parse(readFileSync(catalogPath, 'utf-8'));
+      assert.equal(readFileSync(catalogPath, 'utf-8'), original);
+      bootstrapCatCatalog(projectRoot, templatePath);
+      const saved = readFileSync(catalogPath, 'utf-8');
+      const persisted = JSON.parse(saved);
       for (const breedId of ['grok-build', 'dsh']) {
         const persistedBreed = persisted.breeds.find((breed) => breed.id === breedId);
         assert.deepEqual(
@@ -345,6 +267,8 @@ describe('Grok Build and DeepSeek Harness member assembly', () => {
           `${breedId}: reload from the upgraded catalog stays at the shipped 7`,
         );
       }
+      bootstrapCatCatalog(projectRoot, templatePath);
+      assert.equal(readFileSync(catalogPath, 'utf-8'), saved);
     } finally {
       _resetCachedConfig();
       rmSync(projectRoot, { recursive: true, force: true });

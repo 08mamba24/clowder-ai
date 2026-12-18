@@ -1,8 +1,11 @@
 /** Shared pure format boundary for read-only account snapshots and explicit legacy migration. */
+
+import { isAbsolute } from 'node:path';
 import type { AccountConfig, CredentialEntry } from '@cat-cafe/shared';
 import { z } from 'zod';
 import { codexManagedAccountSchema } from './codex-account-schema.js';
 import { refStore } from './ref-store.js';
+import { googleCloudAccountSchema } from './google-cloud-account.js';
 
 export class AccountStoreVerdictError extends Error {}
 
@@ -26,6 +29,22 @@ const quotaItems = z.array(
 // modelAliases / envVars are NOT z.record: Zod's record parser silently drops the
 // own-key "__proto__" (R19), which made dual-root equality treat a populated
 // alias map as empty and accept both-equal. Parse those maps with refStore.
+export const accountQuotaObservationSchema = z.object({
+  owner: z.object({ accountRef: z.string(), userId: z.string(), workspaceId: z.string() }).optional(),
+  observedAt: z.number(),
+  status: z.enum(['ok', 'unavailable', 'unsupported']),
+  source: z.literal('codex_official_readonly'),
+  items: quotaItems,
+  error: z.string().optional(),
+  credentialVersion: z.string().optional(),
+  failure: z
+    .object({
+      kind: z.enum(['renewal_required', 'signin_required', 'service_unreachable']),
+      officialDetail: z.string().max(500).optional(),
+    })
+    .optional(),
+  lastSuccess: z.object({ observedAt: z.number(), items: quotaItems }).optional(),
+});
 const accountSchema = z
   .object({
     authType: z.enum(['oauth', 'api_key']),
@@ -34,28 +53,16 @@ const accountSchema = z
     displayName: z.string().optional(),
     models: z.array(z.string()).optional(),
     codex: codexManagedAccountSchema.optional(),
+    agy: z
+      .object({ storage: z.literal('cli_file'), credentialHome: z.string().refine(isAbsolute) })
+      .strict()
+      .optional(),
     claude: z
       .object({ kind: z.literal('long_lived_token') })
       .strict()
       .optional(),
-    quota: z
-      .object({
-        owner: z.object({ accountRef: z.string(), userId: z.string(), workspaceId: z.string() }).optional(),
-        observedAt: z.number(),
-        status: z.enum(['ok', 'unavailable', 'unsupported']),
-        source: z.literal('codex_official_readonly'),
-        items: quotaItems,
-        error: z.string().optional(),
-        credentialVersion: z.string().optional(),
-        failure: z
-          .object({
-            kind: z.enum(['renewal_required', 'signin_required', 'service_unreachable']),
-            officialDetail: z.string().max(500).optional(),
-          })
-          .optional(),
-        lastSuccess: z.object({ observedAt: z.number(), items: quotaItems }).optional(),
-      })
-      .optional(),
+    googleCloud: googleCloudAccountSchema.optional(),
+    quota: accountQuotaObservationSchema.optional(),
   })
   .passthrough();
 const credentialSchema = z
@@ -108,6 +115,17 @@ export function parseStoredAccount(value: unknown, source: string): AccountConfi
   const envVars = parseStringRecord(raw.envVars, source);
   const parsed = accountSchema.safeParse({ ...raw, authType: normalizeLegacyAuthType(raw.authType) });
   if (!parsed.success) malformedAccountStore(source);
+  if (
+    parsed.data.agy &&
+    (parsed.data.authType !== 'oauth' ||
+      parsed.data.clientId !== 'google' ||
+      parsed.data.codex ||
+      parsed.data.claude ||
+      parsed.data.googleCloud ||
+      parsed.data.baseUrl ||
+      parsed.data.envVars)
+  )
+    malformedAccountStore(source);
   if (
     parsed.data.claude &&
     (parsed.data.authType !== 'oauth' ||
@@ -179,6 +197,7 @@ export function canonicalizeAccount(account: AccountConfig) {
     ...(Object.keys(aliases).length ? { modelAliases: aliases } : {}),
     ...(Object.keys(envVars).length ? { envVars } : {}),
     ...(account.codex ? { codex: account.codex } : {}),
+    ...(account.agy ? { agy: account.agy } : {}),
     ...(account.claude ? { claude: account.claude } : {}),
     ...(account.quota ? { quota: account.quota } : {}),
   };

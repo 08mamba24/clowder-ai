@@ -4,7 +4,7 @@ import type { ITaskStore } from '../cats/services/stores/ports/TaskStore.js';
 import type { IThreadStore } from '../cats/services/stores/ports/ThreadStore.js';
 import { readPublicationReviewContexts } from '../collaborative-content/artifact-review/publication-contexts.js';
 import { ArtifactReviewService } from '../collaborative-content/artifact-review/service.js';
-import { ArtifactReviewStore } from '../collaborative-content/artifact-review/store.js';
+import { ArtifactReviewStore } from '../collaborative-content/artifact-review/storage/store.js';
 import { ModificationPublicationGrants } from '../collaborative-content/modification/request-authority.js';
 import { ModificationTargetService } from '../collaborative-content/modification/target-service.js';
 import { ContentTextModificationService } from '../collaborative-content/modification/text/text-service.js';
@@ -14,12 +14,12 @@ import type { VideoProjectMessageAuthority } from '../collaborative-content/work
 import { WorkspaceContentReviewService } from '../collaborative-content/workspace-review/service.js';
 import { VideoProjectReviewService } from '../collaborative-content/workspace-review/video-project-review-service.js';
 import type { VideoProjectReviewPort } from '../collaborative-content/workspace-review/video-project-review-source.js';
+import { GlobalArtifactWorkLineageResolver } from '../content-owner/global-artifact-work-lineage.js';
+import { PublishedMediaAccess } from '../content-owner/published-media-access.js';
+import { PublishedMediaService } from '../content-owner/published-media-service.js';
+import { PublishedMediaSource } from '../content-owner/published-media-source.js';
+import type { ProjectContentOwnerService } from '../content-owner/service.js';
 import type { RoutingDispatchPreflightPort } from '../routing-context/RoutingDispatchPreflightPort.js';
-import { GlobalArtifactWorkLineageResolver } from '../video-studio/content-owner/global-artifact-work-lineage.js';
-import { PublishedMediaAccess } from '../video-studio/content-owner/published-media-access.js';
-import { PublishedMediaService } from '../video-studio/content-owner/published-media-service.js';
-import { PublishedMediaSource } from '../video-studio/content-owner/published-media-source.js';
-import type { ProjectContentOwnerService } from '../video-studio/content-owner/service.js';
 import type { VideoProjectScreeningService } from '../video-studio/project/screening-service.js';
 import type { WorkspaceContentSourceService } from '../workspace/workspace-content-source.js';
 import { createArtifactReviewRecoveryTaskSpec } from './ArtifactReviewRecoveryTaskSpec.js';
@@ -66,7 +66,12 @@ export function createArtifactReviewIntegration(deps: {
     ...(deps.workspace ? { workspace: deps.workspace } : {}),
     ...(deps.evolution ? { evolution: deps.evolution } : {}),
   });
-  const media = new PublishedMediaService({ owner: deps.owner, access, sources });
+  const media = new PublishedMediaService({
+    owner: deps.owner,
+    access,
+    sources,
+    workTitle: (reference, userId) => store.works.get(userId, reference.contentRef, reference.ownerRevision)?.title,
+  });
   const globalArtifactWorkLineage = new GlobalArtifactWorkLineageResolver({
     owner: deps.owner,
     access,

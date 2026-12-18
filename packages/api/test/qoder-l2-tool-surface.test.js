@@ -26,6 +26,9 @@ const api = await import(
   join(here, '..', 'dist', 'domains', 'cats', 'services', 'agents', 'providers', 'QoderAgentService.js')
 );
 const mcp = await import(join(here, '..', '..', 'mcp-server', 'dist', 'server-toolsets.js'));
+const { callbackOnlyToolNames } = await import(
+  join(here, '..', '..', 'mcp-server', 'dist', 'canonical-tool-registry.js')
+);
 
 const namesOf = (tools) => tools.map((tool) => tool.name).sort();
 
@@ -38,14 +41,18 @@ test('F317 L2: qoder readonly-memory allowlist equals the canonical projection f
   // The capability bit must actually narrow the surface: the default readonly
   // mount advertises callback-only tools the Qoder mount cannot call. Compare
   // sets, never a pinned literal count.
-  const defaultReadonly = namesOf(mcp.buildMemoryTools({ readonly: true, hasAgentKey: false, agentKeyUnion: false }));
+  const defaultReadonlyTools = mcp.buildMemoryTools({ readonly: true, hasAgentKey: false, agentKeyUnion: false });
+  const defaultReadonly = namesOf(defaultReadonlyTools);
   const withheld = defaultReadonly.filter((name) => !qoderSurface.includes(name));
   assert.ok(
     withheld.length > 0,
     'callbackCredentials=false must withhold at least one callback-only tool from the Qoder mount',
   );
+  // "Only callback-only tools may be withheld" follows the registry's declared authorization
+  // paths, so decide it from those declarations rather than a pinned tool name.
+  const callbackOnly = callbackOnlyToolNames(defaultReadonlyTools);
   assert.deepEqual(
-    withheld.filter((name) => name !== 'cat_cafe_get_recall_metrics'),
+    withheld.filter((name) => !callbackOnly.has(name)),
     [],
     `only callback-only tools may be withheld; unexpected withheld set: ${JSON.stringify(withheld)}`,
   );

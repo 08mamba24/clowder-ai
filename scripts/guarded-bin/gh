@@ -230,9 +230,11 @@ async function runLeaseCarrier(argv) {
 // secret helpers only after the read-only carrier has answered or refused, so a
 // read-only runtime without the lib mount can still start. Every non-read-only
 // invocation loads the same helpers before it inspects or forwards any content.
+// The read cache is resolved through the same gate: it lives in scripts/lib too.
 const { prepareSecretSafeSend } = await import('../lib/secret-outbound-args.mjs');
 const { assertSecretFree } = await import('../lib/secret-payload-files.mjs');
 const { executeSecretSafeCommand } = await import('../lib/secret-command-execution.mjs');
+const { withIsolatedGhReadCache } = await import('../lib/gh-read-cache.mjs');
 
 let prepared;
 try {
@@ -295,14 +297,14 @@ function commandArgs() {
       index += hostname.width;
       continue;
     }
-    if (arg === 'pr') {
+    if (arg === 'pr' || arg === 'issue') {
       index += 1;
       while (index < args.length) {
         const inheritedRepository = valueOptionAt(index, VALUE_OPTION_ALIASES.repository);
         if (!inheritedRepository) break;
         index += inheritedRepository.width;
       }
-      return ['pr', ...args.slice(index)];
+      return [arg, ...args.slice(index)];
     }
     if (!arg.startsWith('-')) return args.slice(index);
     index += 1;
@@ -410,4 +412,8 @@ try {
 } catch {
   fail('secret_send_blocked', 'content was unsafe or could not be inspected; use explicit body/file input.');
 }
-process.exit(await executeSecretSafeCommand(delegate, prepared.args, { ...process.env, PATH: delegatePath }));
+process.exit(
+  await withIsolatedGhReadCache(commandArgs(), { ...process.env, PATH: delegatePath }, (env) =>
+    executeSecretSafeCommand(delegate, prepared.args, env),
+  ),
+);

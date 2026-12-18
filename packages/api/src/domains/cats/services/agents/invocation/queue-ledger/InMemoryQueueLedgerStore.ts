@@ -21,7 +21,57 @@ export class InMemoryQueueLedgerStore implements QueueLedgerStore {
 
   private readonly privateAdmissions = new InMemoryQueueLedgerPrivateAdmissions();
 
+  replayPrivateAdmissionNow(entry: QueueLedgerEntry): QueueLedgerEnqueueResult | null {
+    const verdict = this.privateAdmissions.verdict(entry.threadId, entry);
+    if (verdict === 'unseen') return null;
+    if (verdict === 'conflict') return { outcome: 'conflict', entries: [] };
+    const current = this.getNow(entry.threadId, entry.id);
+    return { outcome: 'replayed', entries: current ? [current] : [] };
+  }
+
+  async replayPrivateAdmission(entry: QueueLedgerEntry): Promise<QueueLedgerEnqueueResult | null> {
+    return this.replayPrivateAdmissionNow(entry);
+  }
+
   enqueueNow(entries: readonly QueueLedgerEntry[], maxQueuedUserEntries?: number): QueueLedgerEnqueueResult {
+    if (entries.some((entry) => entry.threadId !== entries[0]?.threadId))
+      throw new Error('queue ledger enqueue must be one thread');
+    return this.enqueueAcrossThreadsNow(entries, maxQueuedUserEntries);
+  }
+
+  /** Preflight every thread before the first synchronous write of a failed-result transaction. */
+  enqueueAcrossThreadsNow(
+    entries: readonly QueueLedgerEntry[],
+    maxQueuedUserEntries?: number,
+  ): QueueLedgerEnqueueResult {
+    if (entries.length === 0) throw new Error('queue ledger enqueue requires at least one row');
+    const groups = new Map<string, QueueLedgerEntry[]>();
+    for (const entry of entries) {
+      const group = groups.get(entry.threadId) ?? [];
+      group.push(entry);
+      groups.set(entry.threadId, group);
+    }
+    const plans = [...groups.values()].map((group) => this.prepareEnqueueNow(group, maxQueuedUserEntries));
+    const refused = plans.find((plan) => plan.outcome === 'conflict' || plan.outcome === 'full');
+    if (refused) return refused;
+    for (const plan of plans) {
+      if (plan.outcome !== 'enqueued') continue;
+      const threadId = plan.entries[0]!.threadId;
+      const inserted = plan.entries.map(cloneQueueLedgerEntry);
+      this.rows.set(threadId, [...(this.rows.get(threadId) ?? []), ...inserted]);
+      this.messageIndex.index(threadId, inserted);
+      this.privateAdmissions.remember(threadId, inserted);
+    }
+    return {
+      outcome: plans.some((plan) => plan.outcome === 'enqueued') ? 'enqueued' : 'replayed',
+      entries: plans.flatMap((plan) => plan.entries),
+    };
+  }
+
+  private prepareEnqueueNow(
+    entries: readonly QueueLedgerEntry[],
+    maxQueuedUserEntries?: number,
+  ): QueueLedgerEnqueueResult {
     if (entries.length === 0) throw new Error('queue ledger enqueue requires at least one row');
     for (const entry of entries) assertQueueLedgerEntry(entry);
     const threadId = entries[0]?.threadId;
@@ -36,7 +86,11 @@ export class InMemoryQueueLedgerStore implements QueueLedgerStore {
     if (existingEntries.length === entries.length) {
       return existingEntries.every((entry, index) => {
         const input = entries[index];
-        return input !== undefined && queueLedgerAdmissionsMatch(entry, input);
+        if (!input) return false;
+        const verdict = this.privateAdmissions.verdict(threadId, input);
+        // Pending targets shrink as members start or stop; the original
+        // immutable receipt still owns private-input admission identity.
+        return verdict === 'unseen' ? queueLedgerAdmissionsMatch(entry, input) : verdict === 'replay';
       })
         ? { outcome: 'replayed', entries: existingEntries.map(cloneQueueLedgerEntry) }
         : { outcome: 'conflict', entries: [] };
@@ -44,9 +98,12 @@ export class InMemoryQueueLedgerStore implements QueueLedgerStore {
     // Settled means "this identity already won admission": a live row, or a retired private row
     // whose receipt outlived it. A replay of either must never become a second execution — but a
     // different envelope reusing a settled key is a conflict, never a silent admission.
-    const verdicts = entries.map((entry, index) =>
-      existing[index] !== undefined ? 'replay' : this.privateAdmissions.verdict(threadId, entry),
-    );
+    const verdicts = entries.map((entry, index) => {
+      const receipt = this.privateAdmissions.verdict(threadId, entry);
+      if (receipt !== 'unseen') return receipt;
+      const live = existing[index];
+      return live ? (queueLedgerAdmissionsMatch(live, entry) ? 'replay' : 'conflict') : 'unseen';
+    });
     if (verdicts.includes('conflict')) return { outcome: 'conflict', entries: [] };
     const settled = verdicts.map((verdict) => verdict !== 'unseen');
     if (settled.every(Boolean)) {
@@ -67,12 +124,7 @@ export class InMemoryQueueLedgerStore implements QueueLedgerStore {
         return { outcome: 'full', entries: [] };
       }
     }
-    const inserted = entries.map(cloneQueueLedgerEntry);
-    current.push(...inserted);
-    this.rows.set(threadId, current);
-    this.messageIndex.index(threadId, inserted);
-    this.privateAdmissions.remember(threadId, inserted);
-    return { outcome: 'enqueued', entries: inserted.map(cloneQueueLedgerEntry) };
+    return { outcome: 'enqueued', entries: entries.map(cloneQueueLedgerEntry) };
   }
 
   async enqueue(
@@ -258,16 +310,24 @@ export class InMemoryQueueLedgerStore implements QueueLedgerStore {
   }
 
   /** Used only inside the synchronous Message/Queue Append recovery transaction. */
-  replaceAppendRecoveryNow(expected: QueueLedgerEntry | null, entry: QueueLedgerEntry): void {
-    assertQueueLedgerEntry(entry);
-    const current = this.getNow(entry.threadId, entry.id);
+  replaceAppendRecoveryNow(expected: QueueLedgerEntry | null, entry: QueueLedgerEntry | null): void {
+    const identity = entry ?? expected;
+    if (!identity) return;
+    if (entry) assertQueueLedgerEntry(entry);
+    const current = this.getNow(identity.threadId, identity.id);
     if (JSON.stringify(current) !== JSON.stringify(expected)) throw new Error('Append recovery Queue changed');
-    const rows = this.rows.get(entry.threadId) ?? [];
-    const index = rows.findIndex((row) => row.id === entry.id);
-    if (index < 0) rows.push(cloneQueueLedgerEntry(entry));
-    else rows[index] = cloneQueueLedgerEntry(entry);
-    this.rows.set(entry.threadId, rows);
-    this.messageIndex.index(entry.threadId, [entry]);
+    const rows = this.rows.get(identity.threadId) ?? [];
+    const index = rows.findIndex((row) => row.id === identity.id);
+    if (entry) {
+      if (index < 0) rows.push(cloneQueueLedgerEntry(entry));
+      else rows[index] = cloneQueueLedgerEntry(entry);
+      this.rows.set(entry.threadId, rows);
+      this.messageIndex.index(entry.threadId, [entry]);
+    } else {
+      if (index >= 0) rows.splice(index, 1);
+      this.messageIndex.unindex(identity.threadId, [identity]);
+      if (!rows.length) this.rows.delete(identity.threadId);
+    }
   }
 
   async claim(

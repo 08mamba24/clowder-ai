@@ -17,7 +17,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { formatCliNotFoundError, resolveCliCommandOrBare } from '../../../../../../utils/cli-resolve.js';
-import { resolveAcpMcpServers, resolveDisabledServerIds } from './acp-mcp-resolver.js';
+import {
+  resolveAcpMcpServers,
+  resolveDisabledServerIds,
+} from '../../../../../../config/capabilities/agent-mcp/acp-mcp-resolver.js';
+import { resolveBinaryRoot } from '../../../../../../config/capabilities/capability-orchestrator.js';
+import { assertMappedCapabilitySource, resolveInvokeCapabilityRoot } from '../../../../../../config/capabilities/invoke-capability-root.js';
+import { readInvocationMcpConfig } from '../../../../../../config/capabilities/invoke-mcp-config.js';
 import {
   buildDshMcpClientInserts,
   buildDshMcpClientPlugins,
@@ -200,11 +206,20 @@ async function resolveDshOverlayServers(
   env: NodeJS.ProcessEnv,
 ): Promise<AcpMcpServer[]> {
   if (input.mcpSupport === false) return [];
-  const disabled = resolveDisabledServerIds(input.projectRoot, input.catId);
-  const resolved = await resolveAcpMcpServers(input.projectRoot, input.mcpWhitelist, undefined, {
+  // Same source admission as captureAcpMcpSources: upstream dropped the
+  // direct capabilities.json read, so the overlay resolves the config itself.
+  const binaryRoot = resolveBinaryRoot(input.projectRoot);
+  const capabilitiesRoot = await resolveInvokeCapabilityRoot(binaryRoot);
+  const { config, configSourceRoot, accessScope } = readInvocationMcpConfig(capabilitiesRoot);
+  assertMappedCapabilitySource(config !== null, binaryRoot, capabilitiesRoot);
+  const disabled = resolveDisabledServerIds(input.projectRoot, input.catId, config, { accessScope });
+  const resolved = await resolveAcpMcpServers(input.projectRoot, input.mcpWhitelist, {
     mcpSupport: true,
     catId: input.catId,
     disabledServerIds: disabled,
+    capabilitiesConfig: config,
+    configSourceRoot,
+    accessScope,
     env,
     // Secrets must never materialize into the on-disk overlay. References are
     // validated here (fail-closed on missing) and rewritten to Cordis `!!js`

@@ -1,0 +1,59 @@
+{
+  "resource": {
+    "kind": "family",
+    "resourceFamily": "library"
+  },
+  "retiredNames": ["cat_cafe_library_archive", "cat_cafe_library_create", "cat_cafe_library_dry_run"],
+  "canonicalNames": [],
+  "expectedProfiles": {},
+  "rollbackRevision": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+  "composition": {
+    "protectedTargetSha": "b5bcfc22f43f9f2fa80993d1e0e3c3b926f719d8",
+    "historicalManifestDigests": [
+      "sha256:9c8f2471bc78538e90e8e5be092862cd346381412fab84a9d5edd24b8ccdbc15",
+      "sha256:dad2fb2a3b838c85494d7ffaf282bde9dc42c7e19f203a6ad05c13c29445e9c6"
+    ]
+  },
+  "layers": {
+    "mcp-definition": {
+      "status": "covered",
+      "consumers": [
+        "packages/mcp-server/src/tools/index.ts",
+        "packages/mcp-server/src/tools/library-lifecycle-tools.ts"
+      ]
+    },
+    "runtime-catalog-profile": {
+      "status": "covered",
+      "consumers": ["packages/mcp-server/governance/mcp-surface-baseline.json"]
+    },
+    "prompt-l0": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": ["cat_cafe_library_archive", "cat_cafe_library_create", "cat_cafe_library_dry_run"]
+    },
+    "skill-convention": {
+      "status": "covered",
+      "consumers": ["cat-cafe-skills/refs/capability-wakeup-index.md"]
+    },
+    "fixture-test": {
+      "status": "covered",
+      "consumers": [
+        "packages/api/test/memory-library-mcp-writes.test.js",
+        "packages/mcp-server/test/library-lifecycle-owner.test.js",
+        "packages/mcp-server/test/library-lifecycle-tools.test.js",
+        "packages/mcp-server/test/memory-entry-subtraction.test.js",
+        "packages/mcp-server/test/server-toolsets-annotations.test.ts"
+      ]
+    },
+    "eval": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": ["cat_cafe_library_archive", "cat_cafe_library_create", "cat_cafe_library_dry_run"]
+    },
+    "observability": {
+      "status": "not-applicable",
+      "rationale": "Deterministic registry, runtime profile and fixed consumer-root checks cover the integration delta.",
+      "absenceEvidence": ["cat_cafe_library_archive", "cat_cafe_library_create", "cat_cafe_library_dry_run"]
+    }
+  }
+}

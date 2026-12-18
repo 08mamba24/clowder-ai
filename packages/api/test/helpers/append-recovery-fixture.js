@@ -16,12 +16,22 @@ export async function appendRecoveryFixture(
     from = { kind: 'user', userId: 'owner' },
     content = 'one original input',
     inputCompletionReceipt = false,
+    executionScope,
+    ownerAuthProvenance = 'strict',
+    replyTo,
+    invocationId = 'turn',
+    messageDisposition,
+    beforeAdmission,
+    projectRoot,
+    onAdmitted,
     routeExecution = async function* () {},
   } = {},
 ) {
   const invocationTracker = new InvocationTracker();
   invocationTracker.start('thread', 'opus', 'owner', ['opus'], 'parent');
   const queue = new InvocationQueue(ledgerStore, {
+    projectRoot,
+    onAdmitted,
     invocationTracker,
     resolveTargets: async (targets) => targets,
     resolveCarrierCapability: () => ({
@@ -31,6 +41,7 @@ export async function appendRecoveryFixture(
       deliverySemantics: 'exact_active_turn',
     }),
   });
+  await beforeAdmission?.({ queue, messageStore, invocationTracker });
   const admission = await queue.send(
     messageStore,
     canonicalTestMessageInput({
@@ -42,6 +53,7 @@ export async function appendRecoveryFixture(
       mentions: ['opus'],
       timestamp: Date.now(),
       deliveryStatus: 'queued',
+      ...(replyTo ? { replyTo } : {}),
       ...(visibility === 'whisper' ? { visibility, whisperTo: ['opus'] } : {}),
     }),
     canonicalTestQueueInput({
@@ -49,12 +61,14 @@ export async function appendRecoveryFixture(
       userId: 'owner',
       threadId: 'thread',
       kind: from.kind === 'agent' ? 'message_wake' : 'conversation_input',
-      ownerAuthProvenance: 'strict',
+      ownerAuthProvenance,
+      ...(executionScope ? { executionScope } : {}),
       content,
       targetCats: ['opus'],
       intent: 'execute',
       autoExecute: true,
       sourceId: 'source',
+      ...(messageDisposition ? { messageDisposition } : {}),
     }),
   );
   const startedAt = Date.now();
@@ -67,8 +81,8 @@ export async function appendRecoveryFixture(
     timestamp: startedAt,
     lifecycle: {
       kind: 'response',
-      orderKey: `${startedAt}:turn`,
-      invocationId: 'turn',
+      orderKey: `${startedAt}:${invocationId}`,
+      invocationId,
       targetId: 'opus',
       inputEntryIds: [],
       inputMessageIds: [],
@@ -80,7 +94,7 @@ export async function appendRecoveryFixture(
     {
       threadId: 'thread',
       targetId: 'opus',
-      invocationId: 'turn',
+      invocationId,
       responseMessageId: response.id,
       inputEntryIds: [],
       inputMessageIds: [],
@@ -90,7 +104,7 @@ export async function appendRecoveryFixture(
     'parent',
   );
   invocationTracker.bindAgentClientActiveRunDispatcher('thread', 'opus', {
-    invocationId: 'turn',
+    invocationId,
     capabilities: {
       append: true,
       steer: true,
@@ -108,7 +122,7 @@ export async function appendRecoveryFixture(
       userId: 'owner',
       entryId: admission.entry.id,
       expectedQueueRevision: queue.snapshotRevision('thread', 'owner'),
-      expectedRuns: [{ targetId: 'opus', invocationId: 'turn', responseMessageId: response.id }],
+      expectedRuns: [{ targetId: 'opus', invocationId, responseMessageId: response.id }],
     });
   return { messageStore, invocationTracker, queue, processor, admission, response, append };
 }

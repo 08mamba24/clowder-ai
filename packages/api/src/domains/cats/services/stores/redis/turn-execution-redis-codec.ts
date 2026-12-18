@@ -1,9 +1,12 @@
-import type { CatId } from '@cat-cafe/shared';
+import { type CatId, watcherUsageSchema } from '@cat-cafe/shared';
+import { z } from 'zod';
+import { assertResponseSettlement, responseSettlementReady } from '../ports/TurnExecutionSettlement.js';
 import {
   assertCoveredMessageIds,
   assertCreateTurnExecutionInput,
   assertTurnExecutionTerminalInput,
   isTurnOutputFence,
+  matchesAcpTeardownEvidence,
   serializeTurnExecutionIdentity,
   type TurnExecutionCausalRefs,
   type TurnExecutionKind,
@@ -12,6 +15,8 @@ import {
 } from '../ports/TurnExecutionStore.js';
 
 export interface RedisTurnExecutionHash {
+  watcherModelAttempts?: string;
+  watcherUsage?: string;
   immutableIdentity?: string;
   /** Late-bound coverage stays outside legacy causal so old readers remain valid. */
   coveredMessageIds?: string;
@@ -29,10 +34,17 @@ export interface RedisTurnExecutionHash {
   endedAt?: string;
   terminalReason?: string;
   providerTeardownAt?: string;
+  providerTeardownEvidence?: string;
+  userStopRequestedAt?: string;
   providerStartedAt?: string;
   providerLifecycleTracked?: string;
   /** F117 KD-21: late-bound fence verdict, outside the immutable identity like coverage. */
   outputFence?: string;
+  responseSettlement?: string;
+  responseSettlementIdentity?: string;
+  settledSequence?: string;
+  pendingResponseSettlement?: string;
+  pendingResponseSettlementIdentity?: string;
 }
 
 type RedisTurnExecutionIdentityHash = RedisTurnExecutionHash &
@@ -70,6 +82,29 @@ function parseCoveredMessageIds(raw: string): string[] {
   return [...parsed];
 }
 
+const acpTeardownEvidenceSchema = z.object({
+  v: z.literal(1),
+  kind: z.literal('acp_child_exit'),
+  execution: z.object({
+    invocationId: z.string().min(1),
+    parentInvocationId: z.string().min(1),
+    threadId: z.string().min(1),
+    userId: z.string().min(1),
+    catId: z
+      .string()
+      .min(1)
+      .transform((value) => value as CatId),
+    startedAt: z.number().int(),
+  }),
+  leaseId: z.string().min(1),
+  carrierGeneration: z.string().min(1),
+  hostGeneration: z.string().min(1),
+  carrierStartedAt: z.number().int(),
+  exitedAt: z.number().int(),
+  code: z.number().int().nullable(),
+  signal: z.string().min(1).nullable(),
+});
+
 function hasValidLifecycle(record: TurnExecutionRecord): boolean {
   if (record.status === 'running') {
     return record.endedAt === undefined && record.terminalReason === undefined;
@@ -96,7 +131,7 @@ function withOutputFence(record: TurnExecutionRecord, raw: string | undefined): 
 export function hydrateTurnExecution(data: RedisTurnExecutionHash): TurnExecutionRecord | null {
   if (!hasTurnExecutionIdentityFields(data)) return null;
   try {
-    if (!['ordinary', 'routing_guard'].includes(data.executionKind)) return null;
+    if (!['ordinary', 'routing_guard', 'watcher', 'memory_curation'].includes(data.executionKind)) return null;
     if (!['running', 'succeeded', 'failed', 'canceled', 'interrupted'].includes(data.status)) return null;
     if (data.queueCompletionPolicy && data.queueCompletionPolicy !== 'explicit_source') return null;
     const legacyCausal = parseCausal(data.causal);
@@ -118,6 +153,7 @@ export function hydrateTurnExecution(data: RedisTurnExecutionHash): TurnExecutio
       ...(data.endedAt ? { endedAt: Number(data.endedAt) } : {}),
       ...(data.terminalReason ? { terminalReason: data.terminalReason } : {}),
       ...(data.providerTeardownAt ? { providerTeardownAt: Number(data.providerTeardownAt) } : {}),
+      ...(data.userStopRequestedAt ? { userStopRequestedAt: Number(data.userStopRequestedAt) } : {}),
     };
     assertCreateTurnExecutionInput(legacyRecord);
     if (data.immutableIdentity !== serializeTurnExecutionIdentity(legacyRecord)) return null;
@@ -135,7 +171,36 @@ export function hydrateTurnExecution(data: RedisTurnExecutionHash): TurnExecutio
       : legacyRecord;
     assertCreateTurnExecutionInput(record);
     if (!hasValidLifecycle(record)) return null;
+    if (data.providerTeardownEvidence !== undefined) {
+      const evidence = acpTeardownEvidenceSchema.parse(JSON.parse(data.providerTeardownEvidence));
+      if (
+        record.providerTeardownAt === undefined ||
+        !matchesAcpTeardownEvidence(record, record.providerTeardownAt, evidence)
+      )
+        return null;
+      record.providerTeardownEvidence = evidence;
+    }
     if (hasCoverageIdentity && data.coveredMessageIdsIdentity !== serializeTurnExecutionIdentity(record)) return null;
+    if (data.pendingResponseSettlement) {
+      const pending: unknown = JSON.parse(data.pendingResponseSettlement);
+      assertResponseSettlement(pending);
+      record.pendingResponseSettlement = pending;
+    }
+    if ((data.responseSettlement !== undefined) !== (data.settledSequence !== undefined)) return null;
+    if (data.responseSettlement !== undefined) {
+      const settlement: unknown = JSON.parse(data.responseSettlement);
+      assertResponseSettlement(settlement);
+      const sequence = Number(data.settledSequence);
+      if (!Number.isSafeInteger(sequence) || sequence <= 0 || !responseSettlementReady(record, settlement.settledAt))
+        return null;
+      record.responseSettlement = settlement;
+      record.settledSequence = sequence;
+    }
+    if (data.watcherUsage !== undefined) record.watcherUsage = watcherUsageSchema.parse(JSON.parse(data.watcherUsage));
+    if (data.watcherModelAttempts !== undefined)
+      record.watcherModelAttempts = JSON.parse(data.watcherModelAttempts) as NonNullable<
+        TurnExecutionRecord['watcherModelAttempts']
+      >;
     return withOutputFence(record, data.outputFence);
   } catch {
     return null;

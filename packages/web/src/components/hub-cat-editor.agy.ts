@@ -58,6 +58,10 @@ export function usesAgyAcp(form: Pick<HubCatEditorFormState, 'clientId' | 'carri
   return form.clientId === 'google' && form.carrier === 'acp' && form.agyAcpEnabled === true;
 }
 
+function isAbsolutePath(value: string): boolean {
+  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
+}
+
 export function buildAgyProfilePatch(
   form: HubCatEditorFormState,
   cat?: CatData | null,
@@ -72,10 +76,18 @@ export function buildAgyProfilePatch(
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(profileId)) throw new Error('隔离 Profile ID 格式无效');
   const model = form.defaultModel.trim();
   if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(model))
-    throw new Error('AGY Native 模型需填写实际模型 ID，例如 gemini-3.8-flash-high');
+    throw new Error('AGY Native 模型需填写实际模型 ID，例如 gemini-4-neon-xhigh');
+  const trustedWorkspaces = Array.from(
+    new Set(
+      (form.agyTrustedWorkspaces ?? '')
+        .split('\n')
+        .map((v) => v.trim())
+        .filter(Boolean),
+    ),
+  );
   const homeRoot = localLogin ? undefined : form.agyHomeRoot?.trim();
-  if (homeRoot && !homeRoot.startsWith('/')) {
-    throw new Error('Profile 根目录必须使用绝对路径');
+  if (trustedWorkspaces.some((path) => !isAbsolutePath(path)) || (homeRoot && !isAbsolutePath(homeRoot))) {
+    throw new Error('Profile 根目录和批准工作区必须使用绝对路径');
   }
   return {
     agyProfile: {
@@ -86,6 +98,7 @@ export function buildAgyProfilePatch(
       ...(homeRoot ? { homeRoot } : {}),
       model,
       autoApprove: form.agyAutoApprove === true,
+      ...(trustedWorkspaces.length ? { trustedWorkspaces } : {}),
     },
   };
 }

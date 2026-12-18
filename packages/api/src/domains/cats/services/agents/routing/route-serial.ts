@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { RoutingPreflightDecisionV1 } from '@cat-cafe/shared';
+import { sessionCacheRuntimeKey } from '../../session/cache/session-cache-runtime.js';
 import { InvocationServiceScope } from '../invocation/invocation-service-scope.js';
 import { isRoutingOwnerAttempt } from './routing-owner-attempt.js';
 import { routingPreflightNotice } from './routing-preflight-notice.js';
@@ -23,7 +25,7 @@ import {
 } from '@cat-cafe/shared';
 import type { Span } from '@opentelemetry/api';
 import { context, trace } from '@opentelemetry/api';
-import { getCatVoice } from '../../../../../config/cat-voices.js';
+import { resolveCatVoice } from '../../../../../config/cat-voices.js';
 import {
   deriveHistoryContextTokenCeiling,
   resolvePromptInputCeilingTokens,
@@ -85,6 +87,7 @@ import {
   turnCustodyProjectionReason,
   turnCustodySourceSemantic,
 } from '../../../../../infrastructure/telemetry/turn-custody-shadow-telemetry.js';
+import { resolveDefaultMcpServerPath } from '../../../../../mcp/mcp-server-path.js';
 import { detectUserMention } from '../../../../../routes/user-mention.js';
 import { estimateTokens } from '../../../../../utils/token-counter.js';
 import type { IBallCustodyIngest } from '../../../../ball-custody/BallCustodyIngest.js';
@@ -104,12 +107,9 @@ import {
   turnCustodyWakeSourceCategory,
 } from '../../../../ball-custody/turn-custody-wake-provenance.js';
 import { conciergeContextForCat, prepareConciergeContext } from '../../../../concierge/ConciergeRoutingInterceptor.js';
-import { createConciergeMessageSearch } from '../../../../concierge/concierge-message-search.js';
 import {
   buildConciergeActions,
   extractTriagePlanIdsFromActions,
-  projectConciergeStoredContent,
-  stripTriagePlanMarkers,
   type TriagePlanExtractionDeps,
 } from '../../../../concierge/concierge-reply-validator.js';
 import { buildConciergeSearchContext, type HandleEntry } from '../../../../concierge/concierge-search-context.js';
@@ -122,13 +122,6 @@ import {
   guideContextForCat,
   prepareGuideContext,
 } from '../../../../guides/GuideRoutingInterceptor.js';
-import type { MemoryCueOpportunitySeed } from '../../../../memory/cue/MemoryCueInvocationPromptService.js';
-// F260 AC-B8: Entity nudge — scan human input for already-registered entity references.
-import { type EntityNudgeCandidateBatch, EntityNudgeService } from '../../../../memory/EntityNudgeService.js';
-import { sharedEventStore, sharedNudgeCooldown } from '../../../../memory/entity-nudge-state.js';
-import type { PushRecallPresentation } from '../../../../memory/f200-types.js';
-import type { PreparedProactiveMemoryNudge } from '../../../../memory/ProactiveMemoryNudgeService.js';
-import { mergePushRecallPresentations, triggerRecallCorrelation } from '../../../../memory/recall-correlation-hook.js';
 import {
   preflightRoutingDispatch,
   routingDispatchPreflightReceipt,
@@ -137,7 +130,6 @@ import { assembleContext, buildRebuildContextReplay } from '../../context/Contex
 import {
   buildInvocationContext,
   buildStaticIdentity,
-  buildStaticIdentityPackOnly,
   type InvocationContext,
 } from '../../context/SystemPromptBuilder.js';
 import { mayDeleteDraft } from '../../freshness/FreshnessDraftCustody.js';
@@ -165,9 +157,12 @@ import {
 } from '../../stores/ports/TurnExecutionStore.js';
 import { isOwnerVisibleManagedHoldConnector } from '../../stores/visibility.js';
 import { classifyTool } from '../../tool-usage/classify.js';
-import { deriveResultSummary } from '../../tool-usage/derive-result-summary.js';
+import {
+  deriveToolEventResultSummary,
+  isRecallLookupTool,
+  recallToolInputSummary,
+} from '../../tool-usage/derive-result-summary.js';
 import { normalizeMcpToolName } from '../../tool-usage/normalize-mcp-tool-name.js';
-import { RECALL_CORRELATION_EVENT_WINDOW } from '../../tool-usage/ToolEventLog.js';
 import { getStreamingTtsRegistry, StreamingTtsChunker } from '../../tts/StreamingTtsChunker.js';
 import { getVoiceBlockSynthesizer } from '../../tts/VoiceBlockSynthesizer.js';
 import {
@@ -195,28 +190,38 @@ import {
   type MemberTimeoutEvent,
   memberTimeoutErrorText,
 } from '../invocation/member-output-timeout.js';
+import { pendingProviderStops } from '../invocation/pending-provider-stops.js';
 import { getRichBlockBuffer } from '../invocation/RichBlockBuffer.js';
 import { recordTurnOutputVerdict, requireTurnOutputAllowed } from '../invocation/response-draft-settlement.js';
+import { responseProducers } from '../invocation/response-producer-registry.js';
 import { resolveManagedSessionPolicySnapshot } from '../invocation/session-policy-snapshot.js';
-import { resolveDefaultClaudeMcpServerPath } from '../providers/ClaudeAgentService.js';
-import { AgentServiceUnavailableError } from '../registry/AgentServiceUnavailableError.js';
+import { settleChildResponse } from '../invocation/settle-child-response.js';
+import {
+  AgentServiceUnavailableError,
+  ExecutionAdmissionConflict,
+  terminalExecutionBindingFailure,
+} from '../registry/AgentServiceUnavailableError.js';
 import { detectInlineActionMentionsWithShadow, getMaxA2ADepth, parseA2AMentions } from '../routing/a2a-mentions.js';
 import { registerWorklist, unregisterWorklist } from '../routing/WorklistRegistry.js';
 import { accumulateTextAggregate } from '../text-aggregation.js';
 import { CallbackPostTracker, parseCallbackPostResult } from './callback-post-result.js';
-import { commitCompletedRouteResponse, isCollectiveBoundResponse } from './commit-completed-response.js';
+import { stripTrailingCatSignatures } from './cat-signature-strip.js';
+import { commitCompletedRouteResponse } from './commit-completed-response.js';
 import { extractContextEvalSignals } from './context-eval.js';
 import { readDurableA2ALineage } from './durable-a2a-lineage.js';
-import { validateRoutingSyntax } from './final-routing-slot.js';
+import { finalRoutingSlot, validateRoutingSyntax } from './final-routing-slot.js';
 import { buildBriefingMessage } from './format-briefing.js';
 import { resolveEventBackedRoutingExit } from './guards/event-backed-routing-exit.js';
 import { isDirectOwnerDispositionOrigin } from './human-disposition-invocation-origin.js';
 import { buildIncrementalRebuildReplay } from './incremental-rebuild-replay.js';
-import { outputLayoutExtra, RoutingMessageOutputProjection } from './message-output-projection.js';
+import { draftOutputFields, outputLayoutExtra, RoutingMessageOutputProjection } from './message-output-projection.js';
+import { requestOwnerAskCorrection } from './owner-ask-correction.js';
+import { detectUnaddressedOwnerAsk, opensOwnerDecision } from './owner-ask-detect.js';
 import { persistUserFacingSystemInfoNotices } from './persist-system-info-warnings.js';
 import { appendRemoteCancellationNotice, createRemoteCancellationObserver } from './remote-cancellation.js';
-import { resolveResponseTerminal, stoppedByMemberTimeout } from './response-terminal.js';
-import { extractRichFromText, isValidRichBlock } from './rich-block-extract.js';
+import { recordStoppedRecallCalls, resolveResponseTerminal, stoppedByMemberTimeout } from './response-terminal.js';
+import { prepareResponseText } from './response-text.js';
+import { isValidRichBlock } from './rich-block-extract.js';
 import type { RouteOptions, RouteStrategyDeps } from './route-helpers.js';
 import {
   assembleIncrementalContext,
@@ -232,14 +237,10 @@ import {
   hydrateVisibleA2ATriggerPromptMessage,
   isFinalGenerationBriefingBoundary,
   isUserFacingSystemInfoContent,
-  judgmentSurfaceCueSeeds,
   mergePersistedPromptMessages,
-  operationalKnowledgeCueSeeds,
   routeContentBlocksForCat,
-  sanitizeInjectedContent,
   shouldPersistContextBriefing,
   storedMessageTimestamp,
-  subjectSeenCueSeeds,
   toStoredToolEvent,
   upsertMaxBoundary,
 } from './route-helpers.js';
@@ -250,9 +251,6 @@ import { evaluateVoidHold } from './void-hold-detect.js';
 import { buildVoteTally, checkVoteCompletion, extractVoteFromText, VOTE_RESULT_SOURCE } from './vote-intercept.js';
 
 const log = createModuleLogger('route-serial');
-
-// F260 P1-2 R2 fix: Nudge singletons moved to entity-nudge-state.ts
-// (shared across serial + parallel strategies — see sharedCandidateTracker/sharedNudgeCooldown)
 
 const BALL_CUSTODY_INVOCATION_HEARTBEAT_MIN_INTERVAL_MS = 30_000;
 
@@ -483,6 +481,10 @@ export async function* routeSerial(
   options: RouteOptions = {},
 ): AsyncIterable<AgentMessage> {
   const invocationServices = new InvocationServiceScope();
+  const routeGroupId = options.parentInvocationId ?? randomUUID();
+  // PR-3a: the R of every turn this route admits is the route's to commit until its own terminal
+  // commit has run, so no stop or repair path writes it meanwhile (ResponseProducerRegistry).
+  const routeResponseProducers = responseProducers.openRouteScope();
   const preparationStartedAt = performance.now();
   let memberPreparationStartedAt = preparationStartedAt;
   let preparationCheckpointAt = preparationStartedAt;
@@ -525,7 +527,7 @@ export async function* routeSerial(
   const sameRouteOutputMessageIds = new Set<string>();
   const thinkingMode = options.thinkingMode ?? 'play';
   // P2-3 fix: also consider default MCP server path (ClaudeAgentService has fallback resolution)
-  const mcpServerPath = process.env.CAT_CAFE_MCP_SERVER_PATH || resolveDefaultClaudeMcpServerPath();
+  const mcpServerPath = process.env.CAT_CAFE_MCP_SERVER_PATH || resolveDefaultMcpServerPath();
   const incrementalMode = Boolean(currentUserMessageId && deps.deliveryCursorStore);
 
   // The route worklist contains only this admitted batch. Downstream A2A work is
@@ -548,15 +550,8 @@ export async function* routeSerial(
   // done-guarantee: Track whether we yielded a done(isFinal=true) so the finally block can
   // synthesize one if the loop exits early (e.g. signal.aborted break at top of while).
   let yieldedFinalDone = false;
-  // F042 Wave 3: Fetch thread participant activity once before loop (threadId doesn't change).
-  let activeParticipants: { catId: CatId; lastMessageAt: number; messageCount: number }[] = [];
-  if (deps.invocationDeps.threadStore) {
-    try {
-      activeParticipants = await deps.invocationDeps.threadStore.getParticipantsWithActivity(threadId);
-    } catch {
-      /* best-effort: activity fetch failure does not block invocation */
-    }
-  }
+  let providerTeardownUnconfirmed = false;
+  let routeFailed = false;
   // F042: Fetch thread routingPolicy once before loop (threadId doesn't change).
   checkpointPreparation('lineage_and_participants');
   let routingPolicy: ThreadRoutingPolicyV1 | undefined;
@@ -617,7 +612,7 @@ export async function* routeSerial(
   });
 
   // F229: Concierge interceptor — load duty-cat 岗位 context for concierge threads
-  const conciergeCtx = await prepareConciergeContext(routeThread, userId, deps.invocationDeps.conciergeConfigStore);
+  const conciergeCtx = await prepareConciergeContext(routeThread, deps.invocationDeps.companionSettings);
   checkpointPreparation('guide_and_concierge');
 
   // F229 KD-23: Pre-fetch search context → per-invocation handle table + prompt context.
@@ -630,13 +625,10 @@ export async function* routeSerial(
       const searchResult = await buildConciergeSearchContext({
         userMessage: message,
         threadId,
-        evidenceStore: deps.evidenceStore,
-        messageSearch: createConciergeMessageSearch({
-          evidenceStore: deps.evidenceStore,
-          threadStore: deps.invocationDeps.threadStore,
-          messageStore: deps.messageStore,
+        messageSearch: deps.conciergeMessageSearch?.({
           userId,
-          ...(currentUserMessageId ? { source: { threadId, messageId: currentUserMessageId } } : {}),
+          threadId,
+          ...(currentUserMessageId ? { sourceMessageId: currentUserMessageId } : {}),
         }),
       });
       conciergeSearchContextString = searchResult.contextString;
@@ -646,102 +638,6 @@ export async function* routeSerial(
     }
   }
 
-  // F260 AC-B8: Entity nudge — scan HUMAN input only.
-  checkpointPreparation('concierge_search');
-  // P1-1 R2 fix: Gate on frustrationAutoIssueEligible (typed user-origin flag plumbed
-  // through routeExecution). This excludes A2A, connector, callback multi-mention, and
-  // queue-replayed messages — not just those with a2aTriggerMessageId.
-  // P1-2 R2 fix: Use shared singletons from entity-nudge-state.ts (cross-strategy state).
-  const cueOccurredAt = Date.now();
-  const memoryCueOpportunitySeeds = [...(options.memoryCueOpportunitySeeds ?? [])];
-  const memoryCueLegacyFallbacks: Array<{
-    seed: MemoryCueOpportunitySeed;
-    promptContext: string;
-  }> = [];
-  let entityNudgePresentation:
-    | { service: EntityNudgeService; candidates: EntityNudgeCandidateBatch; sourceMessageId: string }
-    | undefined;
-  let entityNudgeCuePresentation:
-    | {
-        service: EntityNudgeService;
-        candidates: EntityNudgeCandidateBatch;
-        sourceMessageId: string;
-        seeds: readonly Extract<MemoryCueOpportunitySeed, { kind: 'subject_seen' }>[];
-      }
-    | undefined;
-  let entityNudgePromptTokenEstimate = 0;
-  let routeOwnedNudgePromptContext = '';
-  let preparedProactiveMemoryNudge: PreparedProactiveMemoryNudge | null = null;
-  if (deps.evidenceStore && options.frustrationAutoIssueEligible !== false) {
-    try {
-      const evidenceDb = (deps.evidenceStore as { getDb?: () => import('better-sqlite3').Database }).getDb?.();
-      if (evidenceDb) {
-        const nudgeService = new EntityNudgeService(evidenceDb, sharedNudgeCooldown(), sharedEventStore(evidenceDb));
-        const nudgeResult = nudgeService.detectCandidates({
-          text: message,
-          threadId,
-          ownerUserId: userId,
-        });
-        const subjectCueSeeds = deps.invocationDeps.memoryCuePromptService
-          ? subjectSeenCueSeeds({
-              result: nudgeResult,
-              sourceMessageId: currentUserMessageId,
-              occurredAt: cueOccurredAt,
-            })
-          : [];
-        memoryCueOpportunitySeeds.push(...subjectCueSeeds);
-        const subjectCueEntityIds = new Set(subjectCueSeeds.map((seed) => seed.payload.entityId));
-        const subjectCueCandidates: EntityNudgeCandidateBatch = {
-          ...nudgeResult,
-          nudges: nudgeResult.nudges.filter((nudge) => nudge.entityId && subjectCueEntityIds.has(nudge.entityId)),
-        };
-        if (currentUserMessageId && subjectCueCandidates.nudges.length > 0) {
-          entityNudgeCuePresentation = {
-            service: nudgeService,
-            candidates: subjectCueCandidates,
-            sourceMessageId: currentUserMessageId,
-            seeds: subjectCueSeeds,
-          };
-        }
-        for (const seed of subjectCueSeeds) {
-          const nudge = nudgeResult.nudges.find(
-            (candidate) =>
-              candidate.entityId === seed.payload.entityId && candidate.matchedAlias === seed.payload.matchedAlias,
-          );
-          if (nudge) {
-            memoryCueLegacyFallbacks.push({
-              seed,
-              promptContext: EntityNudgeService.formatForPrompt({ ...nudgeResult, nudges: [nudge] }),
-            });
-          }
-        }
-        const cueEntityIds = new Set(subjectCueSeeds.map((seed) => seed.payload.entityId));
-        const presentationCandidates: EntityNudgeCandidateBatch = {
-          ...nudgeResult,
-          nudges: nudgeResult.nudges.filter((nudge) => !nudge.entityId || !cueEntityIds.has(nudge.entityId)),
-        };
-        if (currentUserMessageId && presentationCandidates.nudges.length > 0) {
-          entityNudgePresentation = {
-            service: nudgeService,
-            candidates: presentationCandidates,
-            sourceMessageId: currentUserMessageId,
-          };
-          entityNudgePromptTokenEstimate = estimateTokens(EntityNudgeService.formatForPrompt(presentationCandidates));
-        }
-      }
-    } catch (nudgeErr) {
-      log.warn({ err: nudgeErr, threadId }, '[F260] entity nudge hook failed — fail-open, no nudges this invocation');
-    }
-  }
-  checkpointPreparation('entity_nudge');
-  if (deps.proactiveMemoryNudgeService && currentUserMessageId && options.frustrationAutoIssueEligible !== false) {
-    preparedProactiveMemoryNudge = await deps.proactiveMemoryNudgeService.prepare({
-      ownerUserId: userId,
-      currentUserMessageId,
-    });
-    routeOwnedNudgePromptContext += preparedProactiveMemoryNudge.context;
-  }
-  checkpointPreparation('proactive_memory');
   let humanDispositionFeedbackPromptContext = '';
   if (
     deps.humanDispositionFeedbackContextService &&
@@ -757,27 +653,8 @@ export async function* routeSerial(
     }
   }
   checkpointPreparation('disposition_feedback');
-  if (deps.invocationDeps.memoryCuePromptService) {
-    memoryCueOpportunitySeeds.push(
-      ...judgmentSurfaceCueSeeds({
-        sopStageHint,
-        promptTags: options.frustrationAutoIssueEligible !== false ? promptTags : undefined,
-        occurredAt: cueOccurredAt,
-      }),
-      ...operationalKnowledgeCueSeeds({
-        message,
-        sourceMessageId: currentUserMessageId,
-        ownerOriginEligible: options.frustrationAutoIssueEligible !== false,
-        sopStageHint,
-        occurredAt: cueOccurredAt,
-      }),
-    );
-  }
-  const routeLevelNudgePromptContext = routeOwnedNudgePromptContext + humanDispositionFeedbackPromptContext;
-  checkpointPreparation('memory_cues');
 
-  const completedCatInvocationIds: Array<[string, string]> = [];
-  const pushRecallPresentationsByInvocation = new Map<string, PushRecallPresentation[]>();
+  const observedInvocations: Array<{ catId: string; invocationId: string }> = [];
   const pendingTurnCustodyShadowCloses: Array<(checkpoint: 'next_turn_boundary' | 'route_settled') => Promise<void>> =
     [];
 
@@ -819,19 +696,51 @@ export async function* routeSerial(
         servicePreparationError = error;
       }
       let executionBinding: Awaited<ReturnType<typeof prepareInvocationExecutionBinding>>;
-      try {
-        executionBinding = await prepareInvocationExecutionBinding(deps.invocationDeps, {
+      const capture = (service?: AgentService) =>
+        prepareInvocationExecutionBinding(deps.invocationDeps, {
           catId,
           threadId,
           userId,
-          service: pinnedService,
+          ownerAuthProvenance,
+          service,
+          toolExecutionPolicy: options.toolExecutionPolicy,
+          ...(options.liveCompanion && index === 0 ? { liveCompanion: options.liveCompanion } : {}),
           ...(catSignal ? { signal: catSignal } : {}),
         });
+      try {
+        if (
+          !pinnedService &&
+          terminalExecutionBindingFailure(servicePreparationError) &&
+          options.onExecutionBindingRejected
+        )
+          throw servicePreparationError;
+        if (pinnedService) {
+          const admitted = await invocationServices.admit(
+            pinnedService,
+            () => getService(deps.services, catId, deps.unavailableServices),
+            capture,
+            catSignal,
+            deps.refreshServices,
+          );
+          pinnedService = admitted.service;
+          executionBinding = admitted.executionBinding;
+        } else executionBinding = await capture();
       } catch (error) {
+        const terminalReason = terminalExecutionBindingFailure(error);
+        if (
+          catSignal?.aborted ||
+          (terminalReason && (await options.onExecutionBindingRejected?.(catId, terminalReason)))
+        ) {
+          index++;
+          continue;
+        }
         yield {
           type: 'error',
           catId,
-          errorCode: 'execution_binding_unavailable',
+          errorCode:
+            error instanceof ExecutionAdmissionConflict
+              ? 'execution_binding_conflict'
+              : 'execution_binding_unavailable',
           error: error instanceof Error ? error.message : 'Execution binding is unavailable',
           timestamp: Date.now(),
         };
@@ -842,7 +751,15 @@ export async function* routeSerial(
       if (deps.routingDispatchPreflight && !options.a2aFailureReport) {
         routingDispatchPreflightDecision = await preflightRoutingDispatch(deps.routingDispatchPreflight, {
           ownerId: userId,
+          threadId,
           targetCatIds: [catId],
+          cacheExecutionBindings: [
+            {
+              catId,
+              runtime: sessionCacheRuntimeKey(executionBinding.hostExecutionBoundary) ?? '',
+              model: executionBinding.executionPreferences?.model ?? executionBinding.catConfig?.defaultModel ?? '',
+            },
+          ],
           executionBindings: [
             {
               catId,
@@ -850,7 +767,12 @@ export async function* routeSerial(
               modelId: executionBinding.modelId,
               principalVerified: executionBinding.principalVerified,
               ...(executionBinding.executionAccount
-                ? { accountRevision: executionBinding.executionAccount.accountRevision }
+                ? {
+                    accountRevision: executionBinding.executionAccount.accountRevision,
+                    ...(executionBinding.executionAccount.credentialVersion
+                      ? { credentialVersion: executionBinding.executionAccount.credentialVersion }
+                      : {}),
+                  }
                 : {}),
             },
           ],
@@ -897,7 +819,6 @@ export async function* routeSerial(
       // F148 OQ-2: briefing→invocation link + context eval
       let briefingMessageId: string | undefined;
       let briefingCoverageMap: import('./context-transport.js').CoverageMap | undefined;
-      const currentPushRecallPresentations: PushRecallPresentation[] = [];
 
       // Only pass images/uploads for the first cat (user's original target)
       const isOriginalTarget = index < targetCats.length;
@@ -935,7 +856,6 @@ export async function* routeSerial(
       const turnTriggerMessageId = streamReplyTo ?? currentUserMessageId ?? a2aTriggerMessageId;
       const turnTriggerMessage = turnTriggerMessageId ? await deps.messageStore.getById(turnTriggerMessageId) : null;
       const turnTriggerThreadId = turnTriggerMessage?.threadId === threadId ? threadId : undefined;
-      const collectiveBoundTurn = isCollectiveBoundResponse(options.executionScope, turnTriggerMessage);
       const streamReplyPreview = streamReplyTo
         ? await hydrateReplyPreview(deps.messageStore, streamReplyTo)
         : undefined;
@@ -1003,14 +923,8 @@ export async function* routeSerial(
       // identity via the user-message systemPrompt prepend — otherwise they
       // lose identity/家规 entirely (云端 Codex P1-cloud-1, 2026-05-16).
       const mcpAvailable = (catConfig?.mcpSupport ?? false) && !!mcpServerPath;
-      // F129: Load active pack blocks (best-effort, failure does not block invocation)
-      let packBlocks: import('@cat-cafe/shared').CompiledPackBlocks | null = null;
-      if (deps.packStore) {
-        const { getActivePackBlocks } = await import('../../../../packs/getActivePackBlocks.js');
-        packBlocks = await getActivePackBlocks(deps.packStore);
-      }
       let service: AgentService;
-      checkpointPreparation('source_and_pack');
+      checkpointPreparation('source');
       try {
         if (servicePreparationError) throw servicePreparationError;
         if (!pinnedService) throw new Error('No frozen provider service');
@@ -1126,9 +1040,7 @@ export async function* routeSerial(
         if (!duplicate) turnCustodyTerminalWitnesses.push(witness);
       };
       const hasNativeL0 = service.injectsL0Natively?.() ?? false;
-      const staticIdentity = hasNativeL0
-        ? buildStaticIdentityPackOnly(catId, { packBlocks })
-        : buildStaticIdentity(catId, { mcpAvailable, packBlocks });
+      const staticIdentity = hasNativeL0 ? '' : buildStaticIdentity(catId, { mcpAvailable });
       // L0-budget-defense PR-B-impl (ADR-038 件套 ④): staging is NOT prepended
       // to staticIdentity here. Cloud R2 P1 #2237 L1099: folding staging into
       // staticIdentity breaks ADR-038 "每轮注入生效" contract on resumed
@@ -1144,62 +1056,8 @@ export async function* routeSerial(
         : '';
       // Signal articles are retrieved through explicit signal tools, not ordinary delivery.
 
-      // F163 AC-A3: always_on constitutional docs injection (fail-open, flag-gated)
-      // shadow: query but do NOT inject into prompt (record-only for experiment diff)
-      // on: query AND inject into prompt
-      // off: skip entirely
-      let alwaysOnDocs: readonly { anchor: string; title: string; summary: string }[] | undefined;
-      let alwaysOnInjectionMode: 'off' | 'shadow' | 'on' = 'off';
-      if (deps.evidenceStore) {
-        try {
-          const { freezeFlags } = await import('../../../../../domains/memory/f163-types.js');
-          const f163Flags = freezeFlags();
-          alwaysOnInjectionMode = f163Flags.alwaysOnInjection;
-          if (alwaysOnInjectionMode !== 'off') {
-            const evStore = deps.evidenceStore as {
-              queryAlwaysOn?: () => Array<{ anchor: string; title: string; summary: string }>;
-            };
-            if (typeof evStore.queryAlwaysOn === 'function') {
-              const docs = evStore.queryAlwaysOn();
-              if (docs.length > 0) alwaysOnDocs = docs;
-            }
-          }
-        } catch {
-          /* fail-open: always_on lookup failure does not block invocation */
-        }
-      }
-
-      // F093: Resolve world context for thread (fail-open)
-      let worldContext: import('@cat-cafe/shared').WorldContextEnvelope | undefined;
-      if (deps.worldStore && deps.worldContextProvider) {
-        try {
-          const activeWorld = await deps.worldStore.getWorldForThread(threadId);
-          if (activeWorld) {
-            const scenes = await deps.worldStore.getScenesByWorld(activeWorld.worldId);
-            const activeScene = scenes.find((s) => s.status === 'active');
-            if (activeScene) {
-              const envelope = await deps.worldContextProvider.assemble(activeWorld.worldId, activeScene.sceneId);
-              if (envelope) worldContext = envelope;
-            }
-          }
-        } catch {
-          /* fail-open: world context lookup failure does not block invocation */
-        }
-      }
-
       const invocationMode = worklist.length > 1 ? 'serial' : 'independent';
       const a2aEnabled = worklistEntry.a2aCount < maxDepth;
-      const personMemoryProposalStatusRequest =
-        activeA2ATriggerContent && activeA2ATriggerContent !== message
-          ? `${activeA2ATriggerContent}\n\n${message}`
-          : message;
-      const personMemoryProposalStatusContext = deps.personMemoryProposalStatusContextResolver
-        ? await deps.personMemoryProposalStatusContextResolver.resolve(
-            userId,
-            threadId,
-            personMemoryProposalStatusRequest,
-          )
-        : '';
       const invocationContext = [
         // Budget and identity work is measured separately from History assembly.
         buildInvocationContext({
@@ -1216,15 +1074,12 @@ export async function* routeSerial(
           ...(pingPongWarning ? { pingPongWarning } : {}),
           ...(crossThreadReplyHint ? { crossThreadReplyHint } : {}),
           ...(mentionRoutingFeedback ? { mentionRoutingFeedback } : {}),
-          ...(activeParticipants.length > 0 ? { activeParticipants } : {}),
           ...(routingPolicy ? { routingPolicy } : {}),
           ...(sopStageHint ? { sopStageHint } : {}),
           ...(voiceMode ? { voiceMode } : {}),
           ...(bootcampState ? { bootcampState, bootcampMemberCount } : {}),
-          ...(alwaysOnDocs && alwaysOnInjectionMode === 'on' ? { alwaysOnDocs } : {}),
           ...guideContextForCat(guideCtx, catId, targetCatIds, threadId),
           threadId,
-          ...(worldContext ? { worldContext } : {}),
           ...catConciergeContext,
           ...(options.liveCompanion && index === 0
             ? {
@@ -1235,7 +1090,6 @@ export async function* routeSerial(
               }
             : {}),
         }),
-        personMemoryProposalStatusContext,
       ]
         .filter(Boolean)
         .join('\n\n');
@@ -1282,11 +1136,13 @@ export async function* routeSerial(
         incrementalMode &&
         Boolean(deps.invocationDeps.contextEpochOwner) &&
         catConfig?.provider !== 'openai-chatgpt-pro';
+      let continuityOptionalTokenBudget: number | undefined;
       const rebuildSessionBootstrap =
         !isSerialReborn && bootstrapSessionChainStore && bootstrapTranscriptReader
           ? async (contextProjection?: Parameters<typeof buildSessionBootstrap>[0]['contextProjection']) => {
               const bootstrapDepth = sessionPolicySnapshot.config.handoff?.bootstrapDepth;
-              return buildSessionBootstrap(
+              continuityOptionalTokenBudget = undefined;
+              const bootstrap = await buildSessionBootstrap(
                 {
                   sessionChainStore: bootstrapSessionChainStore,
                   transcriptReader: bootstrapTranscriptReader,
@@ -1299,6 +1155,8 @@ export async function* routeSerial(
                 catId,
                 threadId,
               );
+              continuityOptionalTokenBudget = bootstrap?.optionalContextTokenBudget;
+              return bootstrap;
             }
           : undefined;
       if (rebuildSessionBootstrap && !defersProjection) {
@@ -1306,9 +1164,6 @@ export async function* routeSerial(
           const bootstrap = await rebuildSessionBootstrap();
           if (bootstrap) {
             bootstrapContext = bootstrap.text;
-            if (bootstrap.pushRecallPresentations?.length) {
-              currentPushRecallPresentations.push(...bootstrap.pushRecallPresentations);
-            }
           }
         } catch {
           // Best-effort: bootstrap failure doesn't block invocation
@@ -1326,25 +1181,21 @@ export async function* routeSerial(
       let exactPromptMessageIds: string[] = [];
       const pendingContextProjectionMessages = createIdempotentPendingProjectionQueue<AgentMessage>();
       let briefingProjectionMessage: AgentMessage | undefined;
-      let pendingBriefingInput: AppendMessageInput | undefined;
+      let pendingBriefingInput: (() => AppendMessageInput) | undefined;
+      let contextWindowSupplement: import('./context-transport.js').ContextWindowSupplement | undefined;
       let bootstrapPresentationCounts: PresentationCounts | undefined;
-      let proactiveMemoryNudgeFinalized = false;
       const appendRoutePromptAdditions = (basePrompt: string): string => {
         let projectedPrompt = basePrompt;
         if (conciergeSearchContextForCat) projectedPrompt = `${projectedPrompt}\n${conciergeSearchContextForCat}`;
-        if (routeLevelNudgePromptContext) {
-          projectedPrompt = `${projectedPrompt}\n${routeLevelNudgePromptContext}`;
-          if (preparedProactiveMemoryNudge && !proactiveMemoryNudgeFinalized) {
-            deps.proactiveMemoryNudgeService?.finalize(preparedProactiveMemoryNudge);
-            proactiveMemoryNudgeFinalized = true;
-          }
+        if (humanDispositionFeedbackPromptContext) {
+          projectedPrompt = `${projectedPrompt}\n${humanDispositionFeedbackPromptContext}`;
         }
         return projectedPrompt;
       };
       const materializeFinalGenerationBriefing = async (): Promise<void> => {
         if (!pendingBriefingInput || briefingProjectionMessage) return;
         try {
-          const stored = await deps.messageStore.append(pendingBriefingInput);
+          const stored = await deps.messageStore.append(pendingBriefingInput());
           briefingMessageId = stored.id;
           briefingProjectionMessage = {
             type: 'system_info' as AgentMessageType,
@@ -1380,15 +1231,13 @@ export async function* routeSerial(
           ) + (rebuildSessionBootstrap ? MAX_SESSION_BOOTSTRAP_TOKENS : estimateTokens(bootstrapContext));
         const incMessageTokens = estimateTokens([message, conciergeSearchContextForCat].filter(Boolean).join('\n'));
         // P1 R7 fix: use shared budget helper (serial/parallel × incremental/legacy unified)
-        const incNudgeTokens =
-          (routeLevelNudgePromptContext ? estimateTokens(routeLevelNudgePromptContext) : 0) +
-          entityNudgePromptTokenEstimate;
+        const incAdditionTokens = estimateTokens(humanDispositionFeedbackPromptContext);
         const effectiveContextBudget = computeContextBudget({
           inputCeilingTokens,
           historyTokenCeiling: deriveHistoryContextTokenCeiling(inputCeilingTokens),
           systemPartsTokens: incSystemTokens,
           promptTokens: incMessageTokens,
-          nudgeTokens: incNudgeTokens,
+          additionTokens: incAdditionTokens,
         });
 
         const catModePrompt = modeSystemPromptByCat?.[catId as string] ?? modeSystemPrompt;
@@ -1407,9 +1256,6 @@ export async function* routeSerial(
               const bootstrap = await rebuildSessionBootstrap(contextProjection);
               bootstrapContext = bootstrap?.text ?? '';
               bootstrapPresentationCounts = bootstrap?.presentationCounts;
-              if (bootstrap?.pushRecallPresentations?.length) {
-                currentPushRecallPresentations.push(...bootstrap.pushRecallPresentations);
-              }
             } catch {
               bootstrapContext = '';
               bootstrapPresentationCounts = undefined;
@@ -1435,21 +1281,25 @@ export async function* routeSerial(
                 : {}),
               sameRouteOutputMessageIds,
               exactA2ATriggerMessageId: streamReplyTo,
+              invocationInputMessageIds: isOriginalTarget ? options.persistedPromptMessageIds : undefined,
+              nowMs: Date.now(),
               ...(contextProjection ? { contextProjection } : {}),
+              ...(epochInput?.replaySealedHistory && !isSerialReborn ? { replaySealedHistory: true } : {}),
             },
           );
           deliveryBoundaryId = inc.boundaryId;
+          contextWindowSupplement = inc.contextWindowSupplement;
           incrementallyExposedMessageIds = inc.exposedMessageIds;
-          if (inc.pushRecallPresentations?.length) {
-            currentPushRecallPresentations.push(...inc.pushRecallPresentations);
-          }
-          if (deliveryBoundaryId && deps.deliveryCursorStore) {
+          const seenBoundary = inc.boundaryId;
+          const acknowledgeSeenCursor = async () => {
+            if (!seenBoundary || !deps.deliveryCursorStore) return;
             try {
-              await deps.deliveryCursorStore.ackSeenCursor(userId, catId, threadId, deliveryBoundaryId);
+              await deps.deliveryCursorStore.ackSeenCursor(userId, catId, threadId, seenBoundary);
             } catch (err) {
               log.warn({ catId: catId as string, err }, '[F254] seenCursor seed failed');
             }
-          }
+          };
+          if (!epochInput?.deferSeenUntilPromptExposure) await acknowledgeSeenCursor();
           if (inc.degradation) {
             pendingContextProjectionMessages.enqueue(`degradation:${inc.degradation}`, {
               type: 'system_info' as AgentMessageType,
@@ -1469,10 +1319,14 @@ export async function* routeSerial(
                   ),
                 }
               : undefined;
-            pendingBriefingInput = buildBriefingMessage(inc.coverageMap, threadId, {
-              ...inc.briefingContext,
-              ...(contextSurfaceProjection ? { contextSurfaceProjection } : {}),
-            });
+            const briefingCoverage = inc.coverageMap;
+            pendingBriefingInput = () =>
+              buildBriefingMessage(briefingCoverage, threadId, {
+                ...inc.briefingContext,
+                receiverCatId: catId,
+                receiverDisplayName: catConfig?.displayName,
+                ...(contextSurfaceProjection ? { contextSurfaceProjection } : {}),
+              });
           } else {
             pendingBriefingInput = undefined;
           }
@@ -1513,6 +1367,7 @@ export async function* routeSerial(
             prompt: projectedPrompt,
             ...(rebuildContextPrompt ? { rebuildContextPrompt } : {}),
             promptMessageIds: exactPromptMessageIds,
+            ...(epochInput?.deferSeenUntilPromptExposure ? { acknowledgeSeenCursor } : {}),
             ...(inc.surfaceProjection ? { deltaSize: inc.surfaceProjection.deltaSize } : {}),
           };
         };
@@ -1545,15 +1400,13 @@ export async function* routeSerial(
             ) + (rebuildSessionBootstrap ? MAX_SESSION_BOOTSTRAP_TOKENS : estimateTokens(bootstrapContext));
           const promptTokens = estimateTokens([prompt, conciergeSearchContextForCat].filter(Boolean).join('\n'));
           // P1 R7 fix: use shared budget helper (legacy path)
-          const legacyNudgeTokens =
-            (routeLevelNudgePromptContext ? estimateTokens(routeLevelNudgePromptContext) : 0) +
-            entityNudgePromptTokenEstimate;
+          const legacyAdditionTokens = estimateTokens(humanDispositionFeedbackPromptContext);
           const budgetForContext = computeContextBudget({
             inputCeilingTokens,
             historyTokenCeiling: deriveHistoryContextTokenCeiling(inputCeilingTokens),
             systemPartsTokens,
             promptTokens,
-            nudgeTokens: legacyNudgeTokens,
+            additionTokens: legacyAdditionTokens,
           });
           const { contextText, messageCount } = assembleContext(history, {
             maxTotalTokens: budgetForContext,
@@ -1598,9 +1451,6 @@ export async function* routeSerial(
                 );
               } else {
                 bootstrapContext = refreshed.text;
-                if (refreshed.pushRecallPresentations?.length) {
-                  currentPushRecallPresentations.push(...refreshed.pushRecallPresentations);
-                }
               }
               return rebuildPromptWithBootstrap
                 ? appendRoutePromptAdditions(rebuildPromptWithBootstrap(bootstrapContext))
@@ -1664,6 +1514,8 @@ export async function* routeSerial(
       const collectedToolEvents: StoredToolEvent[] = [];
       // F148 OQ-2: Collect tool names for context eval signals
       const collectedToolNames: string[] = [];
+      // Set when this turn put a decision in front of the owner (approval card, decision card, …).
+      let openedOwnerDecision = false;
       const pendingToolResults: PendingToolResult[] = [];
       const recordPersistedOutputMessageId = (messageId: string): void => {
         sameRouteOutputMessageIds.add(messageId);
@@ -1765,7 +1617,6 @@ export async function* routeSerial(
         message: AppendMessageInput,
         terminal: { status: 'completed'; completedAt: number },
         targets: readonly CatId[],
-        allowDotReturn: boolean,
       ): Promise<StoredMessage> => {
         if (!ownInvocationId || !lifecycleResponseMessageId) throw new Error('canonical response identity missing');
         return commitCompletedRouteResponse(deps, {
@@ -1774,8 +1625,6 @@ export async function* routeSerial(
           message,
           terminal,
           targetCats: [...targets],
-          allowDotReturn,
-          triggerMessageId: turnTriggerMessageId,
           admitWake: commitCompletedA2AWake,
           userId,
           ownerAuthProvenance,
@@ -1882,7 +1731,7 @@ export async function* routeSerial(
           catId: catId as string,
           invocationId,
           threadId,
-          voiceConfig: getCatVoice(catId as string),
+          voiceResolution: resolveCatVoice(catId as string),
           broadcaster: deps.socketManager,
           ttsRegistry,
           signal: catSignal,
@@ -2001,6 +1850,7 @@ export async function* routeSerial(
         'Delivery route preparation timing',
       );
       for await (const msg of invokeSingleCat(deps.invocationDeps, {
+        toolEventLog: deps.toolEventLog,
         executionBinding,
         ...(options.routingAdmission ? { routingAdmission: options.routingAdmission } : {}),
         onRemoteExecutionDispatched: remoteCancellation.onDispatched,
@@ -2014,18 +1864,21 @@ export async function* routeSerial(
         sessionPolicySnapshot,
         prompt,
         ...(contextPromptFactory ? { contextPromptFactory } : {}),
+        ...(rebuildSessionBootstrap ? { continuityOptionalTokenBudget: () => continuityOptionalTokenBudget } : {}),
+        contextWindowSupplement: () => contextWindowSupplement,
         ...(rebuildPromptAfterSessionSeal ? { rebuildPromptAfterSessionSeal } : {}),
         ...(rebuildContextPrompt ? { rebuildContextPrompt } : {}),
         userId,
         ownerAuthProvenance,
         threadId,
         invocationOrigin: resolveInvocationOrigin(options.humanDispositionInvocationOrigin),
-        contextSourceIngress:
-          options.contextSourceIngress ??
-          (options.humanDispositionInvocationOrigin === 'direct_owner' && options.currentUserMessageId
-            ? { kind: 'owner', sourceMessageId: options.currentUserMessageId }
+        ownerInput:
+          options.ownerInput ??
+          (options.humanDispositionInvocationOrigin === 'direct_owner' && isRoutingOwnerAttempt(options)
+            ? 'interactive'
             : undefined),
         routeTopology: 'serial',
+        routeGroupId,
         ...(targetContentBlocks ? { contentBlocks: targetContentBlocks } : {}),
         ...(targetUploadDir ? { uploadDir: targetUploadDir } : {}),
         ...(catSignal ? { signal: catSignal } : {}),
@@ -2033,11 +1886,6 @@ export async function* routeSerial(
         ...(staticIdentity ? { systemPrompt: staticIdentity } : {}),
         ...(options.parentInvocationId ? { parentInvocationId: options.parentInvocationId } : {}),
         continuityCapsule,
-        ...(memoryCueOpportunitySeeds.length > 0 ? { memoryCueOpportunitySeeds } : {}),
-        ...(entityNudgePresentation ? { entityNudgePresentation } : {}),
-        ...(entityNudgeCuePresentation ? { entityNudgeCuePresentation } : {}),
-        ...(options.asrPersonMemoryScenes?.length ? { asrPersonMemoryScenes: options.asrPersonMemoryScenes } : {}),
-        ...(memoryCueLegacyFallbacks.length > 0 ? { memoryCueLegacyFallbacks } : {}),
         ...(options.toolExecutionPolicy ? { toolExecutionPolicy: options.toolExecutionPolicy } : {}),
         executionKind: initialExecutionKind,
         ...(options.beforeOutputCommit ? { outputFenced: true } : {}),
@@ -2061,7 +1909,12 @@ export async function* routeSerial(
             }
           : {}),
         ...(options.onLifecycleInvocationStarted
-          ? { onLifecycleInvocationStarted: options.onLifecycleInvocationStarted }
+          ? {
+              // Claimed before R exists, so no stop can find it admitted and unclaimed.
+              onLifecycleInvocationStarted: routeResponseProducers.claimingAdmission(
+                options.onLifecycleInvocationStarted,
+              ),
+            }
           : {}),
         ...(options.onAgentClientActiveRunReady
           ? { onAgentClientActiveRunReady: options.onAgentClientActiveRunReady }
@@ -2085,6 +1938,27 @@ export async function* routeSerial(
         isLastCat: false,
       })) {
         // F39 bugfix: stop yielding after cancel (pipe buffer may still drain)
+        if (msg.providerTeardown === 'unconfirmed') {
+          providerTeardownUnconfirmed = true;
+          if (pendingProviderStops.has(msg) && deps.draftStore && ownInvocationId) {
+            await Promise.resolve(
+              deps.draftStore.upsert({
+                userId,
+                threadId,
+                invocationId: ownInvocationId,
+                catId,
+                content: textContent,
+                ...(persistedMetadata ? { metadata: persistedMetadata } : {}),
+                ...draftOutputFields(outputProjection, textContent),
+                ...(collectedToolEvents.length > 0 ? { toolEvents: collectedToolEvents } : {}),
+                ...(thinkingChunks.length > 0 ? { thinking: renderThinkingChunks(thinkingChunks) } : {}),
+                updatedAt: Date.now(),
+              }),
+            ).catch((err) => log.warn({ err, ownInvocationId }, 'Windows provider late settlement draft write failed'));
+          }
+          yield msg;
+          break;
+        }
         if (catSignal?.aborted) break;
         if (isFinalGenerationBriefingBoundary(msg)) await materializeFinalGenerationBriefing();
         while (pendingContextProjectionMessages.length > 0) {
@@ -2220,6 +2094,7 @@ export async function* routeSerial(
           // F148 OQ-2: Collect tool names for context eval
           if (effectiveMsg.type === 'tool_use' && effectiveMsg.toolName) {
             collectedToolNames.push(effectiveMsg.toolName);
+            if (opensOwnerDecision(effectiveMsg.toolName, effectiveMsg.toolInput)) openedOwnerDecision = true;
             pendingToolResults.push({
               toolName: effectiveMsg.toolName,
               ...(effectiveMsg.toolUseId ? { toolUseId: effectiveMsg.toolUseId } : {}),
@@ -2258,15 +2133,21 @@ export async function* routeSerial(
             // otherwise FIFO toolName+catId match handles same-name parallel calls.
             if (deps.toolEventLog && completedToolName) {
               const normalizedName = normalizeMcpToolName(completedToolName.toolName);
-              const resultSummary = deriveResultSummary(normalizedName, effectiveMsg.content);
+              const resultSummary = deriveToolEventResultSummary(normalizedName, effectiveMsg);
               if (Object.keys(resultSummary).length > 0) {
-                const resultMsg = effectiveMsg as { catId?: string; toolUseId?: string };
-                const matcher: { toolUseId?: string; toolName?: string; catId?: string } = resultMsg.toolUseId
-                  ? { toolUseId: resultMsg.toolUseId }
-                  : resultMsg.catId
-                    ? { toolName: normalizedName, catId: resultMsg.catId }
-                    : { toolName: normalizedName };
-                deps.toolEventLog.updateSummary(threadId, matcher, resultSummary).catch(() => {});
+                deps.toolEventLog
+                  .updateSummary(
+                    threadId,
+                    {
+                      catId: effectiveMsg.catId,
+                      invocationId: effectiveMsg.invocationId ?? ownInvocationId,
+                      ...(effectiveMsg.toolUseId
+                        ? { toolUseId: effectiveMsg.toolUseId }
+                        : { toolName: normalizedName }),
+                    },
+                    resultSummary,
+                  )
+                  .catch(() => {});
               }
             }
           }
@@ -2298,7 +2179,9 @@ export async function* routeSerial(
               classification.category === 'skill' ? classification.toolName : normalizeMcpToolName(rawToolName);
             // 砚砚 cloud-3 P1: propagate toolUseId into summary (as _toolUseId) so
             // updateSummary can do exact match when provider emits it on tool_result.
-            const baseSummary = (msg.toolInput ?? {}) as Record<string, unknown>;
+            const baseSummary = isRecallLookupTool(normalizedToolName)
+              ? recallToolInputSummary(normalizedToolName, msg.toolInput)
+              : (msg.toolInput ?? {});
             const summary: Record<string, unknown> = msg.toolUseId
               ? { ...baseSummary, _toolUseId: msg.toolUseId }
               : baseSummary;
@@ -2360,9 +2243,7 @@ export async function* routeSerial(
                   catId,
                   content: textContent,
                   ...(persistedMetadata ? { metadata: persistedMetadata } : {}),
-                  ...(outputProjection
-                    ? { extra: { outputLayout: outputProjection.snapshot(textContent).layout } }
-                    : {}),
+                  ...draftOutputFields(outputProjection, textContent),
                   ...(collectedToolEvents.length > 0 ? { toolEvents: collectedToolEvents } : {}),
                   ...(thinkingChunks.length > 0 ? { thinking: renderThinkingChunks(thinkingChunks) } : {}),
                   updatedAt: now,
@@ -2390,9 +2271,7 @@ export async function* routeSerial(
                     catId,
                     content: textContent,
                     ...(persistedMetadata ? { metadata: persistedMetadata } : {}),
-                    ...(outputProjection
-                      ? { extra: { outputLayout: outputProjection.snapshot(textContent).layout } }
-                      : {}),
+                    ...draftOutputFields(outputProjection, textContent),
                     ...(collectedToolEvents.length > 0 ? { toolEvents: collectedToolEvents } : {}),
                     ...(thinkingChunks.length > 0 ? { thinking: renderThinkingChunks(thinkingChunks) } : {}),
                     updatedAt: now,
@@ -2441,6 +2320,11 @@ export async function* routeSerial(
         }
       }
 
+      if (ownInvocationId && catSignal?.aborted) {
+        recordStoppedRecallCalls(deps.toolEventLog, threadId, ownInvocationId, catId, pendingToolResults, catSignal);
+        observedInvocations.push({ catId, invocationId: ownInvocationId });
+      }
+      if (providerTeardownUnconfirmed) return;
       // F117 KD-22: a member stopped by its output timeout failed, like a provider failure. The
       // events it produced after the stop were dropped above, so its failure text and diagnostics
       // come from what its timer kept before stopping it, and it ends with a done that names the
@@ -2483,7 +2367,7 @@ export async function* routeSerial(
 
       // F22: Consume MCP-buffered rich blocks BEFORE the text/empty branch —
       // blocks must be persisted even when the cat emits no text (cloud Codex P1).
-      const bufferedBlocks = getRichBlockBuffer().consume(threadId, catId as string, ownInvocationId);
+      const bufferedBlocks = await getRichBlockBuffer().consume(threadId, catId as string, ownInvocationId);
 
       // F061: Detect @co-creator mentions in agent response for browser notification
       let mentionsUser = false;
@@ -2692,11 +2576,16 @@ export async function* routeSerial(
         }
       } else if (textContent) {
         catProducedOutput = true;
-        const sanitized = sanitizeInjectedContent(textContent);
-
-        // F22: Extract cc_rich blocks from text (Route B fallback for non-MCP cats)
-        const { cleanText, blocks: textBlocks } = extractRichFromText(sanitized);
-        let storedContent = cleanText;
+        const preparedText = prepareResponseText(
+          textContent,
+          outputProjection,
+          Boolean(
+            'conciergeConfig' in conciergeCtx && conciergeContextForCat(conciergeCtx, catId as string)?.conciergeConfig,
+          ),
+        );
+        // Only authored prose may drive mentions, votes, rich blocks or verdicts.
+        const authoredContent = preparedText.authoredContent;
+        const { content: persistedContent, blocks: textBlocks, conciergeActionSourceContent } = preparedText;
         let allRichBlocks = [...bufferedBlocks, ...textBlocks, ...streamRichBlocks];
 
         // F34-b: Resolve voice blocks (audio with text, no url) — Route B path.
@@ -2715,18 +2604,6 @@ export async function* routeSerial(
           }
         }
 
-        const conciergeActionSourceContent =
-          'conciergeConfig' in conciergeCtx &&
-          conciergeContextForCat(conciergeCtx, catId as string)?.conciergeConfig &&
-          storedContent
-            ? storedContent
-            : undefined;
-        if (conciergeActionSourceContent) {
-          storedContent = stripTriagePlanMarkers(storedContent);
-        }
-        const persistedContent = conciergeActionSourceContent
-          ? projectConciergeStoredContent(storedContent)
-          : storedContent;
         // Layout hashes must attest the same normalized body for live done and cold history.
         // Keep the existing done.content policy independent of this proof input.
         persistedLayoutContent = persistedContent;
@@ -2736,7 +2613,8 @@ export async function* routeSerial(
 
         // A2A mention detection (缅因猫 P1-3: only after full text accumulated)
         // Line-start @mention = always actionable (no keyword gate)
-        a2aMentions = parseA2AMentions(storedContent, catId);
+        const bodyA2AMentions = parseA2AMentions(authoredContent, catId, await deps.addressedPlugins?.list());
+        a2aMentions = bodyA2AMentions;
 
         // clowder-ai#489: baseline counter — line-start mentions
         if (a2aMentions.length > 0) {
@@ -2744,8 +2622,8 @@ export async function* routeSerial(
         }
 
         const routingExitLineStartMentions = getRoutingExitLineStartMentions(a2aMentions);
-        const routingExitHasCoCreatorLineStartMention = hasRoutingExitCoCreatorLineStartMention(storedContent);
-        const localCvoHasCoCreatorLineStartMention = hasLocalCoCreatorLineStartMention(storedContent);
+        const routingExitHasCoCreatorLineStartMention = hasRoutingExitCoCreatorLineStartMention(authoredContent);
+        const localCvoHasCoCreatorLineStartMention = hasLocalCoCreatorLineStartMention(authoredContent);
 
         const textLegacyObservedBlock = Boolean(
           !hadError &&
@@ -2775,7 +2653,7 @@ export async function* routeSerial(
         // Only debug mode injects an earlier cat's in-flight response directly;
         // later invocations still receive that response after it is persisted.
         if (!incrementalMode && thinkingMode === 'debug') {
-          previousResponses.push({ catId, content: storedContent });
+          previousResponses.push({ catId, content: persistedContent });
         }
 
         // F167 Phase H AC-H3/H5 (KD-24): final routing slot validator.
@@ -2790,7 +2668,7 @@ export async function* routeSerial(
           }
         }
         const phaseHResult = validateRoutingSyntax({
-          text: storedContent,
+          text: authoredContent,
           lineStartMentions: routingExitLineStartMentions,
           toolNames: collectedToolNames,
           structuredTargetCats: [...structuredTargetCats],
@@ -2813,7 +2691,7 @@ export async function* routeSerial(
             strictHits: inlineHits,
             shadowMisses,
             routedSetSkips,
-          } = detectInlineActionMentionsWithShadow(storedContent, catId, a2aMentions);
+          } = detectInlineActionMentionsWithShadow(authoredContent, catId, a2aMentions);
           const agentAttr = { 'agent.id': catId as string };
           inlineActionChecked.add(1, agentAttr);
           if (inlineHits.length > 0) inlineActionDetected.add(inlineHits.length, agentAttr);
@@ -2875,7 +2753,7 @@ export async function* routeSerial(
           // frustrationAutoIssueEligible=false but still need verdict-pass handoff guards.
           options.verdictPassWarningEnabled !== false &&
           shouldWarnVerdictWithoutPass({
-            text: storedContent,
+            text: authoredContent,
             lineStartMentions: routingExitLineStartMentions,
             toolNames: collectedToolNames,
             structuredTargetCats: [...structuredTargetCats],
@@ -2884,7 +2762,7 @@ export async function* routeSerial(
         ) {
           const verdictFireAttr: Record<string, string> = {
             ...c2BaseAttr,
-            [TRIGGER]: detectMatchedVerdictKeyword(storedContent) ?? 'unknown',
+            [TRIGGER]: detectMatchedVerdictKeyword(authoredContent) ?? 'unknown',
           };
           // Historical metric name retained for eval continuity. This is an
           // internal protocol signal and no longer creates a public History row.
@@ -2907,7 +2785,7 @@ export async function* routeSerial(
         // hold-claim message, so drilldown lands on the original content, not on the hint.
         let pendingC2VoidHoldSampleTrigger: string | null = null;
         const voidHoldEval = evaluateVoidHold({
-          text: storedContent,
+          text: authoredContent,
           toolNames: collectedToolNames,
           lineStartMentions: routingExitLineStartMentions,
           structuredTargetCats: [...structuredTargetCats],
@@ -2926,6 +2804,26 @@ export async function* routeSerial(
           pendingC2VoidHoldSampleTrigger = voidHoldFireAttr[TRIGGER] as string;
         }
 
+        // 2026-11-09 dropped-ball census: replies that wait for the owner without a line-start
+        // mention never reach the mailbox. Remind the cat next turn; after storage, wake it once
+        // to decide or mention the owner when he is away (see owner-ask-correction.ts).
+        const unaddressedOwnerAsk =
+          localCvoHasCoCreatorLineStartMention || detectUserMention(authoredContent)
+            ? null
+            : detectUnaddressedOwnerAsk({
+                text: authoredContent,
+                routedToCat: routingExitLineStartMentions.length > 0 || structuredTargetCats.size > 0,
+                blocks: allRichBlocks,
+                openedOwnerDecision,
+              });
+        if (unaddressedOwnerAsk) {
+          pendingRoutingFeedback.push({ targetCatId: catId, reason: 'owner_ask_unaddressed' });
+          log.info(
+            { catId: catId as string, threadId, kind: unaddressedOwnerAsk },
+            'Owner ask without a line-start mention',
+          );
+        }
+
         // One write preserves both inline-routing and wait facts instead of overwriting either.
         if (pendingRoutingFeedback.length > 0 && deps.invocationDeps.threadStore) {
           const hasInlineFeedback = pendingRoutingFeedback.some((item) => item.reason === 'inline_action');
@@ -2942,7 +2840,7 @@ export async function* routeSerial(
         }
 
         // F079 Phase 2: Vote interception — extract [VOTE:xxx] from cat response
-        const votedOption = extractVoteFromText(storedContent);
+        const votedOption = extractVoteFromText(authoredContent);
         if (votedOption && deps.invocationDeps.threadStore) {
           try {
             const voteState = await deps.invocationDeps.threadStore.getVotingState(threadId);
@@ -3031,7 +2929,7 @@ export async function* routeSerial(
         // Cross-post callbacks can satisfy the guard and emit target-thread operator, but must not
         // create a source-thread unread/user notification.
         mentionsUser = Boolean(
-          (storedContent ? detectUserMention(storedContent) : false) || localCvoHasCoCreatorLineStartMention,
+          (authoredContent ? detectUserMention(authoredContent) : false) || localCvoHasCoCreatorLineStartMention,
         );
 
         // Store with actual mentions — degrade on failure to ensure done reaches frontend
@@ -3122,10 +3020,17 @@ export async function* routeSerial(
             nativePhases:
               !outputConfig?.clientId || outputConfig.clientId === 'openai' || outputConfig.provider === 'openai',
           });
+          const { status: lifecycleTerminalStatus, reason: lifecycleTerminalReason } = resolveResponseTerminal({
+            aborted: catSignal?.aborted === true,
+            abortReason: catSignal?.reason,
+            failed: hadProviderError,
+            providerOutcome: doneMsg?.providerOutcome,
+            errorCode: doneMsg?.errorCode,
+          });
           const streamMessageInput: AppendMessageInput = {
             from: { kind: 'agent', catId },
             userId,
-            content: terminalFailureContent ? `${storedContent}\n\n${terminalFailureContent}` : storedContent,
+            content: terminalFailureContent ? `${persistedContent}\n\n${terminalFailureContent}` : persistedContent,
             mentions: a2aMentions,
             origin: 'stream',
             timestamp: storedTimestamp,
@@ -3136,6 +3041,11 @@ export async function* routeSerial(
             ...(collectedToolEvents.length > 0 ? { toolEvents: collectedToolEvents } : {}),
             ...(streamReplyTo ? { replyTo: streamReplyTo } : {}),
             extra: {
+              ...(lifecycleTerminalStatus === 'failed' && bodyA2AMentions.length > 0
+                ? {
+                    routingWarnings: [{ kind: 'handoff_blocked_by_failed_turn' as const, targetCats: bodyA2AMentions }],
+                  }
+                : {}),
               ...(outputProjection ? { outputLayout: outputProjection.snapshot(persistedContent).layout } : {}),
               ...(allRichBlocks.length > 0 ? { rich: { v: 1 as const, blocks: allRichBlocks } } : {}),
               ...(deliveryBoundary ? { deliveryBoundary } : {}),
@@ -3167,12 +3077,6 @@ export async function* routeSerial(
               ...(doneMsg?.tracing ? { tracing: doneMsg.tracing } : {}),
             },
           };
-          const { status: lifecycleTerminalStatus, reason: lifecycleTerminalReason } = resolveResponseTerminal({
-            aborted: catSignal?.aborted === true,
-            abortReason: catSignal?.reason,
-            failed: hadProviderError,
-            errorCode: doneMsg?.errorCode,
-          });
           const lifecycleResponse =
             lifecycleResponseMessageId && lifecyclePriorFrontierMessageId !== undefined && ownInvocationId
               ? {
@@ -3184,14 +3088,12 @@ export async function* routeSerial(
                 }
               : undefined;
           const completedA2AWakeCommit =
-            lifecycleResponse?.status === 'completed' &&
-            (a2aMentions.length > 0 || (!collectiveBoundTurn && deps.dotReplyTarget))
+            lifecycleResponse?.status === 'completed' && a2aMentions.length > 0
               ? (message: AppendMessageInput) =>
                   commitCompletedResponse(
                     message,
                     { status: 'completed', completedAt: lifecycleResponse.completedAt },
                     a2aMentions,
-                    !collectiveBoundTurn,
                   )
               : undefined;
           const failedA2AReportCommit =
@@ -3256,23 +3158,29 @@ export async function* routeSerial(
           } else {
             storedMsg = await deps.messageStore.append(streamMessageInput);
           }
-          if (
-            storedMsg &&
-            ownInvocationId &&
-            actionOutputCommitAllowed &&
-            lifecycleTerminalStatus === 'completed' &&
-            deps.messageSearchAnswerService
-          ) {
-            try {
-              storedMsg = await deps.messageSearchAnswerService.publishResponse(storedMsg, ownInvocationId);
-              allRichBlocks = [...(storedMsg.extra?.rich?.blocks ?? allRichBlocks)];
-            } catch {
-              log.warn({ threadId, messageId: storedMsg.id }, 'Search answer binding pending on committed response');
-            }
-          }
           storedMsgId = storedMsg?.id;
           turnStoredMessageId = storedMsgId;
           if (storedMsgId) recordPersistedOutputMessageId(storedMsgId);
+          const ownerAskCorrectionDeliver = deps.invocationDeps.ownerAskCorrectionDeliver;
+          if (unaddressedOwnerAsk && storedMsg && ownerAskCorrectionDeliver) {
+            try {
+              const correction = await requestOwnerAskCorrection(
+                { messages: deps.messageStore, deliver: ownerAskCorrectionDeliver },
+                {
+                  userId,
+                  threadId,
+                  catId: catId as string,
+                  askMessageId: storedMsg.id,
+                  answeredAt: Date.now(),
+                  ...(currentUserMessageId ? { triggerMessageId: currentUserMessageId } : {}),
+                  excerpt: finalRoutingSlot(stripTrailingCatSignatures(authoredContent)),
+                },
+              );
+              log.info({ catId: catId as string, threadId, outcome: correction.outcome }, 'Owner ask correction');
+            } catch (err) {
+              log.warn({ catId: catId as string, threadId, err }, 'Owner ask correction was not delivered');
+            }
+          }
           const triagePlanStore = deps.invocationDeps.conciergeTriagePlanStore;
           if (storedMsg && triagePlanStore && triagePlanIdsToLink.length > 0) {
             try {
@@ -3473,6 +3381,7 @@ export async function* routeSerial(
               aborted: catSignal?.aborted === true,
               abortReason: catSignal?.reason,
               failed: hadProviderError,
+              providerOutcome: doneMsg?.providerOutcome,
               errorCode: doneMsg?.errorCode,
             });
             const lifecycleResponse =
@@ -3487,19 +3396,6 @@ export async function* routeSerial(
                 : undefined;
             const answerBearingNoText =
               hasRichBlocks || Boolean(renderThinkingChunks(thinkingChunks).trim().length > 0);
-            const completedNoTextCommit =
-              answerBearingNoText &&
-              lifecycleResponse?.status === 'completed' &&
-              !collectiveBoundTurn &&
-              deps.dotReplyTarget
-                ? (message: AppendMessageInput) =>
-                    commitCompletedResponse(
-                      message,
-                      { status: 'completed', completedAt: lifecycleResponse.completedAt },
-                      [],
-                      true,
-                    )
-                : undefined;
             if (answerBearingNoText && deps.freshnessOutputCommitCoordinator && ownInvocationId) {
               const decision = await deps.freshnessOutputCommitCoordinator.commit({
                 userId,
@@ -3510,7 +3406,6 @@ export async function* routeSerial(
                 originTriggerMessageId: streamReplyTo ?? currentUserMessageId ?? a2aTriggerMessageId ?? null,
                 message: noTextMessageInput,
                 ...(lifecycleResponse ? { lifecycleResponse } : {}),
-                ...(completedNoTextCommit ? { commitLifecycleResponse: completedNoTextCommit } : {}),
               });
               outputCommitDecision = decision;
               if (options.persistenceContext) {
@@ -3521,40 +3416,19 @@ export async function* routeSerial(
               }
               storedNoText = await deps.messageStore.getById(decision.messageId);
             } else if (lifecycleResponse && ownInvocationId) {
-              storedNoText = completedNoTextCommit
-                ? await completedNoTextCommit(noTextMessageInput)
-                : await commitLifecycleResponseFromAppendInput(
-                    deps.messageStore,
-                    lifecycleResponse.messageId,
-                    ownInvocationId,
-                    lifecycleResponse,
-                    noTextMessageInput,
-                  );
+              storedNoText = await commitLifecycleResponseFromAppendInput(
+                deps.messageStore,
+                lifecycleResponse.messageId,
+                ownInvocationId,
+                lifecycleResponse,
+                noTextMessageInput,
+              );
             } else {
               // A tool-only record is audit output, not answer content: no frontier-annotated
               // commit, because there is no bubble whose position anyone reads. The replay-unsafe
               // distinction that used to route mutating tools here belonged to the closure gate,
               // which is retired — nothing downstream re-runs a turn behind the cat's back.
               storedNoText = await deps.messageStore.append(noTextMessageInput);
-            }
-            if (
-              storedNoText &&
-              ownInvocationId &&
-              actionOutputCommitAllowed &&
-              lifecycleTerminalStatus === 'completed' &&
-              deps.messageSearchAnswerService
-            ) {
-              try {
-                storedNoText = await deps.messageSearchAnswerService.publishResponse(storedNoText, ownInvocationId);
-                const bound = storedNoText.extra?.messageSearchAnswer;
-                const block = bound && storedNoText.extra?.rich?.blocks.find((block) => block.id === bound.blockId);
-                if (block && !noTextBlocks.some((current) => current.id === block.id)) noTextBlocks.push(block);
-              } catch {
-                log.warn(
-                  { threadId, messageId: storedNoText.id },
-                  'Search answer binding pending on committed response',
-                );
-              }
             }
             // F088-P3: Stash rich blocks for outbound delivery (no-text branch)
             if (storedNoText && options.persistenceContext && noTextBlocks.length > 0) {
@@ -3650,16 +3524,15 @@ export async function* routeSerial(
           };
           let storedErrorTools;
           if (lifecycleResponseMessageId && ownInvocationId) {
-            // F117 KD-22: a member stopped by its output timeout failed; any other stop interrupted it.
-            const timedOut = stoppedByMemberTimeout(catSignal);
             const terminal = {
-              status: catSignal?.aborted && !timedOut ? ('interrupted' as const) : ('failed' as const),
+              ...resolveResponseTerminal({
+                aborted: catSignal?.aborted === true,
+                abortReason: catSignal?.reason,
+                failed: true,
+                providerOutcome: doneMsg?.providerOutcome,
+                errorCode: doneMsg?.errorCode,
+              }),
               completedAt: Math.max(Date.now(), invocationStartedAt),
-              reason: timedOut
-                ? MEMBER_TIMEOUT_REASON
-                : typeof doneMsg?.errorCode === 'string' && doneMsg.errorCode.length > 0
-                  ? doneMsg.errorCode
-                  : 'provider_error',
             };
             if (
               terminal.status === 'failed' &&
@@ -3919,7 +3792,29 @@ export async function* routeSerial(
         await flushTurnCustodyShadowCloses(index === worklist.length - 1 ? 'route_settled' : 'next_turn_boundary');
       }
 
+      if (ownInvocationId) {
+        await settleChildResponse(
+          { messageStore: deps.messageStore, turnStore: deps.invocationDeps.turnExecutionStore },
+          {
+            invocationId: ownInvocationId,
+            ...((turnStoredMessageId ?? lifecycleResponseMessageId)
+              ? { responseMessageId: turnStoredMessageId ?? lifecycleResponseMessageId }
+              : {}),
+            ...(!catProducedOutput && !turnStoredMessageId && !lifecycleResponseMessageId && doneMsg
+              ? {
+                  noResponseReason: collectedToolEvents.length ? ('tool_only' as const) : ('empty_turn' as const),
+                  noResponseProof: 'route_completed_without_response_admission' as const,
+                }
+              : {}),
+          },
+        ).catch((err) =>
+          log.warn({ err, invocationId: ownInvocationId }, 'Child response settlement retained for recovery'),
+        );
+      }
+      // This turn's R has had its one terminal commit from this route; a stop may end it from here on.
+      if (ownInvocationId) routeResponseProducers.leave(ownInvocationId);
       if (doneMsg) {
+        if (ownInvocationId && !catSignal?.aborted) observedInvocations.push({ catId, invocationId: ownInvocationId });
         if (cancellationDiagnostics) {
           const stored = turnStoredMessageId ? await deps.messageStore.getById(turnStoredMessageId) : undefined;
           persistedDoneContent = stored?.content ?? appendRemoteCancellationNotice(textContent);
@@ -3943,15 +3838,18 @@ export async function* routeSerial(
           isFinal,
         });
         if (isFinal) yieldedFinalDone = true;
-        if (ownInvocationId) {
-          completedCatInvocationIds.push([catId, ownInvocationId]);
-          pushRecallPresentationsByInvocation.set(ownInvocationId, currentPushRecallPresentations);
-        }
       }
 
       index++;
     }
+  } catch (error) {
+    // A failed iterator return must propagate without a synthetic terminal
+    // masking the provider's unconfirmed teardown.
+    routeFailed = true;
+    throw error;
   } finally {
+    // However the route exits, it commits no R after this.
+    routeResponseProducers.leaveAll();
     await invocationServices.dispose();
     // Turn-custody observation is recorded after the turn settles: current output persistence,
     // operator handoff writes, and inline child receiver-boundary handoffs must all
@@ -3963,31 +3861,11 @@ export async function* routeSerial(
       options.routeSpan.setAttribute(ROUTE_TOTAL_CATS_INVOKED, index);
       options.routeSpan.setAttribute(ROUTE_TOTAL_TOKENS, routeTotalTokens);
     }
-    // F200 AC-A1: fire-and-forget recall correlation after all cats complete.
-    // TD 2026-08-12: bounded tail read — full-thread reads of large keys
-    // (observed 221MB) froze the API event loop every round-end.
-    if (deps.toolEventLog && deps.evidenceStore && completedCatInvocationIds.length > 0) {
-      const evidenceDb = (deps.evidenceStore as { getDb?: () => import('better-sqlite3').Database }).getDb?.();
-      if (evidenceDb) {
-        deps.toolEventLog
-          .readRecentByThread(threadId, RECALL_CORRELATION_EVENT_WINDOW)
-          .then((events) => {
-            const raw = events as unknown as Parameters<typeof triggerRecallCorrelation>[1];
-            for (const [catId, invId] of completedCatInvocationIds) {
-              const withPush = mergePushRecallPresentations(
-                raw,
-                pushRecallPresentationsByInvocation.get(invId) ?? [],
-                invId,
-                catId,
-                threadId,
-              );
-              triggerRecallCorrelation(evidenceDb, withPush, invId, catId).catch(() => {});
-            }
-          })
-          .catch(() => {});
-      }
-    }
-
+    void deps.invocationDeps.turnLifecycleHooks?.emitInvocationObservations(
+      { ownerUserId: userId, threadId },
+      observedInvocations,
+      deps.toolEventLog,
+    );
     // F27: Always unregister worklist, even on error/abort.
     // Pass owner ref so preempting new invocation's worklist is not deleted (缅因猫 R1 P1-1)
     unregisterWorklist(threadId, worklistEntry, options.parentInvocationId);
@@ -3995,7 +3873,7 @@ export async function* routeSerial(
     // done-guarantee safety net: If loop exited without yielding a final done
     // (e.g. signal.aborted break at top of while, or provider threw before done),
     // synthesize one so the frontend always receives isFinal=true and clears its timer.
-    if (!yieldedFinalDone && worklist.length > 0) {
+    if (!yieldedFinalDone && worklist.length > 0 && !providerTeardownUnconfirmed && !routeFailed) {
       const lastCatId = worklist[Math.min(index, worklist.length - 1)]!;
       yield {
         type: 'done' as AgentMessageType,

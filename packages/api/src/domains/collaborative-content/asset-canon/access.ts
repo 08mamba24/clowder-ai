@@ -1,5 +1,5 @@
 import type { AssetCanonItem, AssetCanonRecord, AssetFileState, VideoProjectAssetVersion } from '@cat-cafe/shared';
-import { MediaOwnerError } from '../../video-studio/content-owner/media-errors.js';
+import { MediaOwnerError } from '../../content-owner/media-errors.js';
 import { WorkspaceSecurityError } from '../../workspace/workspace-security.js';
 import type { WorkPrincipal } from '../works/types.js';
 import type { WorkVideoContextService } from '../works/video-context.js';
@@ -69,6 +69,14 @@ export class CanonAssetAccess {
         return 'access_denied';
       throw error;
     }
+  }
+  /** Check selected bytes without constructing a full asset-library item. */
+  async availability(record: AssetCanonRecord, principal: WorkPrincipal): Promise<AssetFileState> {
+    await this.authorize(record, principal);
+    const fileState = await this.state(record, principal);
+    if (fileState === 'access_denied') throw new MediaOwnerError('access_denied');
+    await this.authorize(record, principal);
+    return fileState;
   }
   async item(
     record: AssetCanonRecord,

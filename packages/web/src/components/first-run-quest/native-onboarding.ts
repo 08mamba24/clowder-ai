@@ -1,3 +1,4 @@
+import { isDshLauncher } from '@cat-cafe/shared';
 import type { CatData } from '@/hooks/useCatData';
 import type { ProfileItem } from '../hub-accounts.types';
 import { autoSlug, type HubCatEditorFormState, initialState } from '../hub-cat-editor.model';
@@ -15,9 +16,12 @@ export interface NativePartner {
   selected: boolean;
   /** Persisted before POST; independent of descriptor-based UI identity and member ID. */
   creationRequestKey?: string;
+  /** Exact prepared write intent retained across an uncertain POST response. */
+  creationForm?: HubCatEditorFormState;
   /** Upgrade-only marker: several old descriptors shared this pending request key. */
   legacySharedRequestKey?: string;
   existingId?: string;
+  identityConflict?: boolean;
   missingExisting?: boolean;
   recoverable?: { id: string; form: HubCatEditorFormState };
 }
@@ -38,6 +42,9 @@ export function nativeRuntimeSelectable(runtime: RuntimeChoice, form?: HubCatEdi
   if (!runtime.installed || (runtime.clientId === 'acp' && !runtime.acp)) return false;
   // Allow choosing AGY before configuration. Creation validates the selected member.
   if (runtime.agyCarrier === 'native') return true;
+  if (runtime.acp && isDshLauncher(runtime.acp.command, runtime.acp.startupArgs)) {
+    return runtime.discoveryStatus !== 'acp_profile_invalid';
+  }
   if (form && !usesDetectedRuntimeConfiguration(form, runtime)) return true;
   if (['openai', 'anthropic'].includes(runtime.clientId) && runtime.readiness) {
     return runtime.readiness.status === 'configured';
@@ -45,9 +52,30 @@ export function nativeRuntimeSelectable(runtime: RuntimeChoice, form?: HubCatEdi
   return runtime.readiness?.status !== 'login_required';
 }
 
+/** Protect visible identities without inferring template ownership from a runtime. */
+export function hasNativeIdentityConflict(
+  partner: Pick<NativePartner, 'form' | 'existingId' | 'legacySharedRequestKey'>,
+  cats: Pick<CatData, 'id' | 'nickname' | 'displayName'>[],
+  selected: NativePartner[] = [],
+) {
+  // Legacy shared-key requests must replay unchanged before their ownership is known.
+  if (partner.existingId || partner.legacySharedRequestKey) return false;
+  const identity = (member: Pick<CatData, 'nickname' | 'displayName'>) =>
+    (member.nickname?.trim() || member.displayName.trim()).normalize('NFKC').toLowerCase();
+  const key = identity(partner.form);
+  return (
+    key !== '' &&
+    // Existing receipt handling owns same-ID retries, including old shared ACP keys.
+    (cats.some((cat) => cat.id !== partner.form.catId && identity(cat) === key) ||
+      selected.some(
+        (peer) => (peer.existingId ?? peer.form.catId) !== partner.form.catId && identity(peer.form) === key,
+      ))
+  );
+}
+
 /** Registry-generated ACP ids change after creation; the launch descriptor does not. */
 function partnerKey(runtime: RuntimeChoice): string {
-  if (!runtime.acp) return runtime.id;
+  if (!runtime.acp || runtime.acp.agentProvider === runtime.id) return runtime.id;
   const descriptor = JSON.stringify([runtime.acp.command, runtime.acp.startupArgs, runtime.acp.transport ?? 'stdio']);
   let hash = 2166136261;
   for (const char of descriptor) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
@@ -65,6 +93,7 @@ export function recommendNativePartners(
   const reservedIds = new Set(cats.map((cat) => cat.id.toLowerCase()));
   const reservedAliases = new Set(cats.flatMap((cat) => cat.mentionPatterns.map((alias) => alias.toLowerCase())));
   return runtimes.flatMap((runtime) => {
+    if (runtime.onboardingEligible === false) return [];
     // Keep existing/manual OpenCode members, but do not recommend new ones during the compatibility pause.
     if (runtime.clientId === 'opencode') return [];
     const descriptor = JSON.stringify([
@@ -73,9 +102,10 @@ export function recommendNativePartners(
       runtime.acp?.startupArgs,
       runtime.acp?.transport ?? 'stdio',
     ]);
-    // Full descriptor equality prevents short-hash collisions in the local partner index.
-    const key = runtime.acp ? `acp:${encodeURIComponent(descriptor)}` : runtime.id;
-    const discoveryIdentity = runtime.acp ? descriptor : runtime.id;
+    // Plugin adapters share the same launcher placeholder. Direct ACP keeps its descriptor identity.
+    const sharedLaunch = runtime.acp && runtime.acp.agentProvider !== runtime.id;
+    const key = sharedLaunch ? `acp:${encodeURIComponent(descriptor)}` : runtime.id;
+    const discoveryIdentity = runtime.dshDesktop && sharedLaunch ? 'dsh' : sharedLaunch ? descriptor : runtime.id;
     if (seen.has(discoveryIdentity)) return [];
     seen.add(discoveryIdentity);
     const form = nativePartnerIdentity(runtime, templates, cats);
@@ -85,11 +115,14 @@ export function recommendNativePartners(
     for (let n = 2; reservedAliases.has(uniqueAlias); n++) uniqueAlias = `${alias}-${n}`;
     reservedAliases.add(uniqueAlias);
     const legacyId = stableOnboardingMemberId(journeyId, 'partner', partnerKey(runtime));
-    const existing = cats.find(
-      (cat) =>
-        (cat.id === legacyId || cat.configurationSource === 'native_tool' || runtime.agyCarrier === 'native') &&
-        matchesRuntime(initialState(cat), runtime),
-    );
+    const existing = cats.find((cat) => {
+      if (cat.id !== legacyId && cat.configurationSource !== 'native_tool' && runtime.agyCarrier !== 'native')
+        return false;
+      const saved = initialState(cat);
+      return runtime.dshDesktop && runtime.acp?.agentProvider
+        ? saved.acpAgentProvider === runtime.acp.agentProvider && saved.acpCommand === runtime.acp.command
+        : matchesRuntime(saved, runtime);
+    });
     const baseId = autoSlug(runtime.label);
     let catId = baseId;
     for (let n = 2; reservedIds.has(catId.toLowerCase()); n++) {
@@ -99,19 +132,19 @@ export function recommendNativePartners(
     reservedIds.add(catId.toLowerCase());
     const existingForm = existing ? initialState(existing) : undefined;
     const persistedForm = existingForm ? withLegacyNativeIdentityRepair(existingForm, form, runtime) : undefined;
-    return [
-      {
-        id: key,
-        creationRequestKey: runtime.acp ? newNativeRequestKey() : key,
-        runtime,
-        form: persistedForm
-          ? persistedForm
-          : { ...form, ...runtimeDefaults(runtime, accounts), catId, mentionPatterns: uniqueAlias },
-        selected:
-          (runtime.agyCarrier !== 'native' || Boolean(existing)) && nativeRuntimeSelectable(runtime, persistedForm),
-        ...(existing ? { existingId: existing.id } : {}),
-      },
-    ];
+    const partner = {
+      id: key,
+      creationRequestKey: runtime.acp ? newNativeRequestKey() : key,
+      runtime,
+      form: persistedForm
+        ? persistedForm
+        : { ...form, ...runtimeDefaults(runtime, accounts), catId, mentionPatterns: uniqueAlias },
+      selected:
+        (runtime.agyCarrier !== 'native' || Boolean(existing)) && nativeRuntimeSelectable(runtime, persistedForm),
+      ...(existing ? { existingId: existing.id } : {}),
+    };
+    const identityConflict = hasNativeIdentityConflict(partner, cats);
+    return [{ ...partner, identityConflict, selected: partner.selected && !identityConflict }];
   });
 }
 

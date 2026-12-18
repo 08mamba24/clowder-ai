@@ -3,7 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { chromium } from '../../../ppt-forge/node_modules/playwright/index.mjs';
+import { chromium } from 'playwright';
 
 const ORIGIN = process.env.F321_LUNA_PREVIEW_ORIGIN ?? 'http://localhost:5182';
 const API = process.env.F321_LUNA_PREVIEW_API ?? 'http://127.0.0.1:3012';
@@ -46,7 +46,7 @@ for (const [width, theme] of [
     );
     try {
       const tasteRead = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/memory/taste');
-      await page.goto(`${ORIGIN}/memory?tab=all&shell=v2`, { waitUntil: 'domcontentloaded' });
+      await page.goto(`${ORIGIN}/memory?tab=all`, { waitUntil: 'domcontentloaded' });
       assert.equal((await tasteRead).status(), 200, 'the real taste endpoint must remain readable');
       const study = page.getByRole('region', { name: '主星书房', exact: true });
       await study.waitFor();

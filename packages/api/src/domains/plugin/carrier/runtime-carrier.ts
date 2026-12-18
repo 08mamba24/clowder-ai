@@ -20,6 +20,8 @@ import {
   removeDeclaredStaticResources,
   restoreDeclaredSkillPolicy,
 } from '../declared/declared-static-resources.js';
+import type { LifecycleHookInvoker } from '../declared/lifecycle/declared-lifecycle-hooks.js';
+import { inspectPluginMcpSchema } from '../declared/mcp-schema-admission.js';
 import { NativeMcpLaunches, type NativeMcpServer } from '../declared/native-mcp-launches.js';
 import { NativePluginActions } from '../declared/native-plugin-actions.js';
 import type { SharedMcpFactory } from '../declared/shared-mcp-factory.js';
@@ -36,6 +38,7 @@ import {
   reportedPluginInvocation,
   settlePluginInvocation,
 } from './host-invocation.js';
+import type { PluginCallContext } from './plugin-call-context.js';
 
 /**
  * F202 Train C1 — the Host's single runtime-carrier boundary.
@@ -57,13 +60,27 @@ export interface PluginRuntimeCarrier {
   /** Derived from the admitted package alone. Carrier selection has no other input. */
   claims(admission: PluginRuntimeAdmission): boolean;
   /** In-process carriers join Host contribution admission before publishing runtime health. */
-  start(pluginInstanceId: string, admitContributions?: () => Promise<void>): Promise<unknown>;
+  start(
+    pluginInstanceId: string,
+    admitContributions?: () => Promise<void>,
+    onRuntimeExit?: () => Promise<void> | void,
+  ): Promise<unknown>;
   stop(pluginInstanceId: string, reason: string): Promise<void>;
   readStream?(
     pluginInstanceId: string,
     reference: string,
     options?: { signal?: AbortSignal },
   ): AsyncIterable<Uint8Array>;
+  /** Fixed Host-owned message delivery boundary; addressed calls and subscriptions share it. */
+  deliver?(pluginInstanceId: string, input: PluginDeliveryInput): Promise<PluginDeliveryReceipt>;
+  /** Fixed Host-owned external request boundary; the access token selects the instance before this call. */
+  handle?(pluginInstanceId: string, request: Readonly<Record<string, unknown>>): Promise<unknown>;
+  /** Fixed Host-owned webhook boundary; contribution ids select declared routes. */
+  handleWebhook?(
+    pluginInstanceId: string,
+    contributionId: string,
+    request: Readonly<Record<string, unknown>>,
+  ): Promise<unknown>;
   stopAll(reason: string): Promise<void>;
   configRefresh?(pluginInstanceId: string): Promise<void>;
   /** Carriers that survive a Host restart report how many sessions they recovered. */
@@ -80,23 +97,34 @@ export interface PluginRuntimeCarrier {
 }
 
 export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
-  readonly nativeActions = new NativePluginActions((id) => this.#admission(id));
-  readonly #nativeMcpLaunches = new NativeMcpLaunches((id) => this.#admission(id), this.nativeActions);
+  readonly nativeActions: NativePluginActions;
+  readonly #nativeMcpLaunches: NativeMcpLaunches;
   readonly #carriers: PluginRuntimeCarrier[] = [];
   readonly #runtimeContributions: DeclaredRuntimeContributions;
+  readonly #memoryProvider: DeclaredRuntimeContributionHost['memoryProvider'];
 
   constructor(
-    private readonly inventory: Pick<PluginInventoryStore, 'snapshot'>,
+    private readonly inventory: Pick<
+      PluginInventoryStore,
+      'snapshot' | 'read' | 'readAuthority' | 'readCurrentAuthority'
+    >,
     private readonly resources?: DeclaredStaticResourceHost,
     runtimeContributions?: DeclaredRuntimeContributionHost,
     private readonly beforeStop?: (instanceId: string, reason: string) => Promise<void>,
     private readonly projectOutputs?: PluginProjectOutputs,
+    private readonly afterStart?: (instanceId: string) => void,
+    private readonly beforeStart?: (instanceId: string) => void,
+    private readonly invokeLifecycleHook?: LifecycleHookInvoker,
   ) {
+    this.#memoryProvider = runtimeContributions?.memoryProvider;
+    this.nativeActions = new NativePluginActions((id) => this.#admission(id));
+    this.#nativeMcpLaunches = new NativeMcpLaunches((id) => this.#admission(id), this.nativeActions);
     this.#runtimeContributions = new DeclaredRuntimeContributions(
       runtimeContributions ?? {
         packages: resources?.packages ?? unsupportedPackageLocator,
         configuration: resources?.configuration ?? unsupportedConfiguration,
       },
+      (id) => this.#admission(id),
     );
   }
 
@@ -115,10 +143,11 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
     const admission = await this.#admission(pluginInstanceId);
     const carrier = this.#selectAdmission(admission);
     const previousSkillPolicy = await captureDeclaredSkillPolicy(admission.packageRecord.pluginId, this.resources);
+    this.beforeStart?.(pluginInstanceId);
     let admitted: Promise<void> | undefined;
     const admitContributions = () =>
       (admitted ??= (async () => {
-        this.nativeActions.activate(admission, generation, (method, input) =>
+        await this.nativeActions.activate(admission, generation, (method, input) =>
           this.invoke(pluginInstanceId, method, input),
         );
         const launches = await activateDeclaredStaticResources(
@@ -136,19 +165,36 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
           {
             attempt: (instanceId, method, params) => this.attemptInvoke(instanceId, method, params),
             exposes: (instanceId, method) => this.exposesAction(instanceId, method),
+            ...(admission.packageRecord.manifest.runtime?.transport === 'builtin' && this.invokeLifecycleHook
+              ? { invokeLifecycleHook: this.invokeLifecycleHook }
+              : {}),
           },
+          (instanceId, contributionId, request) => this.handleWebhook(instanceId, contributionId, request),
         );
         const shared = await this.#sharedFactories(admission, carrier);
         this.#nativeMcpLaunches.activate(admission, generation, launches, shared.factories, shared.unavailable);
       })());
     try {
-      const result = await carrier.start(pluginInstanceId, admitContributions);
+      const result = await carrier.start(pluginInstanceId, admitContributions, async () => {
+        if (this.nativeActions.generation(pluginInstanceId) !== generation) return;
+        // The generation fence invalidates captured views immediately. Keep the MCP
+        // slot so a failed same-plugin instance cannot silently elect another source.
+        this.nativeActions.deactivate(pluginInstanceId);
+        await this.#runtimeContributions.deactivate(pluginInstanceId);
+      });
       // External and legacy carriers may not publish a separate Host-ready state.
       // Joining the same promise preserves one admission and its original rollback boundary.
       await admitContributions();
+      // stop/stopAll invalidate this admission even after carrier readiness.
+      if (this.nativeActions.generation(pluginInstanceId) === generation) {
+        this.afterStart?.(pluginInstanceId);
+      }
       return result;
     } catch (error) {
-      if (!admitted) throw error;
+      if (!admitted) {
+        await this.beforeStop?.(pluginInstanceId, 'start_failed');
+        throw error;
+      }
       await this.#rollbackStartedRuntime(error, carrier, admission, previousSkillPolicy);
     }
   }
@@ -156,9 +202,9 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
   async stop(pluginInstanceId: string, reason = 'host_stop'): Promise<void> {
     this.#nativeMcpLaunches.deactivate(pluginInstanceId);
     this.nativeActions.deactivate(pluginInstanceId);
-    const snapshot = await this.inventory.snapshot();
-    const instance = snapshot.instances.find((item) => item.pluginInstanceId === pluginInstanceId);
-    const pkg = instance && snapshot.packages.find((item) => item.packageDigest === instance.packageDigest);
+    const authority = await this.inventory.readAuthority(pluginInstanceId);
+    const instance = authority?.instance;
+    const pkg = authority?.packageRecord;
     if (pkg?.manifest === null) {
       await this.beforeStop?.(pluginInstanceId, reason);
       await this.#runtimeContributions.deactivate(pluginInstanceId);
@@ -167,9 +213,11 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
     }
     const admission = await this.#admission(pluginInstanceId);
     const carrier = this.#selectAdmission(admission);
+    this.#memoryProvider?.beginStop(pluginInstanceId);
     await this.beforeStop?.(pluginInstanceId, reason);
     await this.#runtimeContributions.deactivate(pluginInstanceId);
     await carrier.stop(pluginInstanceId, reason);
+    await this.#memoryProvider?.finishStop(pluginInstanceId);
     if (removesPluginOwnedResources(reason)) {
       await removeDeclaredStaticResources(admission.packageRecord.pluginId, this.resources);
     }
@@ -209,16 +257,20 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
   async stopAll(reason = 'host_shutdown'): Promise<void> {
     this.#nativeMcpLaunches.deactivateAll();
     this.nativeActions.deactivateAll();
-    if (this.beforeStop) {
-      const inventory = await this.inventory.snapshot();
-      await Promise.all(inventory.instances.map((instance) => this.beforeStop?.(instance.pluginInstanceId, reason)));
-    }
+    const instances = this.beforeStop || this.#memoryProvider ? await this.inventory.read.instances.list() : [];
+    await Promise.all(
+      instances.map((instance) => {
+        this.#memoryProvider?.beginStop(instance.pluginInstanceId);
+        return this.beforeStop?.(instance.pluginInstanceId, reason);
+      }),
+    );
     await this.#runtimeContributions.deactivateAll();
     const carrierResults = await Promise.allSettled(this.#carriers.map((carrier) => carrier.stopAll(reason)));
     const carrierFailure = carrierResults.find(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
     );
     if (carrierFailure) throw carrierFailure.reason;
+    await Promise.all(instances.map((instance) => this.#memoryProvider?.finishStop(instance.pluginInstanceId)));
   }
 
   async recoverAfterRestart(): Promise<number> {
@@ -245,8 +297,11 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
       if (contribution.type !== 'mcp' || !contribution.sharedFactory) continue;
       try {
         const factory = await carrier.resolveMcpFactory?.(admission.instance.pluginInstanceId, contribution.id);
-        if (factory) factories.set(contribution.id, factory);
-        else unavailable.set(contribution.id, 'shared_factory_carrier_unavailable');
+        if (factory) {
+          const issue = await inspectPluginMcpSchema(factory);
+          if (issue === 'tool_schema_invalid') unavailable.set(contribution.id, issue);
+          else factories.set(contribution.id, factory);
+        } else unavailable.set(contribution.id, 'shared_factory_carrier_unavailable');
       } catch {
         // Keep the original stdio path usable, without exposing package exceptions/secrets.
         unavailable.set(contribution.id, 'shared_factory_load_failed');
@@ -255,7 +310,9 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
     for (const [contributionId, reason] of unavailable)
       createModuleLogger('plugin-native-mcp').warn(
         { instanceId: admission.instance.pluginInstanceId, contributionId, reason },
-        'Shared MCP unavailable; using original stdio',
+        reason === 'tool_schema_invalid'
+          ? 'Plugin MCP schema is invalid; this contribution is unavailable'
+          : 'Shared MCP unavailable; using original stdio',
       );
     return { factories, unavailable };
   }
@@ -275,7 +332,10 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
         `${pluginInstanceId} received invalid Host delivery input`,
       );
     }
-    const result = await this.invoke(pluginInstanceId, method, input);
+    const carrier = await this.#select(pluginInstanceId);
+    const result = carrier.deliver
+      ? await carrier.deliver(pluginInstanceId, input)
+      : await this.invoke(pluginInstanceId, method, input);
     if (!isPluginDeliveryReceipt(result) || result.deliveryId !== input.deliveryId) {
       throw new ExternalPluginRuntimeError(
         'PROTOCOL_VIOLATION',
@@ -283,6 +343,30 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
       );
     }
     return result;
+  }
+
+  async handle(pluginInstanceId: string, request: Readonly<Record<string, unknown>>): Promise<unknown> {
+    const carrier = await this.#select(pluginInstanceId);
+    if (!carrier.handle) {
+      throw new ExternalPluginRuntimeError('DELIVERY_REJECTED', `${pluginInstanceId} has no active request handler`);
+    }
+    return carrier.handle(pluginInstanceId, request);
+  }
+
+  async handleWebhook(
+    pluginInstanceId: string,
+    contributionId: string,
+    request: Readonly<Record<string, unknown>>,
+  ): Promise<unknown> {
+    const carrier = await this.#select(pluginInstanceId);
+    if (!carrier.handleWebhook) {
+      throw new ExternalPluginRuntimeError('DELIVERY_REJECTED', `${pluginInstanceId} has no fixed webhook surface`);
+    }
+    return carrier.handleWebhook(pluginInstanceId, contributionId, request);
+  }
+
+  triggerSchedule(pluginInstanceId: string, packageDigest: string, contributionId: string) {
+    return this.#runtimeContributions.triggerSchedule(pluginInstanceId, packageDigest, contributionId);
   }
 
   async invoke(pluginInstanceId: string, method: string, params: unknown): Promise<unknown> {
@@ -358,8 +442,9 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
     contributionId: string,
     toolName: string,
     args: Readonly<Record<string, unknown>>,
+    caller?: PluginCallContext,
   ): Promise<unknown> {
-    const direct = await this.#runtimeContributions.callPluginTool(pluginId, contributionId, toolName, args);
+    const direct = await this.#runtimeContributions.callPluginTool(pluginId, contributionId, toolName, args, caller);
     if (direct.handled) return direct.value;
     throw new ExternalPluginRuntimeError('DELIVERY_REJECTED', `${pluginId} is not active`);
   }
@@ -402,7 +487,10 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
     this.nativeActions.deactivate(admission.instance.pluginInstanceId);
     const rollbackErrors: unknown[] = [];
     try {
+      this.#memoryProvider?.beginStop(admission.instance.pluginInstanceId);
+      await this.beforeStop?.(admission.instance.pluginInstanceId, 'start_failed');
       await carrier.stop(admission.instance.pluginInstanceId, 'start_failed');
+      await this.#memoryProvider?.finishStop(admission.instance.pluginInstanceId);
     } catch (error) {
       rollbackErrors.push(error);
     }
@@ -432,11 +520,8 @@ export class PluginRuntimeCarrierRouter implements PluginRuntimeLifecyclePort {
    * owns the instance, not *whether* the instance may run.
    */
   async #admission(pluginInstanceId: string): Promise<PluginRuntimeAdmission> {
-    const snapshot = await this.inventory.snapshot();
-    const instance = snapshot.instances.find((candidate) => candidate.pluginInstanceId === pluginInstanceId);
-    const packageRecord = instance
-      ? snapshot.packages.find((candidate) => candidate.packageDigest === instance.packageDigest)
-      : undefined;
+    const authority = await this.inventory.readAuthority(pluginInstanceId);
+    const { instance, packageRecord } = authority ?? {};
     if (!instance || !packageRecord) {
       throw new ExternalPluginRuntimeError(
         'INSTANCE_NOT_RUNNABLE',

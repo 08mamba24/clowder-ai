@@ -16,8 +16,6 @@ code_anchors:
   - packages/api/src/domains/collaborative-content/asset-canon/service.ts
   - packages/api/src/domains/collaborative-content/asset-canon/store.ts
   - packages/api/src/domains/collaborative-content/asset-canon/service-updates.ts
-  - packages/api/src/domains/cats/services/cloud-bridge/dot/DotImageService.ts
-  - packages/api/src/routes/chatgpt-dot-image-routes.ts
   - packages/api/src/domains/collaborative-content/runtime-composition.ts
   - packages/api/src/domains/collaborative-content/collective-artifact/markdown-owner.ts
   - packages/api/src/domains/collaborative-content/collective-artifact/markdown-reviews.ts
@@ -47,8 +45,8 @@ code_anchors:
   - packages/api/src/routes/content-modification-routes.ts
   - packages/api/src/routes/callback-content-modification-routes.ts
   - packages/api/src/routes/callback-content-editor-routes.ts
-  - packages/api/src/domains/video-studio/content-owner/service.ts
-  - packages/api/src/domains/video-studio/content-owner/state/manifest.ts
+  - packages/api/src/domains/content-owner/service.ts
+  - packages/api/src/domains/content-owner/state/manifest.ts
   - packages/api/src/domains/video-studio/project/service.ts
   - packages/api/src/domains/collaborative-content/workspace-review/video-project-review-service.ts
   - packages/mcp-server/src/tools/content-editor-tools.ts

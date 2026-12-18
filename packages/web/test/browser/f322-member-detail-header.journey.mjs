@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { routingContextReadModelV1Schema } from '@cat-cafe/shared';
 import { scene } from './f322-members-fixture.mjs';
 
-const out = process.env.MEMBERS_EVIDENCE_DIR ?? '/tmp/f322-member-detail-header';
+const out = process.env.MEMBERS_EVIDENCE_DIR ?? path.join(tmpdir(), 'f322-member-detail-header');
 mkdirSync(out, { recursive: true });
 const results = [];
 after(() => writeFileSync(path.join(out, 'result.json'), `${JSON.stringify(results, null, 2)}\n`));
@@ -27,7 +28,7 @@ test('reads the formal pristine member page without forwarding any mutation', as
   try {
     const page = await context.newPage();
     await page.addInitScript(() => localStorage.setItem('cat-cafe:shell-language', 'zh'));
-    await page.goto('http://localhost:3003/settings?s=members&cat=opus55&shell=v2', {
+    await page.goto('http://localhost:3003/settings?s=members&cat=opus55', {
       waitUntil: 'domcontentloaded',
       timeout: 60000,
     });
@@ -58,12 +59,12 @@ for (const [width, language] of [
 ]) {
   test(`global language, latest work and visible pristine/dirty save bar (${width}/${language})`, async () => {
     const now = Date.now();
-    const { context, page, state } = await scene(width, false, false, false);
+    const { context, page, state } = await scene(width, false);
     const pageErrors = [];
     page.on('pageerror', (error) => pageErrors.push(error.message));
-    await page.route('**/api/cats/native-runtimes*', (route) =>
+    await page.route('**/api/agent-access/v1/detect*', (route) =>
       route.fulfill({
-        json: { runtimes: [] },
+        json: { readiness: { state: 'ready' }, candidates: [] },
       }),
     );
     await page.route('**/api/agent-providers', (route) => route.fulfill({ json: { libraries: [] } }));
@@ -124,7 +125,7 @@ for (const [width, language] of [
         displayName: '隔离成员',
         roleDescription: '用于核对成员详情与保存条的隔离样本，不读取或改写真实成员。',
       });
-      await page.goto('https://f322-members.test/settings?s=members&cat=fixture-a&shell=v2&lang=zh');
+      await page.goto('https://f322-members.test/settings?s=members&cat=fixture-a&lang=zh');
       await page.evaluate((value) => window.f322MemberFixture.writeLanguage(value), language);
       const summary = page.locator('.member-detail-summary');
       await page.locator('#member-field-panel').waitFor();

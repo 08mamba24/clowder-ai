@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { chromium } from 'playwright';
 import { collectiveArtifactOwnerFixture } from '../../../api/test/collective-artifact-owner.fixture.ts';
-import { chromium } from '../../../ppt-forge/node_modules/playwright/index.mjs';
 import { reserveNativeOwnerPorts, startNativeOwner } from './f290-native-owner.harness.mjs';
 
 test(
@@ -36,12 +36,6 @@ test(
     const geometry = [];
     try {
       const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
-      await context.addInitScript(
-        ({ origin }) => {
-          if (location.origin === origin) localStorage.setItem('cat-cafe:shell-presentation', 'v2');
-        },
-        { origin: `http://localhost:${ports.hostPort}` },
-      );
       await context.addInitScript(
         ({ origin, token }) => {
           if (location.origin === origin) sessionStorage.setItem(`collective-session:${origin}`, token);

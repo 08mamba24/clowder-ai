@@ -45,7 +45,10 @@ export function resolveZcodeBin(
 
 export function applyZcodeHarnessSpawn<
   T extends { command: string; args: string[]; extraEnv?: Record<string, string>; model?: string },
->(bootstrap: T, command: string): { ok: true; bootstrap: T } | { ok: false; error: Error } {
+>(
+  bootstrap: T,
+  command: string,
+): { ok: true; bootstrap: T & { extraEnv?: Record<string, string> } } | { ok: false; error: Error } {
   if (!isZcodeHarnessCommand(command)) return { ok: true, bootstrap };
   const prepared = prepareZcodeAcpSpawn({
     command,

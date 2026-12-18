@@ -1,21 +1,14 @@
-import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { Writable } from 'node:stream';
+import { createHash } from 'node:crypto';
+import { type BigIntStats, constants, createReadStream } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
+import { posix } from 'node:path';
+import { type Readable, Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { ExternalPluginRuntimeError } from './types.js';
 
-// Source-neutral security ceilings, counting raw members (including AppleDouble),
-// not just the platform tar listing. Directory closure readiness is a separate gate.
+// Archive metadata, path validity and operation deadline constraints.
 export const PLUGIN_ARCHIVE_BUDGET = Object.freeze({
-  compressedBytes: 32 * 1024 * 1024,
-  expandedBytes: 64 * 1024 * 1024,
-  // Bundled native CLIs can exceed 32MiB; the whole package still shares 64MiB.
-  singleFileBytes: 64 * 1024 * 1024,
-  regularFiles: 16_384,
-  headers: 32_768,
-  streamBytes: 96 * 1024 * 1024,
-  metadataBytes: 4 * 1024 * 1024,
   metadataRecordBytes: 64 * 1024,
   pathBytes: 4096,
   pathDepth: 64,
@@ -24,6 +17,15 @@ export const PLUGIN_ARCHIVE_BUDGET = Object.freeze({
 
 function invalid(detail: string): never {
   throw new ExternalPluginRuntimeError('PACKAGE_AUTHORITY_MISMATCH', `archive preflight limit: ${detail}`);
+}
+
+function archiveStatIdentity(value: BigIntStats): string {
+  if (!value.isFile()) invalid('static package archive must be a regular file');
+  return [value.dev, value.ino, value.mode, value.nlink, value.size, value.mtimeNs, value.ctimeNs].join(':');
+}
+
+export async function archiveIdentity(archive: string): Promise<string> {
+  return archiveStatIdentity(await lstat(archive, { bigint: true }));
 }
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -104,7 +106,7 @@ function parsePax(bytes: Buffer, global: boolean): Map<string, string> {
       invalid('unsupported PAX extension'); // Includes sparse maps, links and alternate path encodings.
     }
     // SCHILY xattrs carry binary values; decode only text-bearing keys. All bytes
-    // still count toward record/aggregate/stream budgets. These keys cannot override size/path.
+    // remain subject to the metadata record limit. These keys cannot override size/path.
     const value = binaryPaxKeys.has(key) ? '' : text(rawValue);
     if (key === 'path') pathBudget(value);
     if (key === 'size' && (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)))) {
@@ -130,8 +132,8 @@ function readHeader(bytes: Buffer): { name: string; type: string; size: number }
   return { name, type: String.fromCharCode(bytes.readUInt8(156)), size: octal(bytes.subarray(124, 136)) };
 }
 
-class TarBudgetReader {
-  private buffered = Buffer.alloc(0);
+class TarReader {
+  private buffered: Buffer = Buffer.alloc(0);
   private remaining = 0;
   private padding = 0;
   private metadataType = '';
@@ -139,16 +141,22 @@ class TarBudgetReader {
   private pendingPax: Map<string, string> | undefined;
   private pendingLongPath: string | undefined;
   private zeroBlocks = 0;
-  private totalStream = 0;
-  private totalHeaders = 0;
-  private totalMetadata = 0;
-  private totalFiles = 0;
-  private totalBytes = 0;
+  private captured: Buffer | undefined;
+  private capturedBytes = 0;
+  readonly files = new Map<string, Buffer>();
+
+  constructor(private readonly selectFile?: (path: string, isDirectory: boolean) => boolean) {}
 
   accept(chunk: Buffer): void {
-    this.totalStream += chunk.length;
-    if (this.totalStream > PLUGIN_ARCHIVE_BUDGET.streamBytes) invalid('expanded stream work budget exceeded');
-    this.buffered = Buffer.concat([this.buffered, chunk]);
+    if (this.buffered.length) {
+      // Only a partial header can survive between chunks.
+      const needed = 512 - this.buffered.length;
+      this.buffered = Buffer.concat([this.buffered, chunk.subarray(0, needed)]);
+      if (this.buffered.length < 512) return;
+      this.header(this.buffered);
+      chunk = chunk.subarray(needed);
+    }
+    this.buffered = chunk;
     while (this.buffered.length) {
       if (this.remaining) {
         this.consumeBody();
@@ -169,8 +177,10 @@ class TarBudgetReader {
   private consumeBody(): void {
     const consumed = Math.min(this.remaining, this.buffered.length);
     if (this.metadataType) this.metadataParts.push(Buffer.from(this.buffered.subarray(0, consumed)));
+    if (this.captured) this.buffered.copy(this.captured, this.captured.length - this.remaining, 0, consumed);
     this.buffered = this.buffered.subarray(consumed);
     this.remaining -= consumed;
+    if (!this.remaining) this.captured = undefined;
     if (!this.remaining && this.metadataType) this.finishMetadata();
   }
 
@@ -197,7 +207,6 @@ class TarBudgetReader {
       return;
     }
     if (this.zeroBlocks) invalid('nonzero data after archive terminator');
-    if (++this.totalHeaders > PLUGIN_ARCHIVE_BUDGET.headers) invalid('header count budget exceeded');
     const { name, type, size } = readHeader(bytes);
     if (type === 'x' || type === 'g' || type === 'L') {
       this.beginMetadata(type, size);
@@ -207,12 +216,7 @@ class TarBudgetReader {
   }
 
   private beginMetadata(type: string, size: number): void {
-    this.totalMetadata += size;
-    if (
-      !size ||
-      size > PLUGIN_ARCHIVE_BUDGET.metadataRecordBytes ||
-      this.totalMetadata > PLUGIN_ARCHIVE_BUDGET.metadataBytes
-    ) {
+    if (!size || size > PLUGIN_ARCHIVE_BUDGET.metadataRecordBytes) {
       invalid('metadata budget exceeded');
     }
     this.metadataType = type;
@@ -227,18 +231,22 @@ class TarBudgetReader {
     pathBudget(effectivePath);
     this.pendingLongPath = undefined;
     this.pendingPax = undefined;
-    if (effectiveSize > PLUGIN_ARCHIVE_BUDGET.singleFileBytes || size > PLUGIN_ARCHIVE_BUDGET.singleFileBytes) {
-      invalid('single-file budget exceeded');
-    }
-    if (type === '5') {
-      if (size !== 0 || effectiveSize !== 0) invalid('directory with payload');
-    } else {
-      if (++this.totalFiles > PLUGIN_ARCHIVE_BUDGET.regularFiles) invalid('regular-file count budget exceeded');
-      this.totalBytes += effectiveSize;
-      if (this.totalBytes > PLUGIN_ARCHIVE_BUDGET.expandedBytes) invalid('expanded member budget exceeded');
-    }
+    if (type === '5' && (size !== 0 || effectiveSize !== 0)) invalid('directory with payload');
     this.remaining = effectiveSize;
     this.padding = (512 - (effectiveSize % 512)) % 512;
+    if (!this.selectFile) return;
+    const path = posix.normalize(effectivePath.replace(/\/$/u, ''));
+    // BSD tar may prepend AppleDouble metadata for the package root.
+    if (path === '._package' && type !== '5') return;
+    if (path !== 'package' && !path.startsWith('package/')) invalid('member outside the canonical package');
+    if (!this.selectFile(path, type === '5')) return;
+    if (type === '5' || this.files.has(path)) invalid('ambiguous static file');
+    this.capturedBytes += effectiveSize;
+    if (effectiveSize > 1024 * 1024 || this.capturedBytes > 8 * 1024 * 1024)
+      invalid('static file byte budget exceeded');
+    const bytes = Buffer.alloc(effectiveSize);
+    this.files.set(path, bytes);
+    if (effectiveSize) this.captured = bytes;
   }
 
   finish(): void {
@@ -255,11 +263,14 @@ class TarBudgetReader {
   }
 }
 
-/** Resource validation on the sealed archive, before invoking platform tar at all. */
-export async function preflightPluginArchive(archivePath: string, signal?: AbortSignal): Promise<void> {
-  if ((await stat(archivePath)).size > PLUGIN_ARCHIVE_BUDGET.compressedBytes)
-    invalid('compressed byte budget exceeded');
-  const reader = new TarBudgetReader();
+/** Validate the whole archive and optionally collect selected inert files without extracting a tree. */
+export async function preflightPluginArchive(
+  archive: string | Readable,
+  signal?: AbortSignal,
+  selectFile?: (path: string, isDirectory: boolean) => boolean,
+  inspectCompressed?: (chunk: Buffer) => void,
+): Promise<ReadonlyMap<string, Buffer>> {
+  const reader = new TarReader(selectFile);
   const sink = new Writable({
     write(chunk: Buffer, _encoding, callback) {
       try {
@@ -279,7 +290,61 @@ export async function preflightPluginArchive(archivePath: string, signal?: Abort
     },
   });
   const deadline = AbortSignal.timeout(PLUGIN_ARCHIVE_BUDGET.deadlineMs);
-  await pipeline(createReadStream(archivePath), createGunzip(), sink, {
+  const source = typeof archive === 'string' ? createReadStream(archive) : archive;
+  const inspect = inspectCompressed
+    ? [
+        new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            inspectCompressed(chunk);
+            callback(null, chunk);
+          },
+        }),
+      ]
+    : [];
+  await pipeline([source, ...inspect, createGunzip(), sink], {
     signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
+  return reader.files;
+}
+
+/** Hash and preflight the same compressed stream in the Console worker. */
+export async function scanVerifiedConsoleArchive({
+  archive,
+  packageDigest,
+}: {
+  archive: string;
+  packageDigest: string;
+}) {
+  const identity = await archiveIdentity(archive);
+  const handle = await open(archive, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (archiveStatIdentity(await handle.stat({ bigint: true })) !== identity) invalid('archive changed before read');
+    const hash = createHash('sha512');
+    const directories = new Set<'components' | 'i18n'>();
+    const members = await preflightPluginArchive(
+      handle.createReadStream({ autoClose: false }),
+      undefined,
+      (path, isDirectory) => {
+        if (path === 'package/plugin.yaml' || path === 'package/manifest.json') return true;
+        if (!path.startsWith('package/console/')) return false;
+        const name = path.slice('package/console/'.length);
+        // AppleDouble sidecars are binary metadata with the original asset extension.
+        if (!isDirectory && posix.basename(name).startsWith('._')) return false;
+        const [directory] = name.split('/', 1);
+        if ((isDirectory || name.includes('/')) && (directory === 'components' || directory === 'i18n'))
+          directories.add(directory);
+        return /^(pdl\.yaml|i18n\/[^/]+\.yaml|components\/[^/]+\.(js|css))$/u.test(name);
+      },
+      (chunk) => hash.update(chunk),
+    );
+    if (`sha512-${hash.digest('base64')}` !== packageDigest) invalid('archive bytes do not match the admitted digest');
+    if (
+      archiveStatIdentity(await handle.stat({ bigint: true })) !== identity ||
+      (await archiveIdentity(archive)) !== identity
+    )
+      invalid('archive changed during read');
+    return { identity, directories, members };
+  } finally {
+    await handle.close();
+  }
 }

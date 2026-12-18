@@ -7,11 +7,13 @@
 
 import assert from 'node:assert/strict';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
 import { projectRecentWorks } from '@cat-cafe/shared/recent-works';
 import Fastify from 'fastify';
 import Redis from 'ioredis';
 import { projectMessageArtifacts } from '../dist/domains/cats/services/agents/routing/thread-artifacts-aggregator.js';
 import { RedisMessageStore } from '../dist/domains/cats/services/stores/redis/RedisMessageStore.js';
+import { RedisRecentWorkCandidates } from '../dist/domains/cats/services/stores/redis/redis-recent-work-candidates.js';
 import { threadsRoutes } from '../dist/routes/threads.js';
 import {
   assertRedisIsolationOrThrow,
@@ -22,18 +24,45 @@ import {
 const REDIS_URL = process.env.REDIS_URL;
 const OWNER = 'f232-recent-boundary-owner';
 const THREADS = [
-  { id: 'thread-a', title: 'Thread A', createdBy: OWNER },
-  { id: 'thread-z', title: 'Thread Z', createdBy: OWNER },
+  { id: 'thread-a', title: 'Thread A', createdBy: OWNER, projectPath: '/target' },
+  { id: 'thread-z', title: 'Thread Z', createdBy: OWNER, projectPath: '/other' },
 ];
 const AUTH = { 'x-cat-cafe-user': OWNER };
+
+it('paces one historical Redis slice at a time across owners', async () => {
+  let active = 0;
+  let peak = 0;
+  const order = [];
+  const index = new RedisRecentWorkCandidates({
+    async eval(_script, _keys, _ownerKey, _messageKey, _time, before, _limit, owner) {
+      order.push(owner);
+      peak = Math.max(peak, ++active);
+      await wait(35);
+      active--;
+      return before ? [0, '', '', 1, 1, []] : [1, `${owner}-cursor`, '1', 0, 1, []];
+    },
+  });
+  const readiness = ['alice', 'bob'].map((owner) => Promise.withResolvers());
+  const keepAlive = setTimeout(() => {}, 1_000);
+  try {
+    for (const [i, owner] of ['alice', 'bob'].entries())
+      assert.equal(index.read(owner, readiness[i].resolve), 'pending');
+    await Promise.all(readiness.map(({ promise }) => promise));
+    assert.equal(peak, 1);
+    assert.deepEqual(order, ['alice', 'bob', 'alice', 'bob']);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});
 
 describe('F232 recent works — bounded Redis boundaries', { skip: redisIsolationSkipReason(REDIS_URL) }, () => {
   let app;
   let redis;
   let store;
   let hydratedRawMessages = 0;
+  let invalidations;
 
-  const registerApp = async (artifactWorkLineage) => {
+  const registerApp = async (artifactWorkLineage, acceptedWorkspaceArtifacts) => {
     app = Fastify();
     await app.register(threadsRoutes, {
       threadStore: {
@@ -42,7 +71,9 @@ describe('F232 recent works — bounded Redis boundaries', { skip: redisIsolatio
         getThreadMemory: async () => null,
       },
       messageStore: store,
-      taskStore: { listByThread: async () => [] },
+      socketManager: { emitToUser: (...event) => invalidations.push(event) },
+      acceptedWorkspaceArtifacts,
+      taskStore: { listByThread: async () => [], listByThreadPage: async () => ({ tasks: [] }) },
       artifactWorkLineage: {
         current: artifactWorkLineage ?? { resolve: async ({ artifacts }) => artifacts.map(() => undefined) },
         independent: {
@@ -68,6 +99,7 @@ describe('F232 recent works — bounded Redis boundaries', { skip: redisIsolatio
       return hydrate(ids, options);
     };
     hydratedRawMessages = 0;
+    invalidations = [];
     await registerApp();
   });
 
@@ -108,14 +140,28 @@ describe('F232 recent works — bounded Redis boundaries', { skip: redisIsolatio
       ...overrides,
     });
 
-  const read = async () => {
+  const read = async (projectQuery = '') => {
     const response = await app.inject({
       method: 'GET',
-      url: '/api/artifacts?view=recent-works&limit=3',
+      url: `/api/artifacts?view=recent-works&limit=3${projectQuery}`,
       headers: AUTH,
     });
     assert.equal(response.statusCode, 200, response.body);
     return response.json();
+  };
+
+  const waitForHistory = async (after = 0) => {
+    for (let attempt = 0; attempt < 100 && invalidations.length === after; attempt += 1) await wait(20);
+    assert.deepEqual(invalidations.slice(after), [
+      [
+        OWNER,
+        'entrusted_work_projection_invalidated',
+        {
+          ownerUserId: OWNER,
+          reason: 'works_changed',
+        },
+      ],
+    ]);
   };
 
   const familyCoordinate = (artifact) => {
@@ -135,6 +181,92 @@ describe('F232 recent works — bounded Redis boundaries', { skip: redisIsolatio
       },
     });
   };
+
+  it('keeps the first homepage request bounded and discovers older structured works after background preparation', async () => {
+    const time = Date.now() - 1000;
+    const html = await store.append({
+      userId: OWNER,
+      threadId: THREADS[0].id,
+      from: { kind: 'agent', catId: 'codex61-sol' },
+      content: 'Here are the published page and report',
+      mentions: [],
+      timestamp: time,
+      extra: {
+        rich: {
+          v: 1,
+          blocks: [
+            { kind: 'html_widget', v: 1, id: 'older-page', title: 'Delivered page', html: '<p>Delivered</p>' },
+            { kind: 'file', v: 1, id: 'older-report', fileName: 'published.md', url: '/uploads/published.md' },
+          ],
+        },
+      },
+    });
+    for (let index = 1; index <= 600; index += 1) {
+      await store.append({
+        userId: OWNER,
+        threadId: THREADS[0].id,
+        from: { kind: 'agent', catId: 'codex61-sol' },
+        content: 'ordinary reply',
+        mentions: [],
+        timestamp: time + index,
+      });
+    }
+    const first = await read();
+    assert.deepEqual(first.artifacts, []);
+    assert.equal(first.complete, false);
+    assert.equal(first.historyPending, true);
+    assert.equal(hydratedRawMessages, 512);
+    await waitForHistory();
+
+    const projectScope = '&projectId=%2Ftarget';
+    for (const scope of ['', projectScope]) {
+      if (scope === projectScope) {
+        const after = invalidations.length;
+        hydratedRawMessages = 0;
+        const coldProject = await read(scope);
+        assert.deepEqual(coldProject.artifacts, []);
+        assert.equal(coldProject.complete, false);
+        assert.equal(coldProject.historyPending, true);
+        assert.equal(hydratedRawMessages, 512);
+        await waitForHistory(after);
+      }
+      hydratedRawMessages = 0;
+      const warm = await read(scope);
+      assert.deepEqual(warm.artifacts.map((item) => item.name).sort(), ['Delivered page', 'published.md']);
+      assert.ok(warm.artifacts.every((item) => item.sourceMessageId === html.id));
+      assert.equal(warm.nextCursor, undefined);
+      assert.equal(warm.historyPending, undefined);
+      assert.equal(hydratedRawMessages, 513, 'only the publication should hydrate during history lookup');
+    }
+
+    const found = [];
+    let cursor;
+    let complete = false;
+    for (let page = 0; page < 8 && !complete; page += 1) {
+      hydratedRawMessages = 0;
+      const response = await app.inject({
+        url: '/api/artifacts?view=works&read=pages' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''),
+        headers: AUTH,
+      });
+      assert.equal(response.statusCode, 200, response.body);
+      const body = response.json();
+      found.push(...body.artifacts);
+      cursor = body.nextCursor;
+      complete = body.complete;
+      assert.ok(hydratedRawMessages <= 128);
+    }
+    assert.equal(complete, true);
+    assert.deepEqual(found.map((artifact) => artifact.name).sort(), ['Delivered page', 'published.md']);
+    assert.ok(found.every((artifact) => artifact.sourceMessageId === html.id));
+    const opened = await app.inject({
+      url: `/api/threads/${THREADS[0].id}/artifacts/${html.id}/blocks/older-page`,
+      headers: AUTH,
+    });
+    assert.equal(opened.statusCode, 200);
+    assert.equal(opened.json().block.html, '<p>Delivered</p>');
+    await store.softDelete(html.id, OWNER);
+    assert.deepEqual((await read()).artifacts, []);
+  });
 
   it('late rich publication invalidates material projections while prose and thinking updates do not', async () => {
     const message = await store.append({
@@ -182,11 +314,98 @@ describe('F232 recent works — bounded Redis boundaries', { skip: redisIsolatio
     }
 
     hydratedRawMessages = 0;
-    const result = await read();
+    const cold = await read();
+    assert.deepEqual(cold.artifacts, []);
+    assert.equal(cold.complete, false);
+    assert.equal(hydratedRawMessages, 512);
+    await waitForHistory();
 
-    assert.ok(hydratedRawMessages <= 512, `raw hydration ${hydratedRawMessages} exceeds the 512-message budget`);
-    assert.equal(result.complete, false);
-    assert.deepEqual(result.artifacts, []);
+    hydratedRawMessages = 0;
+    const result = await read();
+    assert.equal(hydratedRawMessages, 513, 'queued human attachments should not hydrate during history lookup');
+    assert.deepEqual(
+      result.artifacts.map((item) => item.name),
+      ['old-visible-work.pdf'],
+    );
+  });
+
+  it('reads the selected thread index, preserving gallery and applied-receipt fields', async () => {
+    const time = Date.now();
+    const gallery = await appendFile(time, 'unused.pdf', {
+      extra: {
+        rich: {
+          v: 1,
+          blocks: [
+            { kind: 'media_gallery', v: 1, id: 'target', items: [{ url: '/uploads/target.png', alt: 'target.png' }] },
+          ],
+        },
+      },
+    });
+    const receipt = await store.append({
+      userId: OWNER,
+      threadId: THREADS[0].id,
+      from: { kind: 'system', service: 'content-modification' },
+      replyTo: gallery.id,
+      timestamp: time + 1,
+      content: 'Applied workspace change',
+      mentions: [],
+      extra: {
+        systemKind: 'content_modification_receipt',
+        contentModificationReceiptV1: {
+          v: 1,
+          state: 'applied',
+          requestId: `f309-modification-${'a'.repeat(64)}`,
+          sourceMessageId: gallery.id,
+          targetCatId: 'codex61-sol',
+          taskId: 'workspace-task',
+          candidateRef: 'workspace-candidate',
+          receiptRef: 'workspace-receipt',
+          observedAt: time + 1,
+          followUp: { kind: 'none', reason: 'not_applicable' },
+        },
+      },
+    });
+    await appendFile(time + 2, 'foreign-system.pdf', {
+      userId: 'other-owner',
+      from: { kind: 'system', service: 'workspace-fixture' },
+    });
+    const receipts = [];
+    await app.close();
+    await registerApp(undefined, {
+      current: {
+        read: async ({ receipts: projected }) => {
+          receipts.push(...projected.map((item) => item.messageId));
+          return [];
+        },
+      },
+    });
+
+    let appended = 0;
+    const observed = [];
+    for (const backgroundCount of [511, 512, 600]) {
+      for (; appended < backgroundCount; appended += 1) {
+        await appendFile(time + 3 + appended, 'other-project.pdf', {
+          threadId: THREADS[1].id,
+          extra: {},
+        });
+      }
+      hydratedRawMessages = 0;
+      const result = await read('&projectId=%2Ftarget');
+      observed.push({
+        names: result.artifacts.map((work) => work.name),
+        complete: result.complete,
+        hydrated: hydratedRawMessages,
+      });
+    }
+    assert.deepEqual(
+      observed,
+      [3, 0, 0].map((hydrated) => ({
+        names: ['target.png'],
+        complete: true,
+        hydrated,
+      })),
+    );
+    assert.deepEqual(receipts, [receipt.id, receipt.id, receipt.id]);
   });
 
   it('completes a same-timestamp group before applying cross-thread and publication tie order', async () => {
@@ -336,25 +555,76 @@ describe('F232 recent works — bounded Redis boundaries', { skip: redisIsolatio
     hydratedRawMessages = 0;
     const result = await read();
 
-    assert.ok(hydratedRawMessages <= 512, `raw hydration ${hydratedRawMessages} exceeds the 512-message budget`);
+    assert.ok(hydratedRawMessages <= 512 + 256, 'one bounded candidate slice may inspect the gap');
     assert.equal(result.complete, false);
     assert.deepEqual(
       result.artifacts.map((artifact) => artifact.name),
       ['safe-newest.pdf', 'safe-older.pdf'],
     );
+    await waitForHistory();
   });
 
-  it('keeps foreign-owner and unlisted-thread works private', async () => {
+  it('keeps historical candidates inside the authorized owner and project', async () => {
     const time = Date.now();
-    await appendFile(time, 'owned.pdf');
-    await appendFile(time + 1, 'foreign-owner.pdf', { userId: 'foreign-owner' });
+    const owned = await appendFile(time, 'owned.pdf');
+    await appendFile(time + 1, 'other-project.pdf', { threadId: 'thread-z' });
     await appendFile(time + 2, 'unlisted-thread.pdf', { threadId: 'foreign-thread' });
+    const foreign = await appendFile(time + 3, 'foreign-owner.pdf', { userId: 'foreign-owner' });
+    await appendFile(time + 4, 'expired-workspace.png', {
+      extra: {
+        rich: {
+          v: 1,
+          blocks: [
+            {
+              kind: 'media_gallery',
+              v: 1,
+              id: 'expired-gallery',
+              items: [
+                {
+                  url: '/api/workspace/file/raw?worktreeId=expired-worktree&path=missing.png',
+                  alt: 'Expired screenshot',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    // Even a stale owner-index entry must not authorize another account's message.
+    await redis.zadd('msg:user:' + OWNER, time + 3, foreign.id);
+    for (let index = 0; index < 520; index += 1) {
+      await store.append({
+        threadId: 'thread-a',
+        userId: OWNER,
+        from: { kind: 'user', userId: OWNER },
+        content: 'Ordinary discussion',
+        mentions: [],
+        timestamp: time + 5 + index,
+      });
+    }
 
-    const result = await read();
-
+    const cold = await read('&projectId=%2Ftarget');
+    assert.deepEqual(cold.artifacts, []);
+    await waitForHistory();
+    const result = await read('&projectId=%2Ftarget');
     assert.deepEqual(
-      result.artifacts.map((artifact) => artifact.name),
-      ['owned.pdf'],
+      result.artifacts.map((artifact) => [artifact.name, artifact.sourceMessageId]),
+      [['owned.pdf', owned.id]],
+    );
+    const after = invalidations.length;
+    hydratedRawMessages = 0;
+    const coldLobby = await read();
+    assert.deepEqual(coldLobby.artifacts, []);
+    assert.equal(coldLobby.complete, false);
+    assert.equal(coldLobby.historyPending, true);
+    assert.equal(hydratedRawMessages, 512);
+    await waitForHistory(after);
+    const lobby = await read();
+    assert.equal(lobby.historyPending, undefined);
+    assert.equal(lobby.complete, true);
+    assert.deepEqual(
+      lobby.artifacts.map((artifact) => artifact.name),
+      ['other-project.pdf', 'owned.pdf'],
     );
   });
 });

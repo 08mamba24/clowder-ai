@@ -318,6 +318,36 @@ describe('ToolEventLog (AC-F10)', () => {
     assert.equal(call2.summary._resultMerged, true);
   });
 
+  test('round-end reads see pending writes and merge only the matching invocation', async () => {
+    const { ToolEventLog } = await import('../dist/domains/cats/services/tool-usage/ToolEventLog.js');
+    const eventLog = new ToolEventLog(fakeRedis);
+
+    const { projectInvocationToolObservations } = await import(
+      '../dist/domains/cats/services/tool-usage/invocation-tool-observations.js'
+    );
+    const base = makeBaseEvent({ summary: { _toolUseId: 'same-native-id' } });
+    const first = eventLog.append({ ...base, invocationId: 'previous' });
+    const second = eventLog.append(base);
+    const settle = eventLog.updateSummary(
+      base.threadId,
+      { invocationId: base.invocationId, catId: base.catId, toolUseId: 'same-native-id' },
+      { query: 'final query', resultStatus: 'timeout', resultCount: null },
+    );
+    const events = await eventLog.readRecentByThread(base.threadId, 10);
+    await Promise.all([first, second, settle]);
+
+    const current = projectInvocationToolObservations(base, events);
+    const previous = projectInvocationToolObservations({ ...base, invocationId: 'previous' }, events);
+    assert.equal(current.length, 1);
+    assert.equal(previous.length, 1);
+    assert.equal(current[0].input.query, 'final query');
+    assert.equal(current[0].result.status, 'timeout');
+    assert.equal(current[0].result.merged, true);
+    assert.equal(previous[0].input.query, undefined);
+    assert.equal(previous[0].result.status, undefined);
+    assert.equal(previous[0].result.merged, undefined);
+  });
+
   test('F282 merges only a recognized abstention result into its provisional tool event', async () => {
     const [{ ToolEventLog }, { deriveResultSummary }] = await Promise.all([
       import('../dist/domains/cats/services/tool-usage/ToolEventLog.js'),

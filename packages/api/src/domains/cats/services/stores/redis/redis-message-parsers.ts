@@ -1,3 +1,4 @@
+import { isTargetResponseRecord } from '@cat-cafe/shared';
 /**
  * Redis message field parsers — 从 RedisMessageStore 拆出的纯函数
  *
@@ -42,6 +43,7 @@ import {
   isValidReviewSubjectRef,
   localReviewGitRevisionSchema,
   MessageBundleCarrierV1Schema,
+  MessageContentSchema,
   MessageContentsSchema,
   messageSearchAnswerBindingSchema,
   parseCodexStartupRecovery,
@@ -50,10 +52,18 @@ import {
   writeOpportunityPresentationRetryCarrierV1Schema,
   writeOpportunityReentryCarrierV1Schema,
 } from '@cat-cafe/shared';
-import { ordinaryTaskHandoffRequestSchema } from '../../../../ball-custody/OrdinaryTaskHandoffContract.js';
+import {
+  ordinaryTaskHandoffRequestSchema,
+  taskHandoffWithdrawnSchema,
+  taskManualRecoveryRecordSchema,
+} from '../../../../ball-custody/OrdinaryTaskHandoffContract.js';
 import { parsePersistedPluginMessageExtra } from '../../../../messaging/envelope.js';
 import { MAX_PERSISTED_SUBEXECUTION_EVENTS, type MessageMetadata } from '../../types.js';
 import { liveResultNoticeSchema, liveReturnProjectionSchema } from '../live-result-carriers.js';
+import {
+  explicitPostProducerSchema,
+  pluginRichAttachmentBindingSchema,
+} from '../message-content/message-rich-attachment.js';
 import { parseMessageDeliveryBoundary } from '../message-delivery-boundary.js';
 import { MessageRecallMarker, StoredMessage, StoredPluginMessage, StoredToolEvent } from '../ports/MessageStore.js';
 import type { TurnExecutionMessageProjection } from '../ports/TurnExecutionStore.js';
@@ -113,8 +123,26 @@ export function safeParseContentBlocks(raw: string | undefined): readonly Messag
   }
 }
 
-export function safeParseLifecycleMetadata(raw: string | undefined): LifecycleStoredMessageMetadata | undefined {
+/** An unfinished owner draft may exceed the send budget without losing its content. */
+export function safeParseDraftContentBlocks(raw: string | undefined): readonly MessageContent[] | undefined {
   if (!raw) return undefined;
+  try {
+    const result = MessageContentSchema.array().safeParse(JSON.parse(raw));
+    return result.success ? (result.data as MessageContent[]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function safeParseLifecycleMetadata(raw: string | undefined): LifecycleStoredMessageMetadata | undefined {
+  return parseStoredLifecycle(raw).lifecycle;
+}
+
+export function parseStoredLifecycle(raw: string | undefined): {
+  lifecycle?: LifecycleStoredMessageMetadata;
+  from?: MessageFrom;
+} {
+  if (!raw) return {};
   try {
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -141,12 +169,14 @@ export function safeParseLifecycleMetadata(raw: string | undefined): LifecycleSt
         });
       }
     }
-    if (!isLifecycleStoredMessageMetadata(parsed)) return undefined;
+    const legacyFrom = (parsed as { from?: unknown } | null)?.from;
+    const from = isMessageFrom(legacyFrom) ? legacyFrom : undefined;
+    if (!isLifecycleStoredMessageMetadata(parsed)) return { from };
     const { from: _legacyFrom, ...canonical } = parsed as LifecycleStoredMessageMetadata & { from?: unknown };
     void _legacyFrom;
-    return canonical as LifecycleStoredMessageMetadata;
+    return { lifecycle: canonical as LifecycleStoredMessageMetadata, from };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -253,12 +283,20 @@ type ExtraCarrierPersistenceClassification<
  * Every StoredMessage.extra key must be classified when it is introduced.
  */
 type ExtraCarrierPersistence = ExtraCarrierPersistenceClassification<{
+  userTitleRevisionAtRequest: 'parsed';
+  watcher: 'parsed';
   cloudBridgeReturn: 'parsed';
   taskHandoff: 'parsed';
   taskHandoffInvalid: 'derived';
+  taskHandoffStopAcceptedAt: 'parsed';
+  taskHandoffWithdrawn: 'parsed';
+  taskManualRecovery: 'parsed';
   taskAssignmentRequestDigest: 'parsed';
   collectiveOwnerAdmissionV1: 'parsed';
   collectiveAuthorizationInvalid: 'derived';
+  pluginAddressedReceipt: 'parsed';
+  targetResponse: 'parsed';
+  targetResponseResult: 'parsed';
   outputLayout: 'parsed';
   a2aFailureReturn: 'parsed';
   coveredA2AFailureReturns: 'parsed';
@@ -272,9 +310,12 @@ type ExtraCarrierPersistence = ExtraCarrierPersistenceClassification<{
   liveAdmission: 'parsed';
   routingTargetSource: 'parsed';
   rich: 'parsed';
+  richBlockPublicationId: 'parsed';
   messageSearchAnswer: 'parsed';
+  richAttachments: 'parsed';
   callbackRichRequestDigest: 'parsed';
   isExplicitPost: 'parsed';
+  explicitPostProducer: 'parsed';
   mediaPublication: 'parsed';
   stream: 'parsed';
   causal: 'parsed';
@@ -532,10 +573,26 @@ export function safeParseExtra(raw: string | undefined): StoredMessage['extra'] 
       result.taskAssignmentRequestDigest = parsed.taskAssignmentRequestDigest;
       hasField = true;
     }
+    if (parsed.taskManualRecovery !== undefined) {
+      const receipt = taskManualRecoveryRecordSchema.safeParse(parsed.taskManualRecovery);
+      if (receipt.success) result.taskManualRecovery = receipt.data;
+      else result.taskHandoffInvalid = true;
+      hasField = true;
+    }
+    if (parsed.taskHandoffWithdrawn !== undefined) {
+      const withdrawal = taskHandoffWithdrawnSchema.safeParse(parsed.taskHandoffWithdrawn);
+      if (withdrawal.success) result.taskHandoffWithdrawn = withdrawal.data;
+      else result.taskHandoffInvalid = true;
+      hasField = true;
+    }
     if (parsed.taskHandoff !== undefined || parsed.taskHandoffInvalid !== undefined) {
       const handoff = ordinaryTaskHandoffRequestSchema.safeParse(parsed.taskHandoff);
       if (handoff.success && parsed.taskHandoffInvalid === undefined) result.taskHandoff = handoff.data;
       else result.taskHandoffInvalid = true;
+      hasField = true;
+    }
+    if (Number.isSafeInteger(parsed.taskHandoffStopAcceptedAt) && parsed.taskHandoffStopAcceptedAt >= 0) {
+      result.taskHandoffStopAcceptedAt = parsed.taskHandoffStopAcceptedAt;
       hasField = true;
     }
     // Legacy receipts remain readable after plugin migration, never executable invocation/delegation carriers.
@@ -551,6 +608,43 @@ export function safeParseExtra(raw: string | undefined): StoredMessage['extra'] 
       parsed.collectiveWorkDelegationV1 !== undefined
     ) {
       result.collectiveAuthorizationInvalid = true;
+      hasField = true;
+    }
+    if (isTargetResponseRecord(parsed.targetResponse)) {
+      result.targetResponse = parsed.targetResponse;
+      hasField = true;
+    }
+    const rr = parsed.targetResponseResult;
+    if (
+      rr &&
+      isNonEmptyString(rr.carrierMessageId) &&
+      isNonEmptyString(rr.deliveryId) &&
+      ['processing', 'completed', 'failed', 'canceled', 'interrupted'].includes(rr.status)
+    ) {
+      result.targetResponseResult = {
+        carrierMessageId: rr.carrierMessageId,
+        deliveryId: rr.deliveryId,
+        status: rr.status,
+      };
+      hasField = true;
+    }
+    const pluginReceipt = parsed.pluginAddressedReceipt;
+    if (
+      pluginReceipt &&
+      isNonEmptyString(pluginReceipt.targetId) &&
+      isNonEmptyString(pluginReceipt.inputMessageId) &&
+      typeof pluginReceipt.accepted === 'boolean'
+    ) {
+      result.pluginAddressedReceipt = {
+        targetId: pluginReceipt.targetId,
+        inputMessageId: pluginReceipt.inputMessageId,
+        accepted: pluginReceipt.accepted,
+        ...(pluginReceipt.phase === 'sending' ||
+        pluginReceipt.phase === 'accepted' ||
+        pluginReceipt.phase === 'unconfirmed'
+          ? { phase: pluginReceipt.phase }
+          : {}),
+      };
       hasField = true;
     }
     const failureReturn = parseA2AFailureReturn(parsed.a2aFailureReturn);
@@ -657,6 +751,14 @@ export function safeParseExtra(raw: string | undefined): StoredMessage['extra'] 
       result.routingTargetSource = parsed.routingTargetSource;
       hasField = true;
     }
+    if (
+      typeof parsed.userTitleRevisionAtRequest === 'number' &&
+      Number.isSafeInteger(parsed.userTitleRevisionAtRequest) &&
+      parsed.userTitleRevisionAtRequest >= 0
+    ) {
+      result.userTitleRevisionAtRequest = parsed.userTitleRevisionAtRequest;
+      hasField = true;
+    }
     const liveCompanion = parseLiveCompanionCarrier(parsed.liveCompanion);
     if (liveCompanion) {
       result.liveCompanion = liveCompanion;
@@ -667,6 +769,16 @@ export function safeParseExtra(raw: string | undefined): StoredMessage['extra'] 
     const messageSearchAnswer = messageSearchAnswerBindingSchema.safeParse(parsed.messageSearchAnswer);
     if (messageSearchAnswer.success) {
       result.messageSearchAnswer = messageSearchAnswer.data;
+      hasField = true;
+    }
+    const explicitPostProducer = explicitPostProducerSchema.safeParse(parsed.explicitPostProducer);
+    if (explicitPostProducer.success) {
+      result.explicitPostProducer = explicitPostProducer.data;
+      hasField = true;
+    }
+    const richAttachments = pluginRichAttachmentBindingSchema.array().safeParse(parsed.richAttachments);
+    if (richAttachments.success) {
+      result.richAttachments = richAttachments.data;
       hasField = true;
     }
     if (parsed.rich && typeof parsed.rich === 'object' && parsed.rich.v === 1 && Array.isArray(parsed.rich.blocks)) {
@@ -831,6 +943,24 @@ export function safeParseExtra(raw: string | undefined): StoredMessage['extra'] 
       hasField = true;
     }
 
+    const watcher =
+      typeof parsed.watcher === 'object' && parsed.watcher !== null
+        ? (parsed.watcher as Record<string, unknown>)
+        : undefined;
+    if (
+      watcher?.kind === 'nudge' &&
+      isNonEmptyString(watcher.sourceInvocationId) &&
+      isNonEmptyString(watcher.sourceMessageId) &&
+      isNonEmptyString(watcher.watcherInvocationId)
+    ) {
+      result.watcher = {
+        kind: 'nudge',
+        sourceInvocationId: watcher.sourceInvocationId,
+        sourceMessageId: watcher.sourceMessageId,
+        watcherInvocationId: watcher.watcherInvocationId,
+      };
+      hasField = true;
+    }
     const turnExecution = parseTurnExecutionProjection(parsed.turnExecution);
     if (turnExecution) {
       result.turnExecution = turnExecution;
@@ -936,6 +1066,10 @@ export function safeParseExtra(raw: string | undefined): StoredMessage['extra'] 
       hasField = true;
     }
 
+    if (isNonEmptyString(parsed.richBlockPublicationId)) {
+      result.richBlockPublicationId = parsed.richBlockPublicationId;
+      hasField = true;
+    }
     if (
       typeof parsed.callbackRichRequestDigest === 'string' &&
       /^[0-9a-f]{64}$/.test(parsed.callbackRichRequestDigest)

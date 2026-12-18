@@ -13,7 +13,7 @@ import { buildHandoffProposalCardBlock } from '../../src/domains/cats/services/s
 import { MessageStore } from '../../src/domains/cats/services/stores/ports/MessageStore.js';
 import { readCompanionDecisionProjection } from '../../src/routes/companion-decision-read-service.js';
 import { buildProfileUpdateCardBlock } from '../../src/routes/profile-update-card-block.js';
-import { informationalOriginalFixture } from './informational-original-card.fixture.js';
+import { emptyCollectiveSource, informationalOriginalFixture } from './informational-original-card.fixture.js';
 import { approval } from './unified-attention-fixtures.js';
 
 const ownerUserId = 'owner';
@@ -154,13 +154,13 @@ test('proof withdrawal invalidates Ignore without settling the original proposal
   const changed = await fixture.project((message) => ({ ...message, deletedAt: Date.now() }), ignored);
   assert.equal(changed.items.length, 1);
   assert.notEqual(changed.items[0]?.preferenceCoordinate?.version, coordinate.version);
-  assert.equal(fixture.taste.get('taste-one')?.status, 'pending');
+  assert.equal(fixture.memoryStatus(), 'pending');
 });
 
 test('F221 approving retains the same proof without ordinary pending authority', async (t) => {
   const fixture = await informationalOriginalFixture('F221');
   t.after(fixture.close);
-  assert.ok(fixture.taste.claimForApproval('taste-one', 'owner'));
+  fixture.setMemoryStatus('approving');
   const result = await fixture.project();
   assert.deepEqual(result.items[0]?.originalApprovalCard?.block, fixture.block);
   assert.equal(result.items[0]?.approval?.resolution, 'accepted');
@@ -172,8 +172,7 @@ for (const feature of ['F193', 'F221', 'F260'] as const) {
     const fixture = await informationalOriginalFixture(feature);
     t.after(fixture.close);
     if (feature === 'F193') await fixture.dispatch.reject('dispatch-one', 'owner');
-    else if (feature === 'F221') fixture.taste.markRejected('taste-one', 'declined', 'owner');
-    else fixture.entity.markRejected('entity-one', 'owner');
+    else fixture.setMemoryStatus('rejected');
     assert.equal((await fixture.project()).items.length, 0);
   });
 }
@@ -257,7 +256,17 @@ async function projectOriginalCard(input: {
   const app = Fastify();
   app.get('/api/approval-hub/pending', async () => ({ items: [row], coverage: { state: 'complete' } }));
   app.get('/api/entrusted-work/needs-me', async () => ({ ownerReads: [], coverage: { state: 'complete' } }));
-  const result = await readCompanionDecisionProjection(app, ownerUserId, { offset: 0, limit: 20 }, messages);
+  const result = await readCompanionDecisionProjection(
+    app,
+    ownerUserId,
+    { offset: 0, limit: 20 },
+    messages,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    emptyCollectiveSource,
+  );
   await app.close();
   return { result, stored, row };
 }

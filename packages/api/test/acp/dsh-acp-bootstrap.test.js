@@ -515,18 +515,25 @@ describe('dsh ACP bootstrap', () => {
     assert.equal(first.ok, true);
     if (!first.ok) return;
     const firstConfig = readFileSync(first.overlayPath, 'utf8');
-    const later = await Promise.all([
+    const [otherProject, otherCat, otherWhitelist] = await Promise.all([
       prepare(projectB),
       prepare(projectA, 'another-dsh'),
       prepare(projectA, 'dsh', ['cat-cafe-collab']),
     ]);
-    for (const next of later) {
-      assert.equal(next.ok, true);
-      if (!next.ok) continue;
-      assert.notEqual(next.overlayPath, first.overlayPath, 'another startup must not replace an existing spawn config');
+    for (const next of [otherProject, otherCat, otherWhitelist]) assert.equal(next.ok, true);
+    if (!otherProject.ok || !otherCat.ok || !otherWhitelist.ok) return;
+    assert.notEqual(otherCat.overlayPath, first.overlayPath, 'another startup must not replace an existing spawn config');
+    assert.notEqual(otherWhitelist.overlayPath, first.overlayPath, 'another startup must not replace an existing spawn config');
+    // Builtin entrypoints are the API's installed MCP package, not the thread's project root, so
+    // another project resolves the same content and shares the overlay instead of replacing it.
+    if (otherProject.overlayPath === first.overlayPath) {
+      assert.equal(readFileSync(first.overlayPath, 'utf8'), firstConfig, 'a shared overlay must keep its content');
     }
     assert.equal(readFileSync(first.overlayPath, 'utf8'), firstConfig);
-    assert.ok(firstConfig.includes(join(projectA, 'packages/mcp-server/dist/memory.js')));
+    assert.ok(
+      firstConfig.includes(join('packages', 'mcp-server', 'dist', 'memory.js')),
+      'overlay must point at the installed cat-cafe-memory entrypoint',
+    );
     assert.ok(!firstConfig.includes(projectB));
     assert.equal(readFileSync(legacyOverlay, 'utf8'), '# existing runtime overlay must remain untouched\n');
     const same = await prepare(projectA);

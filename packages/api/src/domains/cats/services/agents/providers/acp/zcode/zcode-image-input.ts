@@ -3,7 +3,7 @@ import * as zlib from 'node:zlib';
 import sharp from 'sharp';
 import { detectImageMime } from '../../../../../../../utils/image-mime.js';
 import { MAX_IMAGE_FILE_SIZE, mimeToImageExt } from '../../../../../../../utils/image-storage.js';
-import { MAX_ACP_IMAGES } from '../acp-image-input.js';
+import { MAX_IMAGES } from '../../../verified-message-image-input.js';
 import { flattenAcpPrompt, zcodeModelSupportsImages } from './zcode-acp-protocol.js';
 
 interface ZcodeImageAttachment {
@@ -39,7 +39,7 @@ export async function prepareZcodePrompt(prompt: unknown, model: string | undefi
   );
   if (images.length === 0) return { content, attachments: [] as ZcodeImageAttachment[] };
   if (!zcodeModelSupportsImages(model)) throw new Error('image_input_unsupported: 当前模型未启用图片输入。');
-  if (images.length > MAX_ACP_IMAGES) throw new Error('image_input_too_large: 图片数量超过限制。');
+  if (images.length > MAX_IMAGES) throw new Error('image_input_too_large: 图片数量超过限制。');
   const attachments: ZcodeImageAttachment[] = [];
   const nonce = randomUUID();
   for (const [index, image] of images.entries()) {

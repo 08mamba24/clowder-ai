@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { decideAgyNativeHookPayload } from '../../../scripts/agy-native-effect-guard.mjs';
 import { decideNativeHookPayload } from '../../../scripts/native-effect-target-guard.mjs';
 import { nativeHookTestEnv } from './helpers/native-hook-programs.js';
@@ -22,7 +23,7 @@ test('official ACP tokens, settings and trust decisions remain protected under t
       name,
     );
     assert.equal(
-      decideAgyNativeHookPayload(payload('run_command', { CommandLine: `echo changed > ${path}` }), {
+      decideAgyNativeHookPayload(payload('run_command', { CommandLine: `echo changed > '${path}'` }), {
         ...options,
         profileHome,
       }).decision,
@@ -108,7 +109,7 @@ test('AGY executable customization aliases are protected while ordinary source i
 });
 
 test('read-only invocations keep existing native and MCP restrictions', () => {
-  for (const name of ['write_to_file', 'run_command', 'call_mcp_tool', 'invoke_subagent']) {
+  for (const name of ['write_to_file', 'run_command', 'call_mcp_tool', 'invoke_subagent', 'update_steps', 'swarm']) {
     assert.equal(decideAgyNativeHookPayload(payload(name, {}), { ...options, readOnly: true }).decision, 'deny');
   }
   assert.equal(
@@ -181,6 +182,30 @@ for (const [name, toolName] of [
   });
 }
 
+test('AGY 1.5.19 default-agent tools: update_steps is allowed in normal mode only, swarm is denied fail-closed', () => {
+  const stepsArgs = { steps: [{ title: 'Check diff', status: 'in_progress' }] };
+  assert.equal(decideAgyNativeHookPayload(payload('update_steps', stepsArgs), options).decision, 'allow');
+  assert.equal(
+    decideAgyNativeHookPayload(payload('update_steps', stepsArgs), { ...options, readOnly: true }).decision,
+    'deny',
+  );
+  assert.equal(
+    decideAgyNativeHookPayload(payload('update_steps', stepsArgs), { ...options, pluginServerName: 'plugin-x' })
+      .decision,
+    'deny',
+  );
+
+  for (const modeOpts of [
+    options,
+    { ...options, readOnly: true },
+    { ...options, watcherTools: { 'cat-cafe-memory': ['cat_cafe_search_evidence'] } },
+    { ...options, pluginServerName: 'plugin-x' },
+  ]) {
+    const verdict = decideAgyNativeHookPayload(payload('swarm', { action: 'status' }), modeOpts);
+    assert.equal(verdict.decision, 'deny');
+  }
+});
+
 test('the official CLI settings and mounted skill view are host control data, including symlink targets', () => {
   const root = mkdtempSync(join(tmpdir(), 'native-profile-control-'));
   try {
@@ -203,7 +228,7 @@ test('the official CLI settings and mounted skill view are host control data, in
         path,
       );
     }
-    const command = `echo overwrite > ${profileHome}/.gemini/antigravity-cli/settings.json`;
+    const command = `echo overwrite > '${profileHome}/.gemini/antigravity-cli/settings.json'`;
     assert.equal(
       decideAgyNativeHookPayload(payload('run_command', { CommandLine: command }), { ...options, profileHome })
         .decision,
@@ -223,7 +248,7 @@ test('the official CLI settings and mounted skill view are host control data, in
 test('bad hook input always prints a concrete deny instead of AGY empty-output allow', () => {
   const script = new URL('../../../scripts/agy-native-effect-guard.mjs', import.meta.url);
   for (const input of ['not json', '{}', '{"toolCall":{"name":"run_command","args":{}}}']) {
-    const stdout = execFileSync(process.execPath, [script.pathname], {
+    const stdout = execFileSync(process.execPath, [fileURLToPath(script)], {
       input,
       encoding: 'utf8',
       env: nativeHookTestEnv(),
@@ -265,10 +290,10 @@ test('AGY control targets follow shell directories, normalized paths and quoted 
       'cd .agents && dd if=../notes.txt of=hooks.json',
       "printf 'cd .agents && printf x > hooks.json' | sh",
       'rm -rf .agents',
-      `rm -rf ${profileHome}/.gemini`,
-      `printf x > ${profileHome}/.cat-cafe-native-turn.sqlite`,
-      `rm -rf ${profileHome}/.cat-cafe-native-runs`,
-      `printf x > ${profileHome}/.cat-cafe-native-runs/run-other/.gemini/config/hooks.json`,
+      `rm -rf '${profileHome}/.gemini'`,
+      `printf x > '${profileHome}/.cat-cafe-native-turn.sqlite'`,
+      `rm -rf '${profileHome}/.cat-cafe-native-runs'`,
+      `printf x > '${profileHome}/.cat-cafe-native-runs/run-other/.gemini/config/hooks.json'`,
     ]) {
       assert.equal(
         decideAgyNativeHookPayload(payload('run_command', { CommandLine: command, Cwd: root }), {

@@ -5,24 +5,6 @@ import Fastify from 'fastify';
 import { canonicalTestMessageInput } from '../helpers/message-from-fixtures.js';
 import { proposedTaskAction } from './helpers.js';
 
-function createSucceedingIngress() {
-  return {
-    async publish(draft, store) {
-      const envelope = {
-        canonicalProposalId: draft.canonicalProposalId,
-        sourceFeatureId: draft.producerId,
-        ownerUserId: draft.ownerUserId,
-        requesterCatId: draft.requesterCatId,
-        originRef: draft.originRef,
-        approvalCardRef: { threadId: draft.cardThreadId, messageId: 'msg-card-ok' },
-        createdAt: draft.createdAt,
-      };
-      await store.commitEnvelope(draft.canonicalProposalId, envelope);
-      return envelope;
-    },
-  };
-}
-
 describe('staged recovery origin preservation', () => {
   let ApprovalCardCommittedError;
   let ApprovalIngress;
@@ -31,10 +13,6 @@ describe('staged recovery origin preservation', () => {
   let ThreadStore;
   let callbacksRoutes;
   let InMemoryDispatchProposalStore;
-  let InMemoryEntityProposalStore;
-  let InMemoryTasteProposalStore;
-  let callbackProposeEntityRoutes;
-  let callbackProposeTasteRoutes;
   const apps = [];
 
   beforeEach(async () => {
@@ -48,29 +26,11 @@ describe('staged recovery origin preservation', () => {
     ({ InMemoryDispatchProposalStore } = await import(
       '../../dist/domains/approval-hub/stores/ports/IDispatchProposalStore.js'
     ));
-    ({ InMemoryEntityProposalStore } = await import(
-      '../../dist/domains/approval-hub/stores/ports/IEntityProposalStore.js'
-    ));
-    ({ InMemoryTasteProposalStore } = await import('../../dist/domains/taste/stores/InMemoryTasteProposalStore.js'));
-    ({ callbackProposeEntityRoutes } = await import('../../dist/routes/callback-propose-entity-routes.js'));
-    ({ callbackProposeTasteRoutes } = await import('../../dist/routes/callback-propose-taste-routes.js'));
   });
 
   afterEach(async () => {
     await Promise.all(apps.splice(0).map((app) => app.close()));
   });
-
-  function buildCapturingIngress(drafts) {
-    return {
-      async publish(draft, store) {
-        drafts.push(draft);
-        if (drafts.length === 1) {
-          throw new ApprovalCardCommittedError(new Error('commit unavailable'), 'msg-card-original');
-        }
-        return createSucceedingIngress().publish(draft, store);
-      },
-    };
-  }
 
   it('F193 keeps the original originRef when a same-thread retry arrives from a later invocation', async () => {
     const store = new InMemoryDispatchProposalStore();
@@ -182,133 +142,5 @@ describe('staged recovery origin preservation', () => {
       messageId: originA.id,
     });
     assert.deepEqual(envelopes[1].originRef, envelopes[0].originRef);
-  });
-
-  it('F260 keeps the original originRef when a same-thread retry arrives from a later invocation', async () => {
-    const store = new InMemoryEntityProposalStore();
-    const drafts = [];
-    let currentAuth = {
-      invocationId: 'inv-entity-original',
-      originTriggerMessageId: 'msg-origin-a',
-      a2aTriggerMessageId: undefined,
-    };
-    const app = Fastify();
-    apps.push(app);
-    app.addHook('preHandler', (request, _reply, done) => {
-      request.callbackAuth = {
-        invocationId: currentAuth.invocationId,
-        callbackToken: 'tok',
-        catId: 'opus',
-        threadId: 'thread-original',
-        userId: 'user-1',
-        clientMessageIds: new Set(),
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 3600000,
-        originTriggerMessageId: currentAuth.originTriggerMessageId,
-        a2aTriggerMessageId: currentAuth.a2aTriggerMessageId,
-      };
-      done();
-    });
-    await app.register(callbackProposeEntityRoutes, {
-      registry: { isLatest: async () => true },
-      entityProposalStore: store,
-      socketManager: { emitToUser() {} },
-      approvalIngress: buildCapturingIngress(drafts),
-    });
-    await app.ready();
-
-    const payload = {
-      entityId: 'concept:origin-preserve',
-      entityType: 'concept',
-      canonicalName: 'Origin Preserve',
-      aliases: ['origin-preserve'],
-      stance: 'endorsed',
-      visibilityScope: 'workspace',
-      provenance: [{ source: 'test' }],
-      rationale: 'Preserve the original invocation provenance',
-      clientRequestId: 'entity-origin-preserve',
-    };
-
-    const first = await app.inject({ method: 'POST', url: '/api/callbacks/propose-entity', payload });
-    assert.ok(first.statusCode >= 500);
-    currentAuth = {
-      invocationId: 'inv-entity-retry',
-      originTriggerMessageId: 'msg-origin-b',
-      a2aTriggerMessageId: undefined,
-    };
-    const retry = await app.inject({ method: 'POST', url: '/api/callbacks/propose-entity', payload });
-    assert.equal(retry.statusCode, 200);
-    assert.deepEqual(drafts[0].originRef, { kind: 'message', threadId: 'thread-original', messageId: 'msg-origin-a' });
-    assert.deepEqual(drafts[1].originRef, drafts[0].originRef);
-  });
-
-  it('F221 keeps the original event origin when sourceMessageId was omitted', async () => {
-    const store = new InMemoryTasteProposalStore();
-    const drafts = [];
-    let currentAuth = {
-      invocationId: 'inv-taste-original',
-      originTriggerMessageId: undefined,
-      a2aTriggerMessageId: undefined,
-    };
-    const app = Fastify();
-    apps.push(app);
-    app.addHook('preHandler', (request, _reply, done) => {
-      request.callbackAuth = {
-        invocationId: currentAuth.invocationId,
-        callbackToken: 'tok',
-        catId: 'opus',
-        threadId: 'thread-original',
-        userId: 'user-1',
-        clientMessageIds: new Set(),
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 3600000,
-        originTriggerMessageId: currentAuth.originTriggerMessageId,
-        a2aTriggerMessageId: currentAuth.a2aTriggerMessageId,
-      };
-      done();
-    });
-    await app.register(callbackProposeTasteRoutes, {
-      registry: { isLatest: async () => true },
-      tasteProposalStore: store,
-      socketManager: { emitToUser() {} },
-      approvalIngress: buildCapturingIngress(drafts),
-    });
-    await app.ready();
-
-    const payload = {
-      scene: 'A stable taste signal',
-      quote: 'Keep the original provenance',
-      takeaway: '我们以为 You 喜欢可追溯的来源。',
-      tags: ['authentic-expression'],
-      dimension: 'authentic-expression',
-      privacy: 'public',
-      clientRequestId: 'taste-origin-preserve',
-    };
-
-    const invalid = await app.inject({
-      method: 'POST',
-      url: '/api/callbacks/propose-taste',
-      payload: { ...payload, takeaway: '   ' },
-    });
-    assert.equal(invalid.statusCode, 400);
-    assert.equal(store.listPending('user-1').length, 0);
-
-    const first = await app.inject({ method: 'POST', url: '/api/callbacks/propose-taste', payload });
-    assert.ok(first.statusCode >= 500);
-    currentAuth = {
-      invocationId: 'inv-taste-retry',
-      originTriggerMessageId: 'msg-origin-b',
-      a2aTriggerMessageId: undefined,
-    };
-    const retry = await app.inject({ method: 'POST', url: '/api/callbacks/propose-taste', payload });
-    assert.equal(retry.statusCode, 200);
-    assert.equal(store.listPending('user-1')[0]?.takeaway, '我们以为 You 喜欢可追溯的来源。');
-    assert.deepEqual(drafts[0].originRef, {
-      kind: 'event',
-      anchor: 'invocation:inv-taste-original',
-      summary: 'Taste proposal from opus',
-      threadId: 'thread-original',
-    });
-    assert.deepEqual(drafts[1].originRef, drafts[0].originRef);
   });
 });

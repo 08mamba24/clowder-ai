@@ -17,9 +17,9 @@ import { MessageStore } from '../dist/domains/cats/services/stores/ports/Message
 import { TaskStore } from '../dist/domains/cats/services/stores/ports/TaskStore.js';
 import { ThreadStore } from '../dist/domains/cats/services/stores/ports/ThreadStore.js';
 import { createWorkAuthorizer } from '../dist/domains/collaborative-content/works/access.js';
-import { applyMigrations } from '../dist/domains/memory/schema.js';
-import { PublishedMediaAccess } from '../dist/domains/video-studio/content-owner/published-media-access.js';
+import { PublishedMediaAccess } from '../dist/domains/content-owner/published-media-access.js';
 import { DynamicTaskStore } from '../dist/infrastructure/scheduler/DynamicTaskStore.js';
+import { initializeHostSchedulerSchema } from '../dist/infrastructure/scheduler/schema/host-scheduler-schema.js';
 import { reminderTemplate } from '../dist/infrastructure/scheduler/templates/reminder.js';
 import { registerCallbackAuthHook } from '../dist/routes/callback-auth-prehandler.js';
 import { cancelWakeWhenRunner, registerCallbackHoldBallRoutes } from '../dist/routes/callback-hold-ball-routes.js';
@@ -66,7 +66,7 @@ async function waitFor(predicate) {
 for (const scenario of cases) {
   test(`managed completion preserves ${scenario.name} authority through actual receiver authentication`, async (t) => {
     const db = new Database(':memory:');
-    applyMigrations(db);
+    initializeHostSchedulerSchema(db);
     t.after(() => db.close());
     const tasks = new DynamicTaskStore(db);
     const messages = new MessageStore();
@@ -254,10 +254,24 @@ for (const scenario of cases) {
     });
     assert.equal(
       listed.statusCode,
-      scenario.name === 'strict' || scenario.name === 'work-allowed' ? 200 : 403,
+      ['strict', 'compatibility', 'unknown', 'work-allowed'].includes(scenario.name) ? 200 : 403,
       listed.body,
     );
     if (listed.statusCode === 200) assert.ok(listed.json().json.includes(savedWork.reference.contentRef));
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/callbacks/work',
+      headers,
+      payload: { command: works.command(`managed-${scenario.name}-production`) },
+    });
+    assert.equal(
+      created.statusCode,
+      scenario.name === 'strict' || scenario.name === 'work-allowed' ? 200 : 403,
+      `reading retained work must not upgrade the resumed invocation to independent production: ${created.body}`,
+    );
+    if (created.statusCode === 200) {
+      assert.notEqual(JSON.parse(created.json().json).reference.contentRef, savedWork.reference.contentRef);
+    }
     assert.equal(
       (await app.inject({ method: 'GET', url: '/api/callbacks/thread-context', headers })).statusCode,
       scenario.name === 'legacy' || scenario.name === 'work-allowed' ? 403 : 200,

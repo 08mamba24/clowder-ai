@@ -4,6 +4,7 @@ import Fastify from 'fastify';
 
 import { PluginManagerServiceError } from '../dist/domains/plugin/index.js';
 import { PluginManagerBindings } from '../dist/domains/plugin/manager/plugin-manager-bindings.js';
+import { PluginSharedExtensionError } from '../dist/domains/plugin/shared-extension/plugin-shared-extension.js';
 import { MemoryConnectorThreadBindingStore } from '../dist/infrastructure/connectors/ConnectorThreadBindingStore.js';
 import { pluginManagerUploadRoutes, registerPluginManagerRoutes } from '../dist/routes/plugin-manager-routes.js';
 
@@ -52,6 +53,7 @@ async function harness({
   documentation,
   contributions,
   bindings,
+  addressedTargets,
 } = {}) {
   const calls = [];
   const audits = [];
@@ -116,6 +118,7 @@ async function harness({
     ...(documentation ? { documentation } : {}),
     ...(contributions ? { contributions } : {}),
     ...(bindings ? { bindings } : {}),
+    ...(addressedTargets ? { addressedTargets } : {}),
     ...(callbackRegistry ? { callbackRegistry } : {}),
     auditLog: {
       append: async (event) => {
@@ -405,26 +408,25 @@ for (const source of [
 }
 
 function verifiedCallbackRegistry({ policy } = {}) {
-  return {
-    verify: async (invocationId, callbackToken) =>
-      invocationId === 'inv-plugin' && callbackToken === 'callback-secret'
-        ? {
-            ok: true,
-            record: {
-              invocationId,
-              callbackToken,
-              threadId: 'thread-plugin',
-              userId: ownerUserId,
-              catId: 'codex-sol',
-              clientMessageIds: new Set(),
-              createdAt: Date.now(),
-              expiresAt: null,
-              state: 'active',
-              ...(policy === undefined ? {} : { toolExecutionPolicy: policy }),
-            },
-          }
-        : { ok: false, reason: 'invalid_token' },
-  };
+  const verify = async (invocationId, callbackToken) =>
+    invocationId === 'inv-plugin' && callbackToken === 'callback-secret'
+      ? {
+          ok: true,
+          record: {
+            invocationId,
+            callbackToken,
+            threadId: 'thread-plugin',
+            userId: ownerUserId,
+            catId: 'codex-sol',
+            clientMessageIds: new Set(),
+            createdAt: Date.now(),
+            expiresAt: null,
+            state: 'active',
+            ...(policy === undefined ? {} : { toolExecutionPolicy: policy }),
+          },
+        }
+      : { ok: false, reason: 'invalid_token' };
+  return { verify, verifyLatest: verify };
 }
 
 test('exposes canonical Manager state/lifecycle operations and version update through one service', async () => {
@@ -1130,6 +1132,53 @@ test('repair retains the Manager owner, strict revision and audit boundaries', a
     assert.equal(ok.statusCode, 200, ok.payload);
     assert.deepEqual(calls, [['repair', 'official.video', { expectedRevision: 3 }]]);
     assert.equal(audits.at(-1).data.operation, 'repair');
+  } finally {
+    await app.close();
+  }
+});
+
+test('address discovery and editing use existing owner auth, hide action methods and retain exact revision', async () => {
+  const calls = [];
+  const { app } = await harness({
+    addressedTargets: {
+      list: async () => [
+        {
+          kind: 'plugin',
+          id: 'pi_dot',
+          pluginId: 'official.dot',
+          alias: 'dot',
+          lifecycleRevision: 7,
+          addressRevision: 2,
+          displayName: 'Dot',
+        },
+      ],
+      known: async () => [],
+      configure: async (...args) => {
+        calls.push(args);
+        if (args[1].expectedRevision !== 2) throw new Error('Stale address revision');
+      },
+    },
+  });
+  try {
+    const url = '/api/plugin-manager/instances/pi_dot/address';
+    const payload = { alias: 'assistant', icon: 'blocks', expectedRevision: 2 };
+    assert.equal((await app.inject({ method: 'PATCH', url, payload })).statusCode, 403);
+    const discovery = await app.inject({ url: '/api/plugin-manager/addressed-targets', headers: readHeaders });
+    assert.equal(discovery.statusCode, 200);
+    assert.equal(discovery.json().targets[0].id, 'pi_dot');
+    assert.equal('method' in discovery.json().targets[0], false);
+    assert.equal((await app.inject({ method: 'PATCH', url, headers: writeHeaders, payload })).statusCode, 200);
+    assert.deepEqual(calls[0], ['pi_dot', payload]);
+    assert.equal(
+      (await app.inject({ method: 'PATCH', url, headers: writeHeaders, payload: { ...payload, expectedRevision: 1 } }))
+        .statusCode,
+      409,
+    );
+    assert.equal(
+      (await app.inject({ method: 'PATCH', url, headers: writeHeaders, payload: { ...payload, method: 'arbitrary' } }))
+        .statusCode,
+      400,
+    );
   } finally {
     await app.close();
   }

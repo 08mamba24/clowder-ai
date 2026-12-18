@@ -2,7 +2,28 @@ name: macOS Preview Lifecycle
 
 on:
   pull_request:
-    branches: [main, next]
+    branches: [main, next, develop]
+    paths:
+      - 'packages/api/**'
+      - 'packages/shared/**'
+      - 'desktop/**'
+      - 'scripts/*preview*'
+      - 'scripts/*daemon*'
+      - 'scripts/alpha-worktree.sh'
+      - 'scripts/start-dev.sh'
+      - 'scripts/download-source-overrides.sh'
+      - 'scripts/worktree-finish*'
+      - 'scripts/worktree-new.mjs'
+      - 'scripts/worktree-reaper.mjs'
+      - 'scripts/cleanup-stale-dev-processes*'
+      - 'scripts/redis-backup-retention.mjs'
+      - 'scripts/read-deployment-default.mjs'
+      - 'scripts/native-effect-*.mjs'
+      - 'scripts/lib/**'
+      - '.gitignore'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - '.github/workflows/macos-preview-smoke.yml'
   workflow_dispatch:
 
 permissions:
@@ -32,6 +53,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Release an idle disposable worktree and protect live Git monitor clients
+        env:
+          TMPDIR: /tmp
+        run: >-
+          node --test --test-timeout=120000 --test-concurrency=1
+          --test-name-pattern="disposable restore|macOS releases a disposable checkout|does not stop a native Git monitor|protects a queued native connection"
+          scripts/worktree-finish-disposable.test.mjs scripts/worktree-finish-ipc-consumers.test.mjs
       - name: Install native lifecycle prerequisites in stable executable directories
         run: |
           # launchd intentionally excludes unrelated project node_modules/.bin.
@@ -52,6 +80,8 @@ jobs:
           launchctl print "gui/$(id -u)"
       - name: Frozen native hooks and private desktop module data root
         run: node --test desktop/rebuild-frozen-dependencies.test.mjs desktop/installation-lifecycle.test.js desktop/runtime-config.test.js desktop/service-manager-isolation.test.js
+      - name: Desktop listener ownership through the macOS temp directory alias
+        run: TMPDIR=/tmp node --test desktop/service-listener-ownership.test.js desktop/main-renderer-lifecycle.test.js
       - name: Verify exec identity proof and complete owned cleanup
         # Only test-owned literal arguments are logged by this native witness.
         # The ordinary preview launcher never logs user commands or environments.

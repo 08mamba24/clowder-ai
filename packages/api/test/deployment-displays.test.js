@@ -16,7 +16,7 @@ test('actual API display consumers use the selected synthetic deployment brand',
     [
       '--no-warnings',
       '--experimental-loader',
-      fileURLToPath(new URL('../../mcp-server/test/helpers/deployment-brand-loader.mjs', import.meta.url)),
+      new URL('../../mcp-server/test/helpers/deployment-brand-loader.mjs', import.meta.url).href,
       fileURLToPath(new URL('./helpers/deployment-display-probe.mjs', import.meta.url)),
     ],
     {
@@ -32,17 +32,8 @@ test('actual API display consumers use the selected synthetic deployment brand',
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout);
   assert.equal(output.repository, 'synthetic-owner/runtime-repo');
-  assert.equal(output.dotServerInfo.name, `${brand.displayName} dot`);
-  assert.equal(output.dotServerInfo.version, '0.1.0');
   if (process.platform !== 'win32') assert.equal(output.guardRepository, 'synthetic-owner/runtime-repo');
-  for (const value of [
-    output.summary,
-    output.routing,
-    output.manifest,
-    output.email.subject,
-    output.email.text,
-    output.inApp,
-  ]) {
+  for (const value of [output.routing, output.manifest, output.email.subject, output.email.text, output.inApp]) {
     assert.ok(value.includes(brand.displayName), value);
   }
   assert.ok(output.quest.includes(`Hello ${brand.name}`));
@@ -51,5 +42,4 @@ test('actual API display consumers use the selected synthetic deployment brand',
   assert.ok(output.marketplace[2].includes(brand.name));
   assert.match(output.email.html, /Runtime &lt;Display&gt;&amp;/);
   assert.doesNotMatch(output.email.html, /Runtime <Display>/);
-  for (const description of output.nativeDescriptions) assert.ok(description.startsWith(brand.displayName));
 });

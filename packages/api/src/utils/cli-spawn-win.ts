@@ -9,6 +9,8 @@
 import { execSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, win32 } from 'node:path';
+import { resolveCliCommandOrBare } from './cli-resolve.js';
+import { resolveDshDesktopLaunch } from './dsh-desktop-launch.js';
 
 /**
  * Cache for resolved shim scripts to avoid repeated filesystem lookups.
@@ -114,6 +116,7 @@ export interface WindowsSpawnPlan {
   args: string[];
   mode: WindowsSpawnMode;
   shell?: true | string;
+  env?: Record<string, string>;
 }
 
 /**
@@ -154,8 +157,15 @@ export function parseShimFile(cmdPath: string): string | null {
     candidates.push(join(envValue, raw));
   }
 
+  // Absolute quoted paths, e.g. "\"C:\...\node.exe\" \"C:\...\cli.cjs\" %*".
+  // Some installers and generated shims pin both the runtime and entry script
+  // by full path instead of using %~dp0, so resolve those literals directly.
+  for (const match of shimContent.matchAll(/"([A-Za-z]:[\\/][^"\r\n]+)"/g)) {
+    candidates.push(match[1]);
+  }
+
   for (const scriptPath of candidates) {
-    if (/\.js$/i.test(scriptPath) && existsSync(scriptPath)) return scriptPath;
+    if (/\.(?:c|m)?js$/i.test(scriptPath) && existsSync(scriptPath)) return scriptPath;
   }
 
   for (const scriptPath of candidates) {
@@ -302,7 +312,20 @@ export function shouldDirectSpawnNativeExe(
   return fileExists(command);
 }
 
-export function resolveWindowsSpawnPlan(command: string, args: readonly string[]): WindowsSpawnPlan {
+export function resolveWindowsSpawnPlan(
+  command: string,
+  args: readonly string[],
+  options: { refresh?: boolean } = {},
+): WindowsSpawnPlan {
+  const desktop = resolveDshDesktopLaunch(
+    /^dsh(?:\.cmd)?$/i.test(command) ? resolveCliCommandOrBare(command) : command,
+    args,
+  );
+  if (desktop) return { ...desktop, mode: 'shim' };
+  if (options.refresh) {
+    resolvedShimCache.delete(buildShimCacheKey(command));
+    cachedSystemNodePath = undefined;
+  }
   const shimSpawn = resolveWindowsShimSpawn(command, args);
   if (shimSpawn) {
     return {

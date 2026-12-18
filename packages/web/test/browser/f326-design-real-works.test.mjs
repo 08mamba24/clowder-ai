@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { chromium } from '../../../ppt-forge/node_modules/playwright/index.mjs';
+import { chromium } from 'playwright';
 import { ensureWorkspaceOpen } from './f307-workspace-open.mjs';
 import { readAuthorDraft } from './f326-real-works-composer.journey.mjs';
 import { decodedSeek } from './f326-screening-journey.harness.mjs';
@@ -11,6 +12,7 @@ test(
   'real film chapters, exact chapter alignment, grouped sequences, covers and source dates survive the original Works path',
   { timeout: 300000 },
   async (t) => {
+    if (!process.env.F326_DESIGN_LIBRARY) return t.skip('dedicated F326 design library required');
     const web = process.env.F326_DESIGN_WEB,
       api = process.env.F326_DESIGN_API;
     assert.ok(
@@ -20,7 +22,7 @@ test(
       'Only owned candidate or named Alpha; never runtime',
     );
     const library = JSON.parse(await readFile(process.env.F326_DESIGN_LIBRARY, 'utf8'));
-    const evidence = await mkdtemp('/tmp/f326-c-design-browser-');
+    const evidence = await mkdtemp(path.join(tmpdir(), 'f326-c-design-browser-'));
     const browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
@@ -57,15 +59,10 @@ test(
           .click();
       }
       await page.waitForFunction(() =>
-        JSON.parse(sessionStorage.getItem('cat-cafe:thread-context-attachment-drafts') || '[]').every(
+        JSON.parse(localStorage.getItem('cat-cafe:thread-context-attachment-drafts') || '[]').every(
           ([, items]) => !items.length,
         ),
       );
-      await wait(async () => {
-        const r = await context.request.get(`${api}/api/threads/${library.threadId}/composer-draft`);
-        const { draft } = await r.json();
-        return !draft?.contentBlocks?.some((block) => block.type === 'context_attachment');
-      });
       observations.composerClean = true;
     }
     t.after(async () => {
@@ -100,7 +97,6 @@ test(
       const cat = await context.request.get(`${api}/api/threads/${library.threadId}/artifacts?view=works`);
       const catalogue = await cat.json();
       assert.equal(catalogue.artifacts.length, 8);
-      await context.addInitScript(() => localStorage.setItem('cat-cafe:shell-presentation', 'v2'));
       await page.goto(`${web}/thread/${library.threadId}`, { waitUntil: 'domcontentloaded' });
       await ensureWorkspaceOpen(page, { readinessTimeoutMs: 90000 });
       await wait(async () => (await readAuthorDraft(page, library.threadId)).length === 0);

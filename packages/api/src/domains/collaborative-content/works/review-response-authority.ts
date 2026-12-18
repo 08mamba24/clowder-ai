@@ -1,11 +1,11 @@
 import type { IMessageStore } from '../../cats/services/stores/ports/MessageStore.js';
-import { MediaOwnerError } from '../../video-studio/content-owner/media-errors.js';
-import { withContentTask } from '../../video-studio/content-owner/published-media-access.js';
-import type { PublishedMediaService } from '../../video-studio/content-owner/published-media-service.js';
+import { MediaOwnerError } from '../../content-owner/media-errors.js';
+import { withContentTask } from '../../content-owner/published-media-access.js';
+import type { PublishedMediaService } from '../../content-owner/published-media-service.js';
 import { ArtifactReviewError } from '../artifact-review/errors.js';
 import { currentReviewModification } from '../artifact-review/modification-request-reference.js';
 import { isLineageLinked } from '../artifact-review/review-authority.js';
-import type { ArtifactReviewStore } from '../artifact-review/store.js';
+import type { ArtifactReviewStore } from '../artifact-review/storage/store.js';
 import { assertModificationSourceAuthority } from '../modification/request-authority.js';
 import { workMediaPrincipal } from './access.js';
 import type { WorkResponseAuthorityInput } from './review-response.js';

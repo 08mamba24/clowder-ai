@@ -5,6 +5,7 @@ import Fastify from 'fastify';
 import { CompanionHostBridge } from '../src/domains/concierge/live/CompanionHostBridge.js';
 import { sessionAuthPlugin, sessionRoute } from '../src/infrastructure/session-auth.js';
 import { receipt, work } from './growing/unified-attention-fixtures.js';
+import { fixtureSupportsLiveCarrier } from './helpers/companion-configuration-fixture.js';
 
 function approval(summary = 'Choose the source', createdAt = 10) {
   return {
@@ -42,7 +43,12 @@ function read(items: unknown[] = [approval()]) {
     scope: 'owner_all_projects',
     identity: { ownerUserId: 'owner' },
     observedAt: 2,
-    sources: { approvals: source(), needsMe: { ...source(), coverage: 'current_linked_F310_five_producers' } },
+    sources: {
+      approvals: source(),
+      needsMe: { ...source(), coverage: 'current_linked_F310_five_producers' },
+      personalPreferences: { ...source(), coverage: 'owner_personal_ignored_items' },
+    },
+    personalView: { mode: 'visible', preferenceRevision: 1 },
     readWindow: { startedAt: 1, endedAt: 2, consistency: 'independent_source_reads' },
     consistency: { state: 'verified', reasons: [] },
     items,
@@ -65,6 +71,7 @@ async function fixture() {
     return current;
   });
   const bridge = new CompanionHostBridge({
+    supportsLiveCarrier: fixtureSupportsLiveCarrier,
     app,
     ownerUserId: 'owner',
     origin: 'http://127.0.0.1:3102',
@@ -237,6 +244,7 @@ test('all unavailable and authentication failures remain unread rather than beco
         status: 'unavailable',
         totalCount: undefined,
         sources: {
+          personalPreferences: { ...source(status, 'unknown'), coverage: 'owner_personal_ignored_items' },
           approvals: source(status, 'unknown'),
           needsMe: {
             ...source(status, 'unknown'),

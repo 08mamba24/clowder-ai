@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { bundleDesktopApi } from './bundle-desktop-api.mjs';
 import { bundleRuntimePackages } from './bundle-runtime-packages.mjs';
 import { exportFrozenRuntime } from './frozen-runtime-export.mjs';
+import { readFrozenRuntimeInputs } from './frozen-runtime-inputs.mjs';
+import { pruneFrozenRuntimeRedundancy } from './frozen-runtime-prune.mjs';
 import { profileDesktopStartup } from './profile-desktop-startup.mjs';
 import { rebuildFrozenDependencies } from './rebuild-frozen-dependencies.mjs';
 
@@ -20,21 +22,13 @@ const workspace = fs.mkdtempSync(path.join(path.dirname(out), '.frozen-workspace
 for (const name of ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', '.npmrc', 'tsconfig.base.json'])
   fs.copyFileSync(path.join(source, name), path.join(workspace, name));
 // Only tracked source inputs and explicitly built dist outputs enter the artifact.
-// A prepared release snapshot may supply the same tracked-file inventory without .git.
-const inventoryFile = path.join(source, '.build-input-files.json');
-const tracked = fs.existsSync(inventoryFile)
-  ? JSON.parse(fs.readFileSync(inventoryFile, 'utf8'))
-  : execFileSync('git', ['ls-files', '-z'], { cwd: source, maxBuffer: 64 * 1024 * 1024 })
-      .toString('utf8')
-      .split('\0')
-      .filter(Boolean);
+const tracked = await readFrozenRuntimeInputs(source);
 // A reviewed fixture alias is a test input, not a runtime input: packages/api/test/fixtures/qoder/current
 // links to its own tracked generation (.gen-<hash>/), and the generation is copied from those tracked files
 // below. Skipping just the alias keeps the artifact link-free without dropping the fixture data, and any
 // linked non-test input still fails loudly.
 const linkedFixtureRoot = 'packages/api/test/fixtures/';
 for (const relative of tracked) {
-  if (!/^(packages|scripts|patches)\//.test(relative)) continue;
   const from = path.resolve(source, relative),
     target = path.resolve(workspace, relative);
   if (!from.startsWith(source + path.sep) || !target.startsWith(workspace + path.sep))
@@ -73,9 +67,19 @@ const receipt = exportFrozenRuntime(workspace, out, packages, path.join(source, 
         execFileSync('git', ['rev-parse', 'HEAD'], { cwd: source }).toString().trim())
       : undefined,
 });
+// Packaging redundancy removal happens here, before startup profiling, so the
+// installer archive and the portable zip share one file set. Only the shared
+// Windows export layout has `dependencies/`; other layouts must not enter it.
+if (os.platform() === 'win32' && fs.existsSync(path.join(out, 'dependencies'))) {
+  receipt.frozenPrune = pruneFrozenRuntimeRedundancy(path.join(out, 'dependencies'), {
+    swc: process.env.CAT_CAFE_PRUNE_SWC === '1',
+    platform: process.env.CAT_CAFE_PRUNE_PLATFORM === '1',
+    maps: process.env.CAT_CAFE_PRUNE_MAPS === '1',
+  });
+}
 if (os.platform() === 'win32' && packages.includes('api')) {
   receipt.runtimePackages = await bundleRuntimePackages(out);
-  receipt.desktopApi = await bundleDesktopApi(path.join(out, 'api'));
+  receipt.desktopApi = await bundleDesktopApi(path.join(out, 'api'), { includeWindowsJobInterop: true });
   if (!receipt.desktopApi.agentHooks) throw new Error('Frozen API requires its dedicated installer hooks bundle');
   receipt.startupReadAhead = await profileDesktopStartup(source, out);
 }

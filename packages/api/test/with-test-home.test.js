@@ -10,7 +10,6 @@ import { terminateChild } from '../scripts/with-test-home.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const withTestHome = resolve(__dirname, '../scripts/with-test-home.mjs');
-const REDIS_URL_PROBE = 'process.env.REDIS_URL';
 
 function run(args) {
   return spawnSync(process.execPath, [withTestHome, ...args], {
@@ -131,7 +130,6 @@ test('with-test-home isolates installer writes from inherited account roots and 
       const { spawnSync } = require('node:child_process');
       const { readFileSync } = require('node:fs');
       const { join } = require('node:path');
-      process.env.CAT_CAFE_TEST_SANDBOX_ROOT = process.env.HOME;
       const result = spawnSync(process.execPath, [process.argv[1], 'client-auth', 'set',
         '--client', 'openai', '--mode', 'api_key', '--api-key', 'isolated-fixture'], { encoding: 'utf8' });
       if (result.status !== 0) throw new Error(result.stderr);
@@ -204,31 +202,6 @@ test('with-test-home strips runtime default cat override from outer shell', () =
   assert.equal(result.stdout.trim(), '');
 });
 
-/**
- * P2-9: the global config root is a persistence coordinate exactly like the
- * runtime/workspace roots the wrapper already strips. Leaving it inherited made
- * the same suite READ different accounts depending on whether it was launched
- * from a cat's shell or a clean one — the write guard can refuse a write, but
- * it cannot stop a test from reading the operator's real config.
- */
-test('with-test-home strips the inherited global config root from outer shell', () => {
-  const result = spawnSync(
-    process.execPath,
-    [withTestHome, 'node', '-p', 'process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT ?? ""'],
-    {
-      cwd: resolve(__dirname, '..'),
-      env: {
-        ...process.env,
-        CAT_CAFE_GLOBAL_CONFIG_ROOT: '/some/inherited/store/root',
-      },
-      encoding: 'utf8',
-    },
-  );
-
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), '');
-});
-
 test('with-test-home strips runtime API host binding from outer shell', () => {
   const result = spawnSync(process.execPath, [withTestHome, 'node', '-p', 'process.env.API_SERVER_HOST ?? ""'], {
     cwd: resolve(__dirname, '..'),
@@ -275,6 +248,25 @@ test('with-test-home strips the runtime Claude carrier from outer shell', () => 
   assert.equal(result.stdout.trim(), '');
 });
 
+test('with-test-home strips the inherited global config root from outer shell', () => {
+  const result = spawnSync(
+    process.execPath,
+    [withTestHome, 'node', '-p', 'process.env.CAT_CAFE_GLOBAL_CONFIG_ROOT ?? ""'],
+    {
+      cwd: resolve(__dirname, '..'),
+      env: {
+        ...process.env,
+        CAT_CAFE_GLOBAL_CONFIG_ROOT: '/some/inherited/store/root',
+      },
+      encoding: 'utf8',
+    },
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), '');
+});
+
+
 test('with-test-home does not pass the live DSH installation or composition into API children', () => {
   const result = spawnSync(
     process.execPath,
@@ -298,64 +290,6 @@ test('with-test-home does not pass the live DSH installation or composition into
   assert.deepEqual(JSON.parse(result.stdout), [null, null]);
 });
 
-/**
- * P1-13: the wrapper must own BOTH home coordinates.
- *
- * os.homedir() reads USERPROFILE on Windows and HOME everywhere else, so a
- * wrapper that exports only HOME isolates the platform it happens to run on and
- * leaves the other one pointing at the operator's real profile. The installer's
- * migrateAllLegacySources() calls homedir() directly and reads legacy
- * provider-profiles out of whatever comes back — so on Windows a wrapped test
- * run would consume the real profile as a migration source.
- *
- * The Windows resolution order cannot be executed here, but the property that
- * guarantees it — one owned directory, both names — is platform-independent and
- * asserted directly (R13 ruling 2).
- */
-test('with-test-home removes the launching managed-job identity before fixture commands run', () => {
-  const keys = [
-    'CAT_CAFE_MANAGED_JOB_ID',
-    'CAT_CAFE_MANAGED_JOB_LOG_PATH',
-    'CAT_CAFE_MANAGED_JOB_DESCRIPTOR',
-    'CAT_CAFE_MANAGED_RUNNER_COMMAND',
-    'CAT_CAFE_MANAGED_RUNNER_CWD',
-    'CAT_CAFE_GATE_ORIGIN_TASK_ID',
-  ];
-  const result = spawnSync(
-    process.execPath,
-    [
-      withTestHome,
-      process.execPath,
-      '-p',
-      `JSON.stringify(${JSON.stringify(keys)}.map(key => process.env[key] ?? null))`,
-    ],
-    {
-      cwd: resolve(__dirname, '..'),
-      env: { ...process.env, ...Object.fromEntries(keys.map((key) => [key, 'launcher-owned'])) },
-      encoding: 'utf8',
-    },
-  );
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(
-    JSON.parse(result.stdout),
-    keys.map(() => null),
-  );
-});
-
-test('with-test-home removes exported shell functions from the launching shell', () => {
-  const key = 'BASH_FUNC_compile_packages%%';
-  const result = spawnSync(
-    process.execPath,
-    [withTestHome, process.execPath, '-p', `process.env[${JSON.stringify(key)}] ?? ''`],
-    {
-      cwd: resolve(__dirname, '..'),
-      env: { ...process.env, [key]: '() { :; }' },
-      encoding: 'utf8',
-    },
-  );
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), '');
-});
 
 test('with-test-home points both home coordinates at the same wrapper-owned temp home', () => {
   const result = spawnSync(
@@ -373,6 +307,63 @@ test('with-test-home points both home coordinates at the same wrapper-owned temp
   assert.match(home, /cat-cafe-test-home-/, 'HOME must be the wrapper-owned temp dir');
   assert.equal(userProfile, home, 'a split pair means one of the two home coordinates is still the operator’s own');
   assert.notEqual(userProfile, '/outer/operator/profile');
+});
+
+
+test('with-test-home strips managed-command authority from test children', () => {
+  const result = spawnSync(
+    process.execPath,
+    [
+      withTestHome,
+      'node',
+      '-e',
+      `console.log(JSON.stringify({
+        managed: Object.keys(process.env).filter((key) => key.startsWith('CAT_CAFE_MANAGED_')).sort(),
+        marker: process.env.TEST_HOME_FIXTURE_MARKER,
+      }))`,
+    ],
+    {
+      cwd: resolve(__dirname, '..'),
+      env: {
+        ...process.env,
+        CAT_CAFE_MANAGED_JOB_ID: 'outer-gate',
+        CAT_CAFE_MANAGED_JOB_DESCRIPTOR: '/outer/descriptor.json',
+        CAT_CAFE_MANAGED_GATE_RECOVERY_PROTOCOL: '2',
+        TEST_HOME_FIXTURE_MARKER: 'preserved',
+      },
+      encoding: 'utf8',
+    },
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { managed: [], marker: 'preserved' });
+});
+
+test('with-test-home strips exported outer-shell functions from test children', () => {
+  const result = spawnSync(
+    process.execPath,
+    [
+      withTestHome,
+      'node',
+      '-e',
+      `console.log(JSON.stringify({
+        functions: Object.keys(process.env).filter((key) => key.startsWith('BASH_FUNC_')).sort(),
+        marker: process.env.TEST_HOME_FIXTURE_MARKER,
+      }))`,
+    ],
+    {
+      cwd: resolve(__dirname, '..'),
+      env: {
+        ...process.env,
+        'BASH_FUNC_compile_packages%%': '() {  echo inherited;\n}',
+        TEST_HOME_FIXTURE_MARKER: 'preserved',
+      },
+      encoding: 'utf8',
+    },
+  );
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { functions: [], marker: 'preserved' });
 });
 
 for (const field of ['CODEX_HOME', 'CODEX_SQLITE_HOME']) {
@@ -420,6 +411,7 @@ test('with-test-home allows the child fixture to select its own Codex roots', ()
 // protected endpoint, so an absent value selects that endpoint instead of
 // selecting nothing. These two cases are the boundary; without them it is
 // asserted only by a comment.
+const REDIS_URL_PROBE = 'process.env.REDIS_URL ?? ""';
 
 test('with-test-home pins REDIS_URL when the outer shell has none', () => {
   const outer = { ...process.env };
@@ -435,6 +427,7 @@ test('with-test-home pins REDIS_URL when the outer shell has none', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), 'redis://127.0.0.1:0');
 });
+
 test('with-test-home overrides an inherited REDIS_URL instead of trusting it', () => {
   const result = spawnSync(process.execPath, [withTestHome, 'node', '-p', REDIS_URL_PROBE], {
     cwd: resolve(__dirname, '..'),
@@ -566,3 +559,39 @@ test('terminateChild kills the direct child and its descendants', async () => {
   }
   assert.fail('grandchild process is still running');
 });
+
+for (const entrypoint of ['with-test-home.mjs', 'with-test-home.sh']) {
+  test(
+    `${entrypoint} isolates managed fixture admission and credentials while preserving cleanup ownership`,
+    { skip: entrypoint.endsWith('.sh') && process.platform === 'win32' },
+    () => {
+      const keys = [
+        'CAT_CAFE_MANAGED_JOB_ID',
+        'CAT_CAFE_MANAGED_GATE_RECOVERY_PROTOCOL',
+        'CAT_CAFE_MANAGED_GATE_RESUME_EPOCH',
+        'CAT_CAFE_GATE_EXECUTION_PARENT_JOB_ID',
+        'CAT_CAFE_FULL_GATE_RESOURCE_PERMIT_HELD',
+        'CAT_CAFE_FULL_GATE_RESOURCE_CLAIMS',
+        'ANTHROPIC_API_KEY',
+        'OPENAI_API_KEY',
+      ];
+      const script = resolve(__dirname, '../scripts', entrypoint);
+      const command = entrypoint.endsWith('.sh') ? 'bash' : process.execPath;
+      const probe = `
+      const assert = require('node:assert/strict');
+      for (const key of ${JSON.stringify(keys)}) assert.equal(process.env[key], undefined, key);
+      assert.equal(process.env.CAT_CAFE_GATE_JOB_TOKEN, 'fixture-cleanup-owner');
+    `;
+      const result = spawnSync(command, [script, process.execPath, '-e', probe], {
+        cwd: resolve(__dirname, '..'),
+        env: {
+          ...process.env,
+          ...Object.fromEntries(keys.map((key) => [key, 'outer-fixture-only'])),
+          CAT_CAFE_GATE_JOB_TOKEN: 'fixture-cleanup-owner',
+        },
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr);
+    },
+  );
+}

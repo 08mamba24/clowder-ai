@@ -71,6 +71,8 @@ export interface CatVariant {
   /** Canonical member access mode. Config reads default to `cli`. */
   readonly carrier?: CatCarrier;
   readonly defaultModel: string;
+  /** Host-owned ACP confirmation mode. Omitted retains automatic approval. */
+  readonly executionApproval?: 'auto' | 'ask_user';
   readonly mcpSupport: boolean;
   /**
    * Provenance for `mcpSupport`: true only when a human/Hub explicitly saved
@@ -79,6 +81,8 @@ export interface CatVariant {
    * the readonly memory MCP).
    */
   readonly mcpSupportExplicit?: boolean;
+  /** Member-only environment declarations. Account adapters retain final credential authority. */
+  readonly env?: Readonly<Record<string, string>>;
   readonly cli: CliConfig;
   /** F210 Phase G: optional isolated Antigravity CLI profile binding. */
   /** null explicitly clears a template profile in a runtime catalog overlay. */
@@ -142,6 +146,7 @@ export interface CatFeatures {
   readonly sessionStrategy?: {
     readonly strategy: 'handoff' | 'compress' | 'hybrid';
     readonly thresholds?: { readonly warn: number; readonly action: number };
+    /** generative is a historical digest read preference, never a generation switch. */
     readonly handoff?: { readonly preSealMemoryDump: boolean; readonly bootstrapDepth: 'extractive' | 'generative' };
     readonly hybrid?: { readonly maxCompressions: number };
     readonly compress?: { readonly maxCompressions?: number; readonly trackPostCompression: boolean };
@@ -205,6 +210,8 @@ export interface RosterEntry {
   readonly lead: boolean;
   /** Whether this cat is available (has quota). co-creator 40 美刀教训！ */
   readonly available: boolean;
+  /** Explicit one-hop replacement for implicit targets; never inherits roles or lead. */
+  readonly successor?: string;
   /** co-creator's evaluation of this cat */
   readonly evaluation: string;
 }
@@ -237,9 +244,13 @@ export type AccountProtocol = 'anthropic' | 'openai' | 'openai-responses' | 'goo
  * Maps an accountRef to its LLM endpoint metadata (no secrets).
  */
 export interface AccountConfig {
+  /** AGY official personal OAuth file store; model/permissions remain member-owned. */
+  readonly agy?: { readonly storage: 'cli_file'; readonly credentialHome: string };
   /** Official CLI inference token, private in CredentialEntry.accessToken; no identity claim. */
   readonly claude?: { readonly kind: 'long_lived_token' };
   readonly codex?: CodexManagedAccount;
+  /** F317: Vertex AI on one Google Cloud project; the host reads this machine's standard login at send time. */
+  readonly googleCloud?: { readonly credential: 'local_adc'; readonly projectId: string };
   readonly quota?: AccountQuotaObservation;
   readonly authType: 'oauth' | 'api_key';
   /** F171: Explicit client identity for API key accounts (e.g. 'anthropic', 'openai'). */
@@ -282,8 +293,10 @@ export interface CatCafeConfigV1 {
 export interface CoCreatorConfig {
   /** Primary display name (e.g. "You") */
   readonly name: string;
-  /** Optional familiar form of address, already present in the install template. */
+  /** Optional familiar form of address, prefilled as co-creator for new house installations. */
   readonly nickname?: string;
+  /** An explicit nickname choice, including clearing it; never inferred from an unrelated edit. */
+  readonly nicknameSource?: 'user';
   /** Alternative names cats may use (e.g. ["L.S.", "you"]) */
   readonly aliases: readonly string[];
   /** Line-start mention patterns for routing detection (e.g. ["@co-creator", "@co-creator"]) */

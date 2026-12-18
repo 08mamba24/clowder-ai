@@ -5,16 +5,16 @@ import {
   type RespondWithMediaVersion,
   respondWithMediaVersionSchema,
 } from '@cat-cafe/shared';
-import { MediaOwnerError } from '../../video-studio/content-owner/media-errors.js';
-import type { MediaReviewPrincipal } from '../../video-studio/content-owner/published-media-access.js';
-import type { PublishedMediaService } from '../../video-studio/content-owner/published-media-service.js';
-import { ContentOwnerConflictError, ContentOwnerIdempotencyError } from '../../video-studio/content-owner/service.js';
-import type { ContentSettlementReceiptV1 } from '../../video-studio/content-owner/types.js';
+import { MediaOwnerError } from '../../content-owner/media-errors.js';
+import type { MediaReviewPrincipal } from '../../content-owner/published-media-access.js';
+import type { PublishedMediaService } from '../../content-owner/published-media-service.js';
+import { ContentOwnerConflictError, ContentOwnerIdempotencyError } from '../../content-owner/service.js';
+import type { ContentSettlementReceiptV1 } from '../../content-owner/types.js';
 import { type AcceptedVersion, acceptedVersionSchema } from './accepted-version-response.js';
 import { ArtifactReviewError } from './errors.js';
 import { assertModificationResponseReference } from './modification-request-reference.js';
 import { appendRespondedVersion, assertVersionResponses } from './reducer.js';
-import type { ArtifactReviewStore, ReviewMutation, ReviewMutationResult } from './store.js';
+import type { ArtifactReviewStore, ReviewMutation, ReviewMutationResult } from './storage/store.js';
 
 type MediaOwner = Pick<
   PublishedMediaService,

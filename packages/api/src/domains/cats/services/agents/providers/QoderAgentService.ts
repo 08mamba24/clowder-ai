@@ -69,7 +69,10 @@ import type {
 } from '../../types.js';
 import { neutralizeAtTokensForFileExpansion } from './at-token-neutralization.js';
 import { type RawArchiveSink, sanitizeRawEvent } from './codex-audit-hooks.js';
-import { resolveProviderMcpConfigResolution } from './provider-mcp-config.js';
+import {
+  captureProviderMcpConfig,
+  materializeProviderMcpConfig,
+} from '../../../../../config/capabilities/agent-mcp/native-mcp-plan.js';
 import {
   checkQoderProtocolVersion,
   extractQoderUsage,
@@ -762,39 +765,33 @@ export type QoderFamilyMcpRuntime = {
  * deleted after the invocation; credentials never enter argv or a
  * workspace-visible path.
  */
-export async function createQoderFamilyMcpRuntime(input: {
-  mcpServerPath: string;
-  workingDirectory: string;
-  profileDir: string;
-  mcpSupport: boolean;
-  callbackEnv?: Record<string, string>;
-  accountEnv?: Record<string, string>;
-}): Promise<QoderFamilyMcpRuntime> {
-  const childEnv = buildChildEnv(
-    buildQoderEnvOverrides({
-      profileDir: input.profileDir,
-      ...(input.callbackEnv ? { callbackEnv: input.callbackEnv } : {}),
-      ...(input.accountEnv ? { accountEnv: input.accountEnv } : {}),
-    }),
-    { workingDirectory: input.workingDirectory },
-  );
-  // mcpSupport=false is the member's own MCP off switch, not a sandbox: the
-  // CLI still keeps its full built-in tool surface.
-  let servers: Record<string, Record<string, unknown>> = {};
-  let expectedFamilyServerNames: readonly string[] = [];
-  let familySource: QoderFamilyMcpRuntime['familySource'] = 'disabled';
-  if (input.mcpSupport) {
-    const resolution = await resolveProviderMcpConfigResolution({
-      callbackEnv: input.callbackEnv ?? {},
-      workingDirectory: input.workingDirectory,
-      mcpServerPath: input.mcpServerPath,
-      provider: 'qoder',
-      childEnv,
-    });
-    servers = resolution.servers;
-    expectedFamilyServerNames = resolution.familyServerNames;
-    familySource = resolution.source;
-  }
+  export async function createQoderFamilyMcpRuntime(input: {
+    mcpServerPath: string;
+    workingDirectory: string;
+    mcpSupport: boolean;
+    callbackEnv?: Record<string, string>;
+  }): Promise<QoderFamilyMcpRuntime> {
+    const callbackEnv = input.callbackEnv ?? {};
+    // mcpSupport=false is the member's own MCP off switch, not a sandbox: the
+    // CLI still keeps its full built-in tool surface.
+    let servers: Record<string, Record<string, unknown>> = {};
+    let expectedFamilyServerNames: readonly string[] = [];
+    let familySource: QoderFamilyMcpRuntime['familySource'] = 'disabled';
+    if (input.mcpSupport) {
+      // Fork-owned: upstream/next retired the one-shot provider-mcp-config
+      // resolver, so Qoder takes the family plan through the same
+      // capture/materialize split as the other native carriers.
+      const plan = await captureProviderMcpConfig({
+        callbackEnv,
+        workingDirectory: input.workingDirectory,
+        mcpServerPath: input.mcpServerPath,
+        provider: 'qoder',
+      });
+      const materialized = await materializeProviderMcpConfig(plan, { callbackEnv });
+      servers = materialized.servers;
+      expectedFamilyServerNames = plan.familyServerNames;
+      familySource = materialized.source;
+    }
   const dir = mkdtempSync(join(tmpdir(), 'cat-cafe-qoder-mcp-'));
   const mcpConfigPath = join(dir, 'mcp.json');
   try {
@@ -1185,14 +1182,12 @@ export class QoderAgentService implements AgentService {
           return;
         }
         try {
-          fullRuntime = await createQoderFamilyMcpRuntime({
-            mcpServerPath,
-            workingDirectory,
-            profileDir: this.config.profileDir,
-            mcpSupport: this.config.mcpSupport !== false,
-            ...(options?.callbackEnv ? { callbackEnv: options.callbackEnv } : {}),
-            ...(options?.accountEnv ? { accountEnv: options.accountEnv } : {}),
-          });
+            fullRuntime = await createQoderFamilyMcpRuntime({
+              mcpServerPath,
+              workingDirectory,
+              mcpSupport: this.config.mcpSupport !== false,
+              ...(options?.callbackEnv ? { callbackEnv: options.callbackEnv } : {}),
+            });
         } catch (err) {
           yield this.error(`qoder invoke rejected: family MCP config unavailable: ${String(err)}`);
           return;

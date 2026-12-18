@@ -255,13 +255,6 @@ export interface PingPongInput {
   count: number;
 }
 
-/** Active participant info for D12. */
-export interface ActiveParticipantInput {
-  catId: string;
-  label: string;
-  lastMessageAt: number;
-}
-
 /** SOP stage hint info for D14. */
 export interface SopStageInput {
   featureId: string;
@@ -297,13 +290,6 @@ export interface AssemblerInput {
   governanceDigest: string;
   mcpToolsSection: string;
 
-  // --- Pack blocks ---
-  packMasksBlock: string | null;
-  packWorkflowsBlock: string | null;
-  packGuardrailBlock: string | null;
-  packDefaultsBlock: string | null;
-  packWorldDriverSummary: string | null;
-
   // --- Routing context ---
   mode: RoutingMode;
   chainIndex: number | null;
@@ -320,8 +306,9 @@ export interface AssemblerInput {
   mentionRoutingItems: readonly string[];
   /** A private declaration/action discrepancy, distinct from unrouted mentions. */
   voidHoldFeedback?: boolean;
+  /** Last reply waited for the owner without a line-start mention, so it never reached his mailbox. */
+  ownerAskFeedback?: boolean;
   promptTags: readonly string[];
-  activeParticipants: readonly ActiveParticipantInput[];
   routingPolicyParts: string | null;
   sopStageHint: SopStageInput | null;
   voiceMode: boolean;
@@ -331,8 +318,7 @@ export interface AssemblerInput {
   guidePromptLines: string | null;
   conciergeLines: readonly string[] | null;
 
-  // --- World / Knowledge ---
-  worldContext: WorldContextInput | null;
+  // --- Knowledge ---
   alwaysOnDocsBlock: string | null;
 
   // --- Pre-loaded template content (for D8/D21 which use file loading) ---
@@ -341,17 +327,4 @@ export interface AssemblerInput {
 
   // --- Co-creator mention (for D21 template {{CC_MENTION}}) ---
   coCreatorFirstMention: string;
-}
-
-/** Flattened world context for D18 resolver. */
-export interface WorldContextInput {
-  worldName: string;
-  worldStatus: string;
-  constitutionLine: string;
-  sceneName: string;
-  sceneStatus: string;
-  charactersBlock: string;
-  canonBlock: string;
-  recentEventsBlock: string;
-  careHintLine: string;
 }

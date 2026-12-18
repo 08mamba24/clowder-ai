@@ -4,15 +4,16 @@ import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-
+import cookie from '@fastify/cookie';
 import Fastify from 'fastify';
+import { createProjectBootstrapProvider } from '../../dist/domains/plugin/host-surface/memory/project-index-provider.js';
 import { projectSetupRoute } from '../../dist/routes/projects-setup.js';
 
 const HEADERS = { 'x-cat-cafe-user': 'test-user', 'content-type': 'application/json' };
 
-function buildApp(catCafeRoot) {
+function buildApp(catCafeRoot, options = {}) {
   const app = Fastify();
-  app.register(projectSetupRoute, { catCafeRoot });
+  app.register(projectSetupRoute, { catCafeRoot, ...options });
   return app;
 }
 
@@ -34,6 +35,65 @@ describe('POST /api/projects/setup', () => {
     await app.close();
     await rm(testRoot, { recursive: true, force: true });
     await rm(fakeCatCafeRoot, { recursive: true, force: true });
+  });
+
+  it('routes setup indexing and progress through the plugin with the authenticated owner', async () => {
+    const calls = [];
+    const events = [];
+    const bootstrap = createProjectBootstrapProvider({
+      async attempt(command, caller) {
+        calls.push({ command, caller });
+        assert.equal(command.operation, 'index.project.bootstrap');
+        return {
+          status: 'returned',
+          value: {
+            status: 'ready',
+            docsIndexed: 1,
+            durationMs: 6,
+            summary: {
+              projectName: 'fixture',
+              techStack: [],
+              dirStructure: [],
+              coreModules: [],
+              docsList: [],
+              tierCoverage: {},
+              kindCoverage: {},
+            },
+            progress: [
+              { phase: 'summarizing', phaseIndex: 3, totalPhases: 4, docsProcessed: 1, docsTotal: 1, elapsedMs: 6 },
+            ],
+          },
+        };
+      },
+    });
+    const ownerApp = buildApp(fakeCatCafeRoot, {
+      memoryBootstrapService: bootstrap,
+      socketManager: { emitToUser: (...event) => events.push(event) },
+    });
+    try {
+      const response = await ownerApp.inject({
+        method: 'POST',
+        url: '/api/projects/setup',
+        headers: HEADERS,
+        payload: { projectPath: testRoot, mode: 'skip' },
+      });
+      assert.equal(response.statusCode, 200);
+      for (let attempt = 0; attempt < 30 && events.length < 2; attempt++)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].caller.userId, 'test-user');
+      assert.equal(calls[0].caller.ownerAuthProvenance, 'strict');
+      assert.equal(calls[0].command.input.projectPath, testRoot);
+      assert.deepEqual(
+        events.map(([owner, event]) => [owner, event]),
+        [
+          ['test-user', 'index:progress'],
+          ['test-user', 'index:complete'],
+        ],
+      );
+    } finally {
+      await ownerApp.close();
+    }
   });
 
   it('mode=skip is a zero-write acknowledgement', async () => {
@@ -188,6 +248,81 @@ describe('POST /api/projects/setup', () => {
     assert.equal(res.statusCode, 400);
     assert.match(JSON.parse(res.payload).error, /external project/i);
     assert.deepEqual(await readdir(internalPackage), [], 'rejected self-bootstrap must leave the directory untouched');
+  });
+
+  it('rejects remote/proxy unpaired session cookies but accepts a local session', async () => {
+    const { sessionAuthPlugin, sessionRoute } = await import('../../dist/infrastructure/session-auth.js');
+    const bootstrapCalls = [];
+    const service = {
+      bootstrap: async (_projectPath, options) => {
+        bootstrapCalls.push(options);
+        return { status: 'ready' };
+      },
+    };
+    const sessionApp = Fastify();
+    await sessionApp.register(cookie);
+    await sessionApp.register(sessionAuthPlugin);
+    await sessionApp.register(sessionRoute);
+    await sessionApp.register(projectSetupRoute, {
+      catCafeRoot: fakeCatCafeRoot,
+      memoryBootstrapService: service,
+      socketManager: { emitToUser: () => {} },
+    });
+    await sessionApp.ready();
+    try {
+      const remoteSession = await sessionApp.inject({
+        method: 'GET',
+        url: '/api/session',
+        remoteAddress: '192.0.2.10',
+      });
+      const remoteCookie = remoteSession.headers['set-cookie']?.split(';')[0];
+      assert.ok(remoteCookie, 'remote session route mints a cookie');
+      for (const extraHeaders of [{}, { 'x-forwarded-for': '192.0.2.10' }]) {
+        const res = await sessionApp.inject({
+          method: 'POST',
+          url: '/api/projects/setup',
+          remoteAddress: '192.0.2.10',
+          headers: { cookie: remoteCookie, 'content-type': 'application/json', ...extraHeaders },
+          payload: { projectPath: testRoot, mode: 'skip' },
+        });
+        assert.equal(res.statusCode, 401, JSON.stringify(extraHeaders));
+      }
+      assert.equal(bootstrapCalls.length, 0);
+
+      const localSession = await sessionApp.inject({ method: 'GET', url: '/api/session' });
+      const localCookie = localSession.headers['set-cookie']?.split(';')[0];
+      assert.ok(localCookie, 'local session route mints a cookie');
+      const localSetup = await sessionApp.inject({
+        method: 'POST',
+        url: '/api/projects/setup',
+        headers: { cookie: localCookie, 'content-type': 'application/json' },
+        payload: { projectPath: testRoot, mode: 'skip' },
+      });
+      assert.equal(localSetup.statusCode, 200);
+      for (let i = 0; i < 30 && bootstrapCalls.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(bootstrapCalls.length, 1);
+      assert.equal(bootstrapCalls[0].ownerUserId, 'default-user');
+    } finally {
+      await sessionApp.close();
+    }
+  });
+
+  it('rejects remote and proxy-forwarded setup before any owner binding', async () => {
+    for (const request of [
+      { remoteAddress: '192.0.2.10' },
+      { headers: { ...HEADERS, 'x-forwarded-for': '192.0.2.10' } },
+    ]) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/projects/setup',
+        headers: HEADERS,
+        ...request,
+        payload: { projectPath: testRoot, mode: 'skip' },
+      });
+      assert.equal(res.statusCode, 401, JSON.stringify(request));
+    }
   });
 
   it('rejects requests without identity header', async () => {

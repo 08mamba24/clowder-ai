@@ -3,6 +3,7 @@ import {
   type RecallMatchRank,
   type RecallMatchType,
   type RecallPreviewItem,
+  stripAppendedRecallMetaBlock,
 } from '@cat-cafe/shared';
 import type { RecallEvent, RecallResultItem } from './recall-types';
 
@@ -129,6 +130,32 @@ export function findPendingSearchIndex(
   return pendingSearches.findIndex((recall) => recall.query === UNKNOWN_QUERY);
 }
 
+function structuredRecallResults(text: string): RecallResultItem[] | undefined {
+  const normalized = text.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/i, '$1');
+  if (!/^[[{]/.test(normalized)) return;
+  let value: unknown;
+  try {
+    value = JSON.parse(normalized);
+  } catch {
+    return;
+  }
+  if (value && typeof value === 'object' && 'structuredContent' in value) value = value.structuredContent;
+  if (value && typeof value === 'object' && 'results' in value) value = value.results;
+  if (!Array.isArray(value)) return;
+  const results = value.flatMap((item: unknown) => {
+    if (!item || typeof item !== 'object' || !('title' in item) || typeof item.title !== 'string' || !item.title.trim())
+      return [];
+    return [
+      {
+        title: item.title,
+        ...('snippet' in item && typeof item.snippet === 'string' ? { snippet: item.snippet } : {}),
+        ...('anchor' in item && typeof item.anchor === 'string' ? { anchor: item.anchor } : {}),
+      },
+    ];
+  });
+  return results.length === value.length ? results : undefined;
+}
+
 export function applyResultToRecall(recall: RecallEvent, text: string, resultQuery?: ResultQueryMatch): void {
   if (recall.query === UNKNOWN_QUERY && resultQuery?.kind === 'exact') {
     recall.query = resultQuery.query;
@@ -152,8 +179,16 @@ export function applyResultToRecall(recall: RecallEvent, text: string, resultQue
   ) {
     recall.resultCount = 0;
   }
-  const textResults = parseTextResults(text);
-  recall.results = textResults.length > 0 ? textResults : recallPreviewItemsToResults(meta?.previewItems);
+  const resultText = stripAppendedRecallMetaBlock(text);
+  const textResults = parseTextResults(resultText);
+  const structured = !textResults.length && structuredRecallResults(resultText);
+  recall.results = textResults.length ? textResults : structured || recallPreviewItemsToResults(meta?.previewItems);
+  if (structured && (recall.resultStatus == null || recall.resultStatus === 'parser_miss')) {
+    recall.resultCount ??= structured.length;
+    recall.resultStatus = recall.resultCount ? 'counted' : 'no_results';
+  }
+  if (recall.resultStatus === 'parser_miss' && !recall.results.length)
+    recall.unparsedResultExcerpt = resultText.trim().slice(0, 240);
   if (!recall.resultStatus) {
     recall.resultStatus =
       recall.resultCount === 0 ? 'no_results' : recall.resultCount != null ? 'counted' : 'legacy_unknown';
@@ -168,6 +203,8 @@ function recallPreviewItemsToResults(items: RecallPreviewItem[] | undefined): Re
       {
         title: item.title,
         ...(item.matchRank ? { matchRank: item.matchRank } : {}),
+        ...(item.rank != null ? { rank: item.rank } : {}),
+        ...(item.relevance ? { relevance: item.relevance } : {}),
         ...(item.matchType ? { matchType: item.matchType } : {}),
         ...(item.authority ? { authority: item.authority } : {}),
         ...(item.updatedAt ? { updatedAt: item.updatedAt } : {}),
@@ -191,16 +228,27 @@ export function parseTextResults(text: string): RecallResultItem[] {
   const lines = text.split('\n');
 
   for (let i = 0; i < lines.length; i++) {
+    const ranked = lines[i].match(
+      /^\[rank:(\d+|high|mid|low) · relevance:(exact_anchor|exact_title|phrase|unknown) · authority:([^\]]+?) · updated:([^\]]+?)\]\s+(.+)$/,
+    );
     const current = lines[i].match(/^\[match:(high|mid|low) · authority:([^\]]+?) · updated:([^\]]+?)\]\s+(.+)$/);
     const coverage = lines[i].match(/^\[matchType:(direct|alias|source-thread|convention)\]\s+(.+)$/);
     const legacyRank = lines[i].match(/^\[(high|mid|low)\]\s+(.+)$/);
     const legacyCoverage = lines[i].match(/^\[(direct|alias|source-thread|convention)\]\s+(.+)$/);
-    if (!current && !coverage && !legacyRank && !legacyCoverage) continue;
+    if (!ranked && !current && !coverage && !legacyRank && !legacyCoverage) continue;
 
     const item: RecallResultItem = {
+      ...(ranked
+        ? {
+            relevance: { state: ranked[2] },
+            authority: ranked[3],
+            updatedAt: ranked[4],
+            ...(/^\d+$/.test(ranked[1]) ? { rank: Number(ranked[1]) } : { matchRank: ranked[1] as RecallMatchRank }),
+          }
+        : {}),
       ...(current || legacyRank ? { matchRank: (current?.[1] ?? legacyRank?.[1]) as RecallMatchRank } : {}),
       ...(coverage || legacyCoverage ? { matchType: (coverage?.[1] ?? legacyCoverage?.[1]) as RecallMatchType } : {}),
-      title: current?.[4] ?? coverage?.[2] ?? legacyRank?.[2] ?? legacyCoverage?.[2] ?? '',
+      title: ranked?.[5] ?? current?.[4] ?? coverage?.[2] ?? legacyRank?.[2] ?? legacyCoverage?.[2] ?? '',
       ...(current ? { authority: current[2], updatedAt: current[3] } : {}),
     };
 

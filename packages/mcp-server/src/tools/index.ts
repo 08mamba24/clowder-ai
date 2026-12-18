@@ -28,11 +28,8 @@ export {
 } from './auto-dream-tools.js';
 export {
   callbackEvidenceSearchInputSchema,
-  callbackMemoryTools,
   callbackReflectInputSchema,
-  callbackRetainMemoryInputSchema,
   handleCallbackReflect,
-  handleCallbackRetainMemory,
   handleCallbackSearchEvidence,
 } from './callback-memory-tools.js';
 export {
@@ -73,37 +70,6 @@ export {
   updateTaskInputSchema,
 } from './callback-tools.js';
 export {
-  advanceEvolutionProgramChangeInputSchema,
-  capabilityEvolutionChangeTools,
-  handleAdvanceEvolutionProgramChange,
-} from './capability-evolution-change-tools.js';
-export {
-  beginEvolutionPreparationInputSchema,
-  capabilityEvolutionPreparationTools,
-  handleBeginEvolutionPreparationWork,
-  handleSubmitEvolutionPreparation,
-  submitEvolutionPreparationCommandSchema,
-  submitEvolutionPreparationInputSchema,
-} from './capability-evolution-preparation-tools.js';
-export {
-  capabilityEvolutionRoundTools,
-  constituteEvolutionProgramInputSchema,
-  handleConstituteEvolutionProgram,
-  handleOpenEvolutionRound,
-  handleRecordEvolutionEvaluation,
-  openEvolutionRoundInputSchema,
-  recordEvolutionEvaluationInputSchema,
-} from './capability-evolution-round-tools.js';
-export {
-  capabilityEvolutionTools,
-  getEvolutionProgramInputSchema,
-  handleGetEvolutionProgram,
-  handleStartEvolutionProgram,
-  handleUpdateEvolutionProgram,
-  startEvolutionProgramInputSchema,
-  updateEvolutionProgramInputSchema,
-} from './capability-evolution-tools.js';
-export {
   contentEditorTools,
   editOfficeDocumentInputSchema,
   handleEditOfficeDocument,
@@ -118,26 +84,10 @@ export {
 } from './development-return-tools.js';
 export { developmentWorkInputSchema, developmentWorkTools, handleDevelopmentWork } from './development-work-tools.js';
 export {
-  distillationTools,
-  handleMarkGeneralizable,
-  handleNominateForGlobal,
-  handleReviewDistillation,
-  markGeneralizableInputSchema,
-  nominateForGlobalInputSchema,
-  reviewDistillationInputSchema,
-} from './distillation-tools.js';
-export {
   entrustedWorkReadTools,
   handleReadEntrustedWork,
   readEntrustedWorkInputSchema,
 } from './entrusted-work-read-tools.js';
-export {
-  evalLifecycleTools,
-  handleProposeEvalRepair,
-  handleRecordEvalLifecycle,
-  proposeEvalRepairInputSchema,
-  recordEvalLifecycleInputSchema,
-} from './eval-lifecycle-tools.js';
 export {
   backfillEventsInputSchema,
   eventMemoryTools,
@@ -169,18 +119,6 @@ export {
   readFileSliceInputSchema,
 } from './file-tools.js';
 export {
-  createFinanceQueryHandler,
-  financeQueryInputSchema,
-  financeTools,
-  handleFinanceQuery,
-} from './finance-tools.js';
-export {
-  graphResolveInputSchema,
-  graphTools,
-  handleGraphResolve,
-} from './graph-tools.js';
-export { handleGetHarnessHistory, handlePublishHarnessHistory, harnessHistoryTools } from './harness-history-tools.js';
-export {
   capabilitiesSnapshotInputSchema,
   handleCapabilitiesSnapshot,
   handleHomeStateSelf,
@@ -195,20 +133,13 @@ export {
   workspaceNavigateInputSchema,
 } from './hub-action-tools.js';
 export {
-  handleLibraryArchive,
-  handleLibraryCreate,
-  handleLibraryDryRun,
   handleLibraryList,
   handleLibraryRebuild,
-  handleLibraryVerify,
-  libraryArchiveInputSchema,
-  libraryCreateInputSchema,
-  libraryDryRunInputSchema,
   libraryLifecycleTools,
   libraryListInputSchema,
   libraryRebuildInputSchema,
-  libraryVerifyInputSchema,
 } from './library-lifecycle-tools.js';
+export { handleLibraryVerify, libraryVerifyInputSchema } from './library-verification-tool.js';
 export {
   handleLimbInvokeTool,
   handleLimbListAvailable,
@@ -219,22 +150,15 @@ export {
   limbTools,
 } from './limb-tools.js';
 export {
+  handleListMemoryMatters,
+  handleReadMemoryMatter,
+} from './matter-memory-tools.js';
+export {
   createMemoryCueTools,
   drillMemoryCueInputSchema,
+  prepareMemoryContextInputSchema,
   recordMemoryCueOutcomeInputSchema,
 } from './memory-cue-tools.js';
-export {
-  handleListPawFeelInbox,
-  handleTriagePawFeel,
-  listPawFeelInboxInputSchema,
-  pawFeelDispositionTools,
-  triagePawFeelInputSchema,
-} from './paw-feel-disposition-tools.js';
-export {
-  handleScanPawFeelInbox,
-  pawFeelInboxAuditScanTools,
-  scanPawFeelInboxInputSchema,
-} from './paw-feel-inbox-audit-scan-tool.js';
 export {
   handleRunPerspective,
   perspectiveTools,
@@ -266,8 +190,6 @@ export {
   buildProviderFromEnv,
   createProtocolTools,
 } from './protocol-tools.js';
-// F192 Phase H AC-H4: cat_cafe_publish_verdict tool
-export { handlePublishVerdict, publishVerdictInputSchema, publishVerdictTools } from './publish-verdict-tool.js';
 export {
   handleRealtimeCompanionStart,
   handleRealtimeCompanionStatus,
@@ -278,11 +200,6 @@ export {
   realtimeCompanionTools,
 } from './realtime-companion-tools.js';
 export { recallMetricsTools } from './recall-metrics-tool.js';
-export {
-  handleListRecent,
-  listRecentInputSchema,
-  recentTools,
-} from './recent-tools.js';
 // F193 Phase D AC-D1: reflect-tools removed (deprecated)
 export {
   handleGetRichBlockRules,
@@ -340,23 +257,24 @@ export {
   signalsTools,
 } from './signals-tools.js';
 export {
-  bindRequestReviewConsumptionInputSchema,
   createSkillConsumptionTools,
-  dismissRequestReviewConsumptionInputSchema,
   dismissSkillConsumptionInputSchema,
-  handleBindRequestReviewConsumption,
-  handleDismissRequestReviewConsumption,
   handleDismissSkillConsumption,
   handleOpenWithWorkspaceNavigator,
-  handlePrepareRequestReviewConsumption,
   handlePrepareSkillConsumption,
-  handleRecordRequestReviewConsumption,
-  handleRecordRequestReviewOwnerFact,
   openWithWorkspaceNavigatorInputSchema,
-  prepareRequestReviewConsumptionInputSchema,
   prepareSkillConsumptionInputSchema,
-  recordRequestReviewConsumptionInputSchema,
-  recordRequestReviewOwnerFactInputSchema,
   skillConsumptionTools,
 } from './skill-consumption-tools.js';
+export {
+  bringToDeskInputShape,
+  handleBringToDesk,
+  handleOfferSuggestion,
+  handlePostActionReceipt,
+  handleSuggestionFacts,
+  offerSuggestionInputSchema,
+  postActionReceiptInputSchema,
+  suggestionFactsInputSchema,
+  suggestionTools,
+} from './suggestion-tools.js';
 export { workTools } from './work-tools.js';

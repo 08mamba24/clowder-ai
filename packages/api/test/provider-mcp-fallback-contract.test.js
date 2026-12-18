@@ -10,12 +10,14 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { CAT_CAFE_SPLIT_ENTRYPOINTS } from '@cat-cafe/mcp-server/dist/mcp-launch-contract.js';
-import { resolveProviderMcpConfigResolution } from '../dist/domains/cats/services/agents/providers/provider-mcp-config.js';
+import { resolveManagedMcpEntrypoint } from '../dist/config/capabilities/managed-mcp-config.js';
+import { captureProviderMcpConfig } from '../dist/config/capabilities/agent-mcp/native-mcp-plan.js';
 
 const AMBIENT_KEYS = [
   'CAT_CAFE_CONFIG_ROOT',
@@ -24,26 +26,19 @@ const AMBIENT_KEYS = [
   'CAT_CAFE_DEPLOYMENT_ID',
 ];
 
-test('fallback reports the shared expected family set while only existing entrypoints materialize', async () => {
+test('fallback reports the shared expected family set while only existing entrypoints materialize', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'provider-mcp-fallback-'));
-  const binary = join(root, 'binary');
-  const dist = join(binary, 'packages', 'mcp-server', 'dist');
-  const workspace = join(root, 'workspace');
-  mkdirSync(dist, { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  // The isolated standalone Astra 6.3 tested: no explicit configuration root,
-  // no project/global capabilities.json, and the dist is missing collab.js.
-  for (const [name, entrypoint] of CAT_CAFE_SPLIT_ENTRYPOINTS) {
-    if (name === 'cat-cafe-collab') continue;
-    writeFileSync(join(dist, entrypoint), '// not executed\n');
-  }
+  const missing = resolveManagedMcpEntrypoint('collab.js');
+  const exists = fs.existsSync;
+  const missingEntrypoint = t.mock.method(fs, 'existsSync', (path) => path !== missing && exists(path));
+  syncBuiltinESMExports();
   const saved = Object.fromEntries(AMBIENT_KEYS.map((key) => [key, process.env[key]]));
   for (const key of AMBIENT_KEYS) delete process.env[key];
   try {
-    const result = await resolveProviderMcpConfigResolution({
+    const result = await captureProviderMcpConfig({
       callbackEnv: { CAT_CAFE_CAT_ID: 'qoder' },
-      workingDirectory: workspace,
-      mcpServerPath: join(dist, 'memory.js'),
+      workingDirectory: root,
+      mcpServerPath: join(root, 'packages/mcp-server/dist/memory.js'),
     });
     assert.equal(result.source, 'fallback');
     assert.deepEqual(
@@ -59,6 +54,8 @@ test('fallback reports the shared expected family set while only existing entryp
       'the caller can still see exactly what is missing',
     );
   } finally {
+    missingEntrypoint.mock.restore();
+    syncBuiltinESMExports();
     for (const key of AMBIENT_KEYS) {
       const value = saved[key];
       if (value === undefined) delete process.env[key];

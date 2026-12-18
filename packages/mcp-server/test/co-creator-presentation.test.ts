@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createCollabServer } from '../src/collab.js';
+import { createMemoryServer } from '../src/memory.js';
 
 function withoutDescriptions(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutDescriptions);
@@ -17,7 +18,13 @@ function withoutDescriptions(value: unknown): unknown {
 
 for (const principal of ['invocation', 'agent-key'] as const) {
   test(`${principal}: tools/list reads the current coCreator and refreshes in one persistent session`, async (t) => {
-    let coCreator = { name: 'Mina', nickname: 'Captain', aliases: [], mentionPatterns: ['@m.(a+b)'] };
+    let coCreator: {
+      name: string;
+      nickname: string;
+      nicknameSource?: 'user';
+      aliases: string[];
+      mentionPatterns: string[];
+    } = { name: 'Mina', nickname: 'Captain', aliases: [], mentionPatterns: ['@m.(a+b)'] };
     let reads = 0;
     let unavailable = false;
     const api = createHttpServer((request, response) => {
@@ -72,7 +79,7 @@ for (const principal of ['invocation', 'agent-key'] as const) {
           text:
             'Error: waitSourceRef is REQUIRED when using wakeAfterMs. ' +
             'Declare what external condition justifies the timer — e.g. ' +
-            '{ kind: "github_issue", value: "#123", expectedSignal: "CI pass", slaUntilMs: 3600000 }. ' +
+            '{ kind: "github_issue", value: "#123", expectedSignal: "CI pass", slaUntilMs: Date.now() + 3600000 }. ' +
             `If you are waiting for a person to respond, use ${mention} or @句柄 instead of hold_ball.`,
         },
       ]);
@@ -82,10 +89,15 @@ for (const principal of ['invocation', 'agent-key'] as const) {
       await Promise.all([server.connect(st), client.connect(ct)]);
       await assertHoldGuard('@m.(a+b)'); // A call must work before the host first lists tools.
       const first = (await client.listTools()).tools;
-      const taste = first.find((tool) => tool.name === 'cat_cafe_propose_taste');
-      assert.ok(taste);
-      assert.match(taste.description ?? '', /what Mina prefers/);
-      assert.match(JSON.stringify(taste.inputSchema), /Mina/);
+      const memoryClient = new Client({ name: 'identity-consumer-memory', version: '1' });
+      const [memoryClientTransport, memoryServerTransport] = InMemoryTransport.createLinkedPair();
+      const memoryServer = createMemoryServer();
+      await Promise.all([memoryServer.connect(memoryServerTransport), memoryClient.connect(memoryClientTransport)]);
+      const rememberSchema = async () =>
+        JSON.stringify(
+          (await memoryClient.listTools()).tools.find((tool) => tool.name === 'cat_cafe_remember')?.inputSchema ?? {},
+        );
+      assert.match(await rememberSchema(), /what Mina prefers/);
       const hold = first.find((tool) => tool.name === 'cat_cafe_hold_ball');
       assert.ok(hold);
       assert.ok(hold.description?.includes('@m.(a+b)'));
@@ -98,6 +110,13 @@ for (const principal of ['invocation', 'agent-key'] as const) {
       unavailable = true;
       assert.deepEqual((await client.listTools()).tools, first, 'an outage retains the last resolved display');
       unavailable = false;
+      coCreator = { name: 'Mina', nickname: '大当家', aliases: [], mentionPatterns: ['@mina'] };
+      const legacyHold = (await client.listTools()).tools.find((tool) => tool.name === 'cat_cafe_hold_ball');
+      assert.ok(legacyHold?.description?.includes('co-creator'));
+      assert.ok(!legacyHold?.description?.includes('大当家'));
+      coCreator.nicknameSource = 'user';
+      const chosenHold = (await client.listTools()).tools.find((tool) => tool.name === 'cat_cafe_hold_ball');
+      assert.ok(chosenHold?.description?.includes('大当家'));
       coCreator = { name: 'Nora', nickname: 'Owner', aliases: [], mentionPatterns: ['@nora'] };
       await assertHoldGuard('@nora'); // A call must also refresh without requiring a relist.
       const second = (await client.listTools()).tools;
@@ -106,10 +125,9 @@ for (const principal of ['invocation', 'agent-key'] as const) {
         withoutDescriptions(first),
         'configuration changes no validation or policy fields',
       );
-      assert.match(
-        second.find((tool) => tool.name === 'cat_cafe_propose_taste')?.description ?? '',
-        /what Nora prefers/,
-      );
+      assert.match(await rememberSchema(), /what Nora prefers/);
+      await memoryClient.close();
+      await memoryServer.close();
       assert.doesNotMatch(JSON.stringify(second), /Mina|Captain|@m\.\(a\+b\)/);
       assert.ok(reads >= 3, 'each tools/list reads the API-owned current configuration');
       coCreator.mentionPatterns = [`@${'x'.repeat(5_000)}`];

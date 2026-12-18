@@ -1,10 +1,11 @@
+import '../helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
+import { tmpdir } from 'node:os';
 import { mock, test } from 'node:test';
+import { AcpProtocolError } from '../../dist/domains/cats/services/agents/providers/acp/AcpClient.js';
+import { scriptedAcpMember } from '../helpers/configured-acp-member.js';
 import { appendTestLifecycleResponseSource } from '../helpers/message-from-fixtures.js';
 import { routingJourneyDeps } from '../helpers/routing-journey-deps.js';
-
-const { AcpAgentService } = await import('../../dist/domains/cats/services/agents/providers/acp/AcpAgentService.js');
-const { AcpProtocolError } = await import('../../dist/domains/cats/services/agents/providers/acp/AcpClient.js');
 
 function fixture({
   events = [],
@@ -17,45 +18,37 @@ function fixture({
   let now = 1_000_000;
   const clock = mock.method(Date, 'now', () => now);
   const prompts = [];
-  const client = {
-    recentCapacitySignal: null,
-    async newSession() {
-      return { sessionId: 'fresh' };
-    },
-    async loadSession(sessionId) {
-      return { sessionId };
-    },
-    async setSessionConfigOption() {},
-    cancelSession() {},
-    async *promptStream(sessionId) {
-      prompts.push(sessionId);
-      for (const update of sessionId === 'fresh' ? freshEvents : events) yield { sessionId, update };
-      now += elapsedMs;
-      onEnd?.(sessionId);
-      if (failure) throw failure;
-      return typeof stopReason === 'function' ? stopReason(sessionId) : stopReason;
-    },
-    onCapacity() {},
-    offCapacity() {},
-    clearRecentCapacitySignal() {},
-  };
-  const service = new AcpAgentService({
-    catId: 'kimi',
-    providerName: 'kimi',
-    modelName: 'kimi-acp',
-    projectRoot: '/tmp',
-    poolKey: { projectPath: '/tmp', providerProfile: 'empty-response-test' },
-    pool: {
-      async acquire() {
-        return { client, release() {} };
+  const service = scriptedAcpMember({
+    config: { id: 'kimi', clientId: 'kimi', defaultModel: 'fixture', mcpSupport: false },
+    projectRoot: tmpdir(),
+    client: {
+      async newSession() {
+        return { sessionId: 'fresh' };
       },
-      rememberSession() {},
+      async loadSession(sessionId) {
+        return { sessionId };
+      },
+      cancelSession() {},
+      async *promptStream(sessionId) {
+        prompts.push(sessionId);
+        for (const update of sessionId === 'fresh' ? freshEvents : events) yield { sessionId, update };
+        now += elapsedMs;
+        await onEnd?.(sessionId);
+        if (failure) throw failure;
+        return typeof stopReason === 'function' ? stopReason(sessionId) : stopReason;
+      },
     },
   });
-  return { service, prompts, cleanup: () => clock.mock.restore() };
+  return {
+    service,
+    prompts,
+    async cleanup() {
+      clock.mock.restore();
+      await service.stop();
+    },
+  };
 }
-
-// Kimi maps non-auth provider failures to end_turn without exposing the cause.
+// Some ACP clients wrap provider failures as end_turn without exposing a cause.
 // Exercise the real adapter; advance a fake clock instead of waiting eight seconds.
 test('slow resumed ACP end_turn without output is a failure, never silent success', async () => {
   const f = fixture();
@@ -68,7 +61,7 @@ test('slow resumed ACP end_turn without output is a failure, never silent succes
     assert.deepEqual(f.prompts, ['resumed'], 'slow empty turns must not be replayed');
     assert.equal(messages.at(-1).type, 'done');
   } finally {
-    f.cleanup();
+    await f.cleanup();
   }
 });
 
@@ -79,7 +72,7 @@ test('usage-only ACP updates do not establish a successful reply', async () => {
     assert.equal(messages.find((message) => message.type === 'error')?.errorCode, 'empty_response');
     assert.deepEqual(f.prompts, ['fresh']);
   } finally {
-    f.cleanup();
+    await f.cleanup();
   }
 });
 
@@ -99,7 +92,7 @@ test('an empty fresh-session retry also fails, while a successful retry stays su
       if (freshEvents.length === 0)
         assert.equal(messages.find((message) => message.type === 'error').errorCode, 'empty_response');
     } finally {
-      f.cleanup();
+      await f.cleanup();
     }
   }
 });
@@ -116,7 +109,7 @@ test('explicit non-success ACP stop reasons are failures even after partial outp
       assert.match(messages.find((message) => message.type === 'error')?.error, new RegExp(stopReason));
       assert.deepEqual(f.prompts, ['fresh'], 'terminal failures must not be replayed');
     } finally {
-      f.cleanup();
+      await f.cleanup();
     }
   }
 });
@@ -136,7 +129,7 @@ test('a tool-only reply is valid output and an explicit upstream error retains i
         assert.ok(messages.some((message) => message.type === 'tool_use'));
       }
     } finally {
-      f.cleanup();
+      await f.cleanup();
     }
   }
 });
@@ -166,7 +159,7 @@ test('a user cancel is never reported as an empty or failed turn', async () => {
       assert.equal(messages.at(-1).type, 'done', name);
       assert.equal(messages.find((message) => message.type === 'text')?.content, text, name);
     } finally {
-      f.cleanup();
+      await f.cleanup();
     }
   }
 });
@@ -183,7 +176,7 @@ test('empty ACP output persists a failed response and its explanation through bo
       deps.messageStore = new MessageStore();
       let responseId;
       const persistenceContext = { failed: false, errors: [] };
-      await Array.fromAsync(
+      const messages = await Array.fromAsync(
         route(deps, ['kimi'], 'hello', 'user1', 'thread1', {
           persistenceContext,
           onLifecycleInvocationStarted: async (input) => {
@@ -201,12 +194,13 @@ test('empty ACP output persists a failed response and its explanation through bo
       );
       assert.deepEqual(persistenceContext.errors, []);
       const persisted = await deps.messageStore.getById(responseId);
+      assert.ok(persisted, JSON.stringify({ responseId, messages }));
       assert.equal(persisted.lifecycle.status, 'failed');
       assert.match(persisted.content, /未返回.*回复.*工具调用/);
       assert.match(persisted.content, /未提供.*原因/);
       assert.equal(persisted.from.catId, 'kimi');
     } finally {
-      f.cleanup();
+      await f.cleanup();
     }
   }
 });

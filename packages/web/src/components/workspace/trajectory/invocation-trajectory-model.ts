@@ -1,3 +1,4 @@
+import type { InvocationPromptInputProjection, InvocationTrajectorySummary } from '@cat-cafe/shared';
 import {
   isProviderSemanticEvent,
   type OutputMessageChannel,
@@ -8,7 +9,7 @@ import { appendNativeMessage, type NativeMessageCursor } from './invocation-nati
 import { toolChannel, toolResultStatus, toolSource } from './invocation-tool-values';
 import { boundTimelineRows } from './invocation-trajectory-bounds';
 
-export { rankInvocationSummariesForRecall, reconcileInvocationSummary } from './invocation-trajectory-summary';
+export { reconcileInvocationSummary } from './invocation-trajectory-summary';
 
 export interface RawTranscriptEvent {
   v: number;
@@ -343,4 +344,12 @@ export function buildInvocationTimelineRows(
     totalEffectiveRows: state.rows.length,
     hiddenRowCount,
   };
+}
+
+export interface InvocationDetailResponse {
+  invocationId: string;
+  events: RawTranscriptEvent[];
+  total: number;
+  summary?: InvocationTrajectorySummary;
+  promptInput?: InvocationPromptInputProjection;
 }

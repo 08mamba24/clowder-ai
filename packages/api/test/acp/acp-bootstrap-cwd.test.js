@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
-import { WindowsAcpBootstrapError } from '../../dist/domains/cats/services/agents/providers/acp/bootstrap/acp-bootstrap-windows-error.js';
+import { WindowsAcpBootstrapError } from '../../dist/config/acp-bootstrap/acp-bootstrap-windows-error.js';
 
 const {
   isPathWithinRoot,
@@ -21,7 +21,7 @@ const {
   resolveAcpBootstrapCommand,
   resolveAcpBootstrapCwd,
   resolveAcpBootstrapRoot,
-} = await import('../../dist/domains/cats/services/agents/providers/acp/acp-bootstrap-cwd.js');
+} = await import('../../dist/config/acp-bootstrap/acp-bootstrap-cwd.js');
 
 describe('acp bootstrap cwd', () => {
   const createdDirs = new Set();
@@ -294,36 +294,28 @@ describe('acp bootstrap cwd', () => {
   it('REGRESSION: ACP registry sync detects config from the active project root', () => {
     const indexSource = readFileSync(new URL('../../src/index.ts', import.meta.url), 'utf-8');
 
-    assert.ok(
-      indexSource.includes('resolveActiveProjectRoot'),
-      'REGRESSION: index.ts must be able to resolve the active runtime project root during registry sync.',
+    const registrySync = indexSource.match(
+      /\bconst syncAgentRegistry = [\s\S]*?(?=\n {2}await syncAgentRegistry\()/,
+    )?.[0];
+    assert.ok(registrySync, 'must locate the production registry sync');
+    assert.match(
+      registrySync,
+      /\bconst projectRoot\s*=\s*resolveActiveProjectRoot\(\s*\);/,
+      'REGRESSION: registry sync must resolve the active runtime project root.',
     );
-    assert.ok(
-      indexSource.includes('getAcpConfig(id, projectRoot)'),
-      'REGRESSION: syncAgentRegistry must pass the active project root to getAcpConfig().',
-    );
-    assert.ok(
-      !indexSource.includes('const acpConfig = getAcpConfig(id);'),
-      'REGRESSION: syncAgentRegistry must not read ACP config from the default template root.',
-    );
-  });
-
-  it('REGRESSION: ACP static envVars merge must be outside authType guard (R5 P2)', () => {
-    // After extraction to acp-spawn-env.ts, the guard reads the extracted module.
-    const source = readFileSync(
-      new URL('../../src/domains/cats/services/agents/providers/acp/acp-spawn-env.ts', import.meta.url),
-      'utf-8',
-    );
-    // The static envVars pass-through must NOT be gated on authType === 'api_key'.
-    // OAuth and static-only accounts also have envVars that must reach the subprocess.
-    // Pattern: the `account?.envVars` loop must appear AFTER the api_key block closes.
-    const apiKeyBlockEnd = source.indexOf("account?.authType === 'api_key'");
-    const staticEnvLoop = source.indexOf('account?.envVars');
-    assert.ok(apiKeyBlockEnd > 0, 'acp-spawn-env.ts must contain api_key auth block');
-    assert.ok(staticEnvLoop > 0, 'acp-spawn-env.ts must contain static envVars pass-through');
-    assert.ok(
-      staticEnvLoop > apiKeyBlockEnd,
-      'REGRESSION: static envVars merge must be outside authType === api_key guard (F171 CLI-path parity)',
+    const registeredCalls = [...registrySync.matchAll(/\bgetRegisteredAcpConfig\(([^)]*)\)/g)];
+    assert.ok(registeredCalls.length > 0, 'registry sync must read ACP config through the registered source');
+    for (const call of registeredCalls) {
+      assert.equal(
+        call[1].split(',')[1]?.trim(),
+        'projectRoot',
+        'REGRESSION: every registered ACP lookup must receive the active project root.',
+      );
+    }
+    assert.doesNotMatch(
+      indexSource,
+      /\bgetAcpConfig\(/,
+      'REGRESSION: startup must not bypass the registered configuration template source.',
     );
   });
 
@@ -378,7 +370,7 @@ describe('acp bootstrap cwd', () => {
 
   it('guards helper against TOCTTOU existsSync + mkdirSync creation', () => {
     const source = readFileSync(
-      new URL('../../src/domains/cats/services/agents/providers/acp/acp-bootstrap-cwd.ts', import.meta.url),
+      new URL('../../src/config/acp-bootstrap/acp-bootstrap-cwd.ts', import.meta.url),
       'utf-8',
     );
     assert.ok(

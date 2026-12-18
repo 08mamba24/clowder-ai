@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from '../../../ppt-forge/node_modules/playwright/index.mjs';
+import { chromium } from 'playwright';
 import { availablePort, stopChild, waitForHttp } from './f290-runtime-journey.harness.mjs';
 import { createNextDevTestEnvironment } from './next-dev-test-environment.mjs';
 
@@ -56,11 +56,10 @@ export async function openDesign1526Host({ fixture, threadId, language, evidence
         host.writes.push({ method: request.method(), path: pathname });
     });
     await host.page.addInitScript((language) => {
-      localStorage.setItem('cat-cafe:shell-presentation', 'v2');
       localStorage.setItem('cat-cafe:shell-language', language);
       localStorage.setItem('theme', 'light');
     }, language);
-    await host.page.goto(`${host.base}/thread/${threadId}?shell=v2`);
+    await host.page.goto(`${host.base}/thread/${threadId}`);
     const collapse = host.page.locator('[data-testid="sidebar-collapse"]:visible');
     if (await collapse.count()) await collapse.first().click();
     return host;

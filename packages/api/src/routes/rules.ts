@@ -14,17 +14,14 @@ import type { CatCafeConfig } from '@cat-cafe/shared';
 import type { FastifyPluginAsync } from 'fastify';
 import { readCapabilitiesConfig } from '../config/capabilities/capability-orchestrator.js';
 import { getRoster, loadCatConfig, toAllCatConfigs } from '../config/cat-config-loader.js';
+import { findMonorepoRootOrNull } from '../utils/monorepo-root.js';
 import { resolvePersistentProjectPath } from '../utils/persistent-project-path.js';
 import { getDefaultRootsForPlatform, isPathUnderRoots } from '../utils/project-path.js';
 import { resolveUserId } from '../utils/request-identity.js';
 
+/** The monorepo this code runs from; an install without the workspace marker falls back to cwd. */
 function findProjectRoot(): string {
-  let dir = dirname(fileURLToPath(import.meta.url));
-  while (dir !== dirname(dir)) {
-    if (existsSync(join(dir, 'pnpm-workspace.yaml'))) return dir;
-    dir = dirname(dir);
-  }
-  return process.cwd();
+  return findMonorepoRootOrNull(dirname(fileURLToPath(import.meta.url))) ?? process.cwd();
 }
 
 export type PromptConsumptionKind = 'actual-prompt' | 'harness-injected' | 'reference' | 'skill-on-demand';
@@ -122,8 +119,8 @@ export async function readL0Prompts(root: string, opts: ReadL0PromptsOptions = {
     L0_TEMPLATE_RELPATH,
     CONSUMPTION.actualPrompt('Template is compiled per cat and injected into the native system role.', [
       'compile-system-prompt-l0.mjs',
-      'ClaudeBgCarrierService',
-      'CodexAgentService',
+      'agent-adapter-session-provider.ts',
+      'recordPreparedWorkerTurn',
     ]),
   );
   let compiledByCat: L0CompiledForCat[] = [];
@@ -132,8 +129,8 @@ export async function readL0Prompts(root: string, opts: ReadL0PromptsOptions = {
     if (!compileL0) throw new Error('compileL0 is required when includeCompiledByCat=true');
     const compiledConsumption = CONSUMPTION.actualPrompt('Per-cat compiled L0 actually passed to the model.', [
       'compile-system-prompt-l0.mjs',
-      'ClaudeBgCarrierService',
-      'CodexAgentService',
+      'agent-adapter-session-provider.ts',
+      'recordPreparedWorkerTurn',
     ]);
     compiledByCat = await Promise.all(
       (opts.availableCats ?? []).map(async ({ catId, displayName }) => {

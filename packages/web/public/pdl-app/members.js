@@ -1,0 +1,2598 @@
+/* Member settings: real owner data and generic form controls; no React UI. */
+'use strict';
+function bindMembers() {
+  const dshClientName = 'DeepSeek Harness（DSH Desktop）';
+  let meta = null,
+    failed = false, // the member list could not be read: its place says so instead of loading forever
+    pending = null,
+    refreshQueued = false,
+    page = '',
+    editor = null,
+    access = 'all',
+    tpl = 'blank';
+  S.memberFilter = 'on';
+  const model = function () {
+    return chatRead('memberSettings');
+  };
+  const cats = function () {
+    return model().cats;
+  };
+  async function act(name, args, element) {
+    try {
+      return await chatPort.action(name, args, element);
+    } catch (error) {
+      if (error.name === 'PdlReadError' && name !== 'memberSave') {
+        meta = null;
+        failed = true;
+      }
+      if (['runtime.readError', 'members.loadError', 'memberNew.templatesError'].indexOf(error.message) >= 0)
+        throw Object.assign(new Error(tc(error.message)), { code: error.code });
+      throw error;
+    }
+  }
+  function read() {
+    if (pending) return pending;
+    const target = page,
+      id = page.slice(8),
+      readArgs = target === 'members:list' ? { includeRuntimeDetection: 'false' } : {};
+    pending = settleHold(
+      act('membersRead', readArgs)
+        .then(async function (data) {
+          if (id && id !== 'new' && id !== 'list') {
+            const values = await Promise.all([
+              act('settingsHooksRead', {}).catch(function () {
+                return null;
+              }),
+              // a voice list that can't be read only leaves the pick empty (with a retry), not the page
+              act('memberVoicesRead', {}).catch(function () {
+                return null;
+              }),
+              act('memberCanonRead', { id: id }).catch(function () {
+                return null;
+              }),
+            ]);
+            data.voices = Array.isArray(values[1]) ? values[1] : null;
+            data.canon = values[2];
+            data.savedCheck =
+              data.dshMembers && data.dshMembers.includes(id)
+                ? await act('memberDshRead', { id: id, value: JSON.stringify(data.runtimes) })
+                : null;
+          }
+          if (target === page) {
+            meta = data;
+            failed = false;
+          }
+        })
+        .catch(function () {
+          meta = null;
+          failed = true;
+        })
+        .finally(function () {
+          pending = null;
+          if ((target !== page && page) || refreshQueued) {
+            refreshQueued = false;
+            read();
+          }
+          return chatDataRender();
+        }),
+    );
+    return pending;
+  }
+  api.on('sources:needed', function (diff) {
+    diff.added.forEach(function (key) {
+      if (key.indexOf('members:') !== 0) return;
+      page = key;
+      read();
+    });
+  });
+  api.on('cat-cafe:plugin-operation-changed', function (event) {
+    if (!page || !event?.pluginId) return;
+    if (pending) {
+      refreshQueued = true;
+      return;
+    }
+    settleHold(read());
+  });
+  // A comma list on the member form (the @ names, the specialty tags) as its items.
+  function splitList(text) {
+    return String(text || '')
+      .split(',')
+      .map(function (v) {
+        return v.trim();
+      })
+      .filter(Boolean);
+  }
+  function draft() {
+    if (!meta) return null;
+    const id = S.route === 'memberNew' ? '' : S.param,
+      key = id || 'new';
+    if (!id && S.route !== 'memberNew') return null; // a member page names its member
+    if (!editor || editor.key !== key) {
+      const cat = id
+        ? cats().find(function (cat) {
+            return cat.id === id;
+          })
+        : null;
+      if (id && !cat) return null;
+      const strategy = meta.strategies.find(function (entry) {
+        return entry.id === id;
+      });
+      const initialForm = pdlClone(cat ? cat.form : meta.blank);
+      if (cat?.identityProtection?.kind !== 'builtin-cloud') bindPreferredPlugin(initialForm);
+      const originalForm = pdlClone(initialForm);
+      editor = {
+        key: key,
+        member: cat,
+        saveState: 'idle',
+        saveError: '',
+        pendingWrite: null,
+        id: id,
+        revision: cat && cat.configurationRevision,
+        form: initialForm,
+        original: originalForm,
+        shared: pdlClone(meta.codex),
+        sharedOriginal: pdlClone(meta.codex),
+        strategy: strategy ? pdlClone(strategy.form) : null,
+        clients: {},
+      };
+      editor.strategyOriginal = pdlClone(editor.strategy);
+      tpl = 'blank';
+    }
+    return editor;
+  }
+  function dirty() {
+    return (
+      !!editor &&
+      (JSON.stringify(editor.form) !== JSON.stringify(editor.original) ||
+        JSON.stringify(editor.shared) !== JSON.stringify(editor.sharedOriginal) ||
+        JSON.stringify(editor.strategy) !== JSON.stringify(editor.strategyOriginal) ||
+        (editor.clientKey && clientSettingsDirty(editor.clients[editor.clientKey])))
+    );
+  }
+  formDraft('member', {
+    dirty: dirty,
+    drop: function () {
+      editor = null;
+    },
+  });
+  SET_AFTER['ss.draft'] = function () {
+    editor = null;
+  };
+  SET_AFTER['ss.access'] = function (value) {
+    access = value || 'all';
+  };
+  ['members', 'member', 'memberNew'].forEach(function (name) {
+    PAGES[name] = function () {
+      return pdlView('page.' + name);
+    };
+  });
+
+  ENT.member = {
+    get: function (id) {
+      return cats().find(function (cat) {
+        return cat.id === id;
+      });
+    },
+    confirm: function (cat) {
+      return {
+        kind: 'memberDelete',
+        args: { name: cat.nickname || cat.displayName || cat.name, handle: cat.mentionPatterns[0] || '' },
+      };
+    },
+    remove: function (cat) {
+      return act('memberDelete', { id: cat.id, expectedRevision: cat.configurationRevision });
+    },
+    after: function (_, op) {
+      if (op === 'remove') {
+        editor = null;
+        go('members');
+      }
+    },
+  };
+  VM.members = function () {
+    if (projectionNeeded) projectionNeeded.add('members:list');
+    const source = model();
+    if (!source) return null;
+    const all = source.cats,
+      enabled = function (c) {
+        return !c.roster || c.roster.available;
+      },
+      on = all.filter(enabled),
+      carrier = function (c) {
+        return c.identityProtection && c.identityProtection.kind === 'builtin-cloud'
+          ? 'cloud'
+          : c.agyProfile
+            ? 'agy'
+            : c.carrier;
+      },
+      prefs = projectTeam().teamPreferences.filter(function (p) {
+        return p.lifecycle === 'active';
+      });
+    return {
+      onOpts: on.map(function (c) {
+        return c.id;
+      }),
+      load: meta ? '' : failed ? 'error' : 'loading',
+      defaultCatOptions: on.map(function (c) {
+        const { model } = memberPreferences(c.form, meta ? runtimeCatalogState(c.form, c.id) : null);
+        return {
+          id: c.id,
+          name: c.nickname || c.displayName,
+          model: savedDshMember(c.form, c.id) ? dshRouteLabel(model) : model,
+        };
+      }),
+      preferences: prefs.map(function (p) {
+        return {
+          prefer: p.prefer
+            .map(function (s) {
+              return s.catId || s.providerId || s.poolId;
+            })
+            .join(', '),
+          over: p.over
+            .map(function (s) {
+              return s.catId || s.providerId || s.poolId;
+            })
+            .join(', '),
+          intent: p.appliesWhen.intent || '',
+          eligibility: p.appliesWhen.requireEligible
+            ? p.appliesWhen.requireEligible
+                .map(function (s) {
+                  return s.catId || s.providerId || s.poolId;
+                })
+                .join(', ')
+            : '',
+          version: p.version,
+          reason: p.rationale,
+          evidence: p.evidenceRefs.join(', '),
+          stale: p.reviewAfter != null && p.reviewAfter <= Date.now(),
+        };
+      }),
+      defaultCat: (
+        all.find(function (c) {
+          return c.isDefaultResponder;
+        }) || {}
+      ).id,
+      counts: { all: all.length, on: on.length, off: all.length - on.length },
+      filter: S.memberFilter,
+      owner: { name: source.owner.name, tags: source.owner.mentionPatterns },
+      prefsCount: prefs.length,
+      access: access,
+      stale: prefs.filter(function (p) {
+        return p.reviewAfter != null && p.reviewAfter <= Date.now();
+      }).length,
+      rows: all
+        .filter(function (c) {
+          return (
+            (S.memberFilter === 'all' || enabled(c) === (S.memberFilter === 'on')) &&
+            (access === 'all' || carrier(c) === access)
+          );
+        })
+        .map(function (c) {
+          const preferences = memberPreferences(c.form, meta ? runtimeCatalogState(c.form, c.id) : null),
+            dsh = savedDshMember(c.form, c.id),
+            account =
+              meta &&
+              meta.accounts.find(function (a) {
+                return a.id === c.accountRef;
+              });
+          return {
+            id: c.id,
+            breed: c.breedDisplayName,
+            client: c.clientId,
+            via: c.carrier,
+            accountName: account ? account.displayName : '',
+            configurationSource: c.configurationSource,
+            name: c.nickname || c.displayName,
+            handle: c.mentionPatterns[0],
+            // A stored DSH route is an opaque tuple; the card shows its readable form. `savedModel` keeps the
+            // exact value the member stores, and the catalog label belongs to the hover card and settings page.
+            model: dsh ? dshRouteLabel(preferences.model) : projectMemberModelLabel(preferences.model),
+            savedModel: preferences.model,
+            modelLabel: dsh ? dshRouteLabel(preferences.modelLabel) : projectMemberModelLabel(preferences.modelLabel),
+            modelSource: preferences.modelSource,
+            modelStatus: preferences.catalog && preferences.catalog.defaultModelStatus,
+            ...memberTuning(preferences, savedDshMember(c.form, c.id), c.form),
+            on: enabled(c),
+            availability: projectMemberAvailability(c.id),
+            cloud: carrier(c) === 'cloud',
+          };
+        }),
+    };
+  };
+  CHANGES.accessFilter = function (e) {
+    access = e.target.value;
+    render(true);
+  };
+  CHANGES.umDefault = async function (e) {
+    try {
+      await act('memberDefault', { id: e.target.value });
+      render(true);
+    } catch (error) {
+      toast(error.message, null, 'danger');
+      render(true);
+    }
+  };
+  A.umOrder = async function (data) {
+    return chatAction('umOrder', data);
+  };
+  const statusAction = A.setStatus;
+  A.setStatus = function (data) {
+    if (data.entity !== 'member') return statusAction(data);
+    const cat = cats().find(function (cat) {
+      return cat.id === data.id;
+    });
+    const next = data.v == null ? !!cat.roster && !cat.roster.available : data.v === true || data.v === 'true';
+    // who is available changes the fixed-prompt estimate: read the settings again
+    return chatAction('memberAvailable', { id: data.id, v: String(next) }).then(read);
+  };
+
+  function canFollowAccount(f) {
+    return (
+      ['openai', 'anthropic'].includes(f.clientId) &&
+      f.carrier !== 'acp' &&
+      f.configurationSource !== 'native_tool' &&
+      !!f.accountRef
+    );
+  }
+  const standaloneClaudeSdkAdapters = new Set([
+    'plugin:official.agent-claude-code/claude-sdk',
+    'plugin:local.agent-claude-code-sdk-candidate/claude-sdk',
+  ]);
+  function isStandaloneClaudeSdkRole(form) {
+    return (
+      form.clientId === 'anthropic' && form.carrier === 'sdk' && standaloneClaudeSdkAdapters.has(form.acpAgentProvider)
+    );
+  }
+  function isStandaloneClaudeReadRole(form) {
+    return isStandaloneClaudeSdkRole(form) && form.configurationSource !== 'native_tool';
+  }
+  function needsNativeClaudeApproval(state) {
+    const { form, original } = state;
+    return Boolean(
+      state.id &&
+        isStandaloneClaudeReadRole(original) &&
+        isStandaloneClaudeSdkRole(form) &&
+        form.configurationSource === 'native_tool' &&
+        !form.accountRef.trim(),
+    );
+  }
+  const officialDshAdapter = 'plugin:official.agent-dsh/dsh';
+  const officialAgyAdapter = 'plugin:official.agent-agy/agy';
+  function requestedAgyAdapterCarrier(form) {
+    if (form.carrier !== 'acp') return;
+    if (form.clientId === 'acp') return 'native';
+    if (form.clientId === 'google' && form.agyAcpEnabled) return 'acp';
+  }
+  function selectedRuntime(form) {
+    if (form.clientId === 'acp' && form.carrier === 'acp' && form.acpAgentProvider === officialDshAdapter)
+      return meta.runtimes.find(
+        (row) =>
+          row.dshDesktop &&
+          row.form?.acpAgentProvider === officialDshAdapter &&
+          row.form.acpCommand === form.acpCommand,
+      );
+    if (form.clientId === 'acp' && form.agyAcpEnabled && form.acpAgentProvider === officialAgyAdapter)
+      return meta.runtimes.find((row) => row.form?.acpAgentProvider === officialAgyAdapter);
+    if (form.acpAgentProvider)
+      return matchingPluginRuntimesFor(form.clientId, form.carrier).find((row) => row.id === form.acpAgentProvider);
+    return meta.runtimes.find(function (row) {
+      return (
+        !runtimeCarriers(row) &&
+        row.form?.clientId === form.clientId &&
+        row.form.carrier === form.carrier &&
+        (form.clientId !== 'google' || row.form.agyNativeEnabled === form.agyNativeEnabled) &&
+        (form.carrier !== 'acp' ||
+          (form.acpAgentProvider
+            ? row.form.acpAgentProvider === form.acpAgentProvider
+            : !row.form.acpAgentProvider &&
+              row.form.acpCommand === form.acpCommand &&
+              row.form.acpStartupArgs === form.acpStartupArgs &&
+              (row.form.acpTransport || 'stdio') === (form.acpTransport || 'stdio')))
+      );
+    });
+  }
+  function savedDshBinding(state) {
+    const f = state.form,
+      original = state.original;
+    return (
+      meta.dshMembers?.includes(state.id) &&
+      f.clientId === 'acp' &&
+      f.carrier === 'acp' &&
+      (f.acpAgentProvider || null) === (original.acpAgentProvider || null) &&
+      f.acpCommand === original.acpCommand &&
+      f.acpStartupArgs === original.acpStartupArgs &&
+      f.acpTransport === original.acpTransport
+    );
+  }
+  function dshRuntime() {
+    const desktop = meta.runtimes.find((row) => row.dshDesktop && row.form?.acpAgentProvider === officialDshAdapter);
+    if (meta.windowsPluginOnlyRouting) return desktop;
+    return meta.runtimes.find((row) => row.dshDesktop && !row.form?.acpAgentProvider) ?? desktop;
+  }
+  function dshTemplate(form) {
+    return (
+      form.clientId === 'acp' &&
+      form.carrier === 'acp' &&
+      !form.acpAgentProvider &&
+      form.acpCommand === 'dsh' &&
+      form.acpStartupArgs === '--profile acp' &&
+      dshRuntime()?.installed
+    );
+  }
+  function isDshDraft(state, runtime = selectedRuntime(state.form)) {
+    return runtime?.dshDesktop || savedDshBinding(state) || (!state.id && dshTemplate(state.form));
+  }
+  // A stored DSH route is an opaque ACP [provider, model] tuple. The page reads `模型 · provider` — the order the
+  // settings fixture and every picker use — and the raw tuple never reaches a person. Must stay identical to
+  // packages/web/src/lib/dsh-model-label.ts, which the React surfaces use; this runtime cannot import it.
+  function dshRouteLabel(value) {
+    if (value == null || value === '') return '';
+    let route = value;
+    if (typeof value === 'string') {
+      if (value.trimStart().startsWith('{')) return tc('memberForm.runtime.savedModel');
+      if (!value.trimStart().startsWith('[')) return value;
+      try {
+        route = JSON.parse(value);
+      } catch {
+        return tc('memberForm.runtime.savedModel');
+      }
+    }
+    return Array.isArray(route) &&
+      route.length === 2 &&
+      route.every((part) => typeof part === 'string' && part.trim() && !/^[{\[]/.test(part.trimStart()))
+      ? route[1] + ' · ' + route[0]
+      : tc('memberForm.runtime.savedModel');
+  }
+  function preferencesVM(cloud, f, catalogState, poolDefault, id, isDsh) {
+    if (cloud) return null;
+    const preferences = memberPreferences(f, catalogState, poolDefault);
+    if (isDsh) preferences.modelLabel = dshRouteLabel(preferences.modelLabel);
+    return Object.assign(preferences, memberTuning(preferences, savedDshMember(f, id), f));
+  }
+  // A tool-wide default effort or Fast describes the tool, not the member. Only DSH has such fleet defaults to
+  // disown; every other client keeps reporting its own source, including an account-level one.
+  function memberTuning(preferences, isDsh, f) {
+    const memberEffort = preferences.effortSource === 'member';
+    const owned = !isDsh || memberEffort;
+    // Fast is a member-recorded request tier (`cli.serviceTier`). Only Codex OAuth can store one, so elsewhere a
+    // value is legacy state, not an editable member setting. A missing value is neither Standard nor Fast.
+    const memberFast = !!f?.codexSpeed;
+    return {
+      effortLabel: owned ? preferences.effortLabel : undefined,
+      effortSource: owned ? preferences.effortSource : undefined,
+      effortUnset: !memberEffort,
+      fastKnown: memberFast,
+      fastUnset: !memberFast,
+    };
+  }
+  const catalogs = new Map();
+  // The model a catalog is read for: the one the form had, then each committed model (change: blur, Enter, a picked
+  // candidate) — typing alone doesn't read.
+  const catalogModels = new WeakMap();
+  function commitModel(f) {
+    catalogModels.set(f, f.defaultModel);
+  }
+  // A typed model the catalog doesn't list has no catalog of its own: only following the tool or a listed model re-reads.
+  function listedModel(f, id, runtime) {
+    const resolvedRuntime = runtime || selectedRuntime(f);
+    if (resolvedRuntime?.agyCarrier || resolvedRuntime?.agyCarriers?.includes(requestedAgyAdapterCarrier(f)))
+      return true;
+    const state = runtimeCatalogState(f, id, resolvedRuntime),
+      catalog = state && state.value;
+    return (
+      !f.defaultModel ||
+      (!!catalog &&
+        catalog.models.some(function (m) {
+          return m.value === f.defaultModel;
+        }))
+    );
+  }
+  function implicitPluginRef(clientId, carrier) {
+    return meta?.implicitBindings?.find((entry) => entry.clientId === clientId && entry.carrier === carrier)?.ref;
+  }
+  function canClearPlugin(f) {
+    return !meta.windowsPluginOnlyRouting || !implicitPluginRef(f.clientId, f.carrier);
+  }
+  function runtimeCarriers(row) {
+    if (Array.isArray(row.memberCarriers) && row.memberCarriers.length) return row.memberCarriers;
+    return row.memberCarrier ? [row.memberCarrier] : null;
+  }
+  function pluginRuntimeActive(row) {
+    if (!row?.installed) return false;
+    const ref = row.acp?.agentProvider || (row.id.startsWith('plugin:') ? row.id : '');
+    const plugin = ref && S.plugins?.[ref.slice(7, ref.indexOf('/'))];
+    return !plugin || (plugin.installed && plugin.on);
+  }
+  function matchingPluginRuntimesFor(clientId, carrier) {
+    if (!meta || !Array.isArray(meta.runtimes)) return [];
+    const strictFirstParty = meta.windowsPluginOnlyRouting && implicitPluginRef(clientId, carrier);
+    return meta.runtimes.filter(function (row) {
+      if (
+        !pluginRuntimeActive(row) ||
+        !row.id.startsWith('plugin:') ||
+        row.clientId !== clientId ||
+        (strictFirstParty && row.pluginProtocolVersion === 1 && !row.isFirstParty) ||
+        (row.id === officialAgyAdapter && carrier === 'acp' && row.agyCarriers && !row.agyCarriers.includes('acp'))
+      )
+        return false;
+      const carriers = runtimeCarriers(row);
+      return carriers
+        ? carriers.includes(carrier)
+        : clientId === 'acp' && carrier === 'acp' && !!row.acp?.agentProvider;
+    });
+  }
+  function bindPreferredPlugin(f) {
+    if (f.acpAgentProvider === undefined) {
+      const ref = implicitPluginRef(f.clientId, f.carrier);
+      if (ref && matchingPluginRuntimesFor(f.clientId, f.carrier).some((row) => row.isFirstParty && row.id === ref))
+        f.acpAgentProvider = ref;
+    }
+    if (f.clientId === 'google' && f.carrier === 'acp' && f.acpAgentProvider === officialAgyAdapter) {
+      f.agyAcpEnabled = true;
+      if (!f.acpCommand || f.acpCommand === 'plugin-agent') {
+        f.acpCommand = 'agy';
+        f.acpStartupArgs = 'acp';
+      }
+    }
+  }
+  // A member the host already identified as DSH keeps its own ACP runtime: its saved launch carries `--patch`,
+  // so it can never match a template runtime by exact startup args.
+  function savedDshMember(f, id) {
+    return (
+      !!id &&
+      !!meta &&
+      !!meta.dshMembers &&
+      meta.dshMembers.indexOf(id) !== -1 &&
+      f.clientId === 'acp' &&
+      f.carrier === 'acp'
+    );
+  }
+  function runtimeCatalogState(f = draft().form, id = draft().id, runtime = selectedRuntime(f)) {
+    const state = id && draft();
+    const saved = state && f === state.form && savedDshBinding(state);
+    const pluginBound = !!f.acpAgentProvider;
+    if (
+      pluginBound &&
+      !meta.runtimes.some(
+        (row) =>
+          (row.id === f.acpAgentProvider || row.acp?.agentProvider === f.acpAgentProvider) && pluginRuntimeActive(row),
+      )
+    )
+      return null;
+    // The official DSH adapter is the one binding whose catalog must match the member's own Desktop; every other
+    // declarative plugin keeps its own `ref` catalog contract below.
+    const dshBound = f.acpAgentProvider === 'plugin:official.agent-dsh/dsh';
+    // The catalog source must be the same identity a save uses: the official DSH adapter must carry the member's
+    // binding and its saved launch, so a same-ref Desktop at another path is not offered. A native member may read
+    // the discovered Desktop; never borrow a same-command Desktop for a plugin member.
+    const desktop =
+      !f.accountRef &&
+      f.configurationSource === 'native_tool' &&
+      (!dshBound && runtime?.dshDesktop
+        ? runtime
+        : meta.runtimes.find(
+            (row) =>
+              row.dshDesktop &&
+              row.installed &&
+              (dshBound
+                ? ((row.acp && row.acp.agentProvider) || (row.form && row.form.acpAgentProvider) || null) ===
+                    f.acpAgentProvider && row.acp?.command === f.acpCommand
+                : !row.acp?.agentProvider && (dshTemplate(f) || (saved && row.form.acpCommand === f.acpCommand))),
+          ));
+    if (desktop && !desktop.installed) return null;
+    // The bound official DSH adapter is not discovered: keep the stored readable value and offer no foreign
+    // candidates. Other declarative plugins keep their own ref catalog below.
+    if (dshBound && !desktop) return null;
+    if (!runtime && !pluginBound && !desktop && !savedDshMember(f, id)) return null;
+    // Manual or draft entries are not discovered tools: their models are entered by hand, nothing to read.
+    if (!pluginBound && /^(manual|draft):/.test(runtime?.id)) return null;
+    if (!catalogModels.has(f)) commitModel(f);
+    const memberDsh = !desktop && savedDshMember(f, id);
+    const request = desktop
+      ? { runtimeId: desktop.discoveredId || desktop.id, dshDesktop: true, refresh: false }
+      : Object.assign(
+          f.acpAgentProvider
+            ? { ref: f.acpAgentProvider }
+            : { runtimeId: memberDsh ? 'acp:' + id : runtime.id, catId: id || undefined },
+          {
+            accountRef: f.accountRef || undefined,
+            model: catalogModels.get(f) || undefined,
+            // A DSH member's launch args are managed by the Desktop patch, not typed by hand: never "custom".
+            customStartup: memberDsh ? false : !!f.cliConfigArgs.length,
+            refresh: false,
+          },
+        );
+    const key = JSON.stringify(request);
+    if (!catalogs.has(key)) catalogs.set(key, { request: request, load: 'loading', value: null });
+    if (projectionNeeded) projectionNeeded.add('memberCatalog:' + key);
+    return catalogs.get(key);
+  }
+  // Refresh: read the current catalog again past the server's cache; the list on screen stays until it arrives.
+  A.memberCatalogRefresh = function () {
+    const state = runtimeCatalogState();
+    if (!state) return read();
+    state.load = 'loading';
+    render(true);
+    settleHold(
+      act('memberRuntimeModels', { value: JSON.stringify(Object.assign({}, state.request, { refresh: true })) })
+        .then(
+          function (value) {
+            state.value = value;
+            state.load = '';
+          },
+          function () {
+            state.load = 'error';
+          },
+        )
+        .finally(chatDataRender),
+    );
+  };
+  api.on('sources:needed', function (diff) {
+    diff.added
+      .filter(function (key) {
+        return key.indexOf('memberCatalog:') === 0;
+      })
+      .forEach(function (key) {
+        const state = catalogs.get(key.slice('memberCatalog:'.length));
+        settleHold(
+          act('memberRuntimeModels', { value: JSON.stringify(state.request) })
+            .then(
+              function (value) {
+                if (!heldNeeded.has(key)) return;
+                state.value = value;
+                state.load = '';
+              },
+              function () {
+                state.load = 'error';
+              },
+            )
+            .finally(chatDataRender),
+        );
+      });
+  });
+  function memberPreferences(f, catalogState, poolDefault) {
+    let catalog = catalogState && catalogState.value;
+    const account =
+      meta &&
+      meta.accounts.find(function (a) {
+        return a.id === f.accountRef;
+      });
+    if (
+      (!catalog || !catalog.models.length) &&
+      f.configurationSource === 'managed_account' &&
+      account &&
+      account.models &&
+      account.models.length
+    )
+      catalog = Object.assign({}, catalog, {
+        status: catalog ? catalog.status : 'configured',
+        models: account.models.map(function (value) {
+          return { value: value, label: value };
+        }),
+      });
+    if (!catalog)
+      return {
+        catalog: null,
+        catalogLoading: !!catalogState && catalogState.load === 'loading',
+        catalogRead: !!catalogState,
+        acpMaxDefault: poolDefault,
+        model: f.defaultModel,
+        // Without a catalog the stored route is still readable; the raw tuple stays only in `model`.
+        modelLabel: dshRouteLabel(f.defaultModel),
+        modelSource: f.defaultModel ? 'member' : undefined,
+        // The catalog only supplies effort labels and selectable options; a stored value is evidence on its own,
+        // so an explicit cli.effort must still read as the member's own even when no catalog arrived.
+        effortLabel: f.cliEffort || undefined,
+        effortSource: f.cliEffort ? 'member' : undefined,
+      };
+    const selected = catalog.models.find(function (m) {
+      return m.value === f.defaultModel;
+    });
+    const selectedEffort = catalog.selectedEffort !== undefined && catalog.selectedModel === f.defaultModel;
+    const efforts = catalog.effortOptions || (selected && selected.efforts);
+    const effortOption =
+      efforts &&
+      efforts.find(function (e) {
+        return e.value === f.cliEffort;
+      });
+    return {
+      catalog: catalog,
+      catalogLoading: catalogState ? catalogState.load === 'loading' : !!pending,
+      catalogRead: true,
+      acpMaxDefault: poolDefault,
+      selectedModel: selected,
+      model: f.defaultModel || catalog.defaultModel,
+      effort: f.cliEffort || (selectedEffort ? catalog.selectedEffort : catalog.defaultEffort),
+      modelLabel: selected
+        ? selected.label
+        : f.defaultModel
+          ? dshRouteLabel(f.defaultModel)
+          : catalog.defaultModelLabel || dshRouteLabel(catalog.defaultModel),
+      effortLabel: effortOption
+        ? effortOption.label
+        : f.cliEffort ||
+          (selectedEffort
+            ? catalog.selectedEffortLabel || catalog.selectedEffort
+            : catalog.defaultEffortLabel || catalog.defaultEffort),
+      modelSource: f.defaultModel ? 'member' : catalog.defaultModelSource,
+      effortSource: f.cliEffort
+        ? 'member'
+        : selectedEffort
+          ? catalog.selectedEffortSource
+          : catalog.defaultEffortSource,
+      efforts: efforts,
+      invalidEffort:
+        !!f.cliEffort &&
+        !!efforts &&
+        efforts.length > 0 &&
+        !efforts.some(function (e) {
+          return e.value === f.cliEffort;
+        }),
+    };
+  }
+  function memberRuntimeVM(f) {
+    const raw = placementData(),
+      hooks = raw.hooks,
+      result = raw.connections[[f.clientId, f.accountRef, f.defaultModel].join(':')];
+    return {
+      hooks: {
+        status: hooks ? hooks.status : 'loading',
+        error: raw.hooksError,
+        targets: hooks ? hooks.targets : [],
+        canSync: !!hooks && !raw.hooksError && ['missing', 'stale', 'error'].includes(hooks.status),
+      },
+      canTest:
+        !!f.accountRef &&
+        meta.clients.some(function (c) {
+          return c.id === f.clientId;
+        }),
+      savedCheck: meta.savedCheck
+        ? Object.assign({}, meta.savedCheck, {
+            toolIssues: meta.savedCheck.toolIssues || (meta.savedCheck.fact && meta.savedCheck.fact.toolIssues) || [],
+          })
+        : null,
+      checkBusy: !!meta.checkBusy,
+      connection: result
+        ? { status: result.skipped ? 'skipped' : result.ok ? 'ok' : 'error', tip: result.error || result.message }
+        : null,
+    };
+  }
+  async function dshCheck(run) {
+    const state = draft();
+    meta.checkBusy = true;
+    if (run) meta.savedCheck = { state: 'checking', toolIssues: [] };
+    render(true);
+    try {
+      meta.savedCheck = await act(run ? 'memberDshCheck' : 'memberDshRead', {
+        id: state.id,
+        expectedRevision: state.revision || '',
+        value: JSON.stringify(meta.runtimes),
+      });
+    } finally {
+      meta.checkBusy = false;
+      render(true);
+    }
+  }
+  A.memberDshCheck = function () {
+    return dshCheck(true);
+  };
+  A.memberDshRefresh = function () {
+    return dshCheck(false);
+  };
+  A.memberConnection = function () {
+    const f = draft().form;
+    return chatAction('settingsMemberConnection', {
+      key: [f.clientId, f.accountRef, f.defaultModel].join(':'),
+      value: JSON.stringify({ profileId: f.accountRef, clientId: f.clientId, model: f.defaultModel }),
+    });
+  };
+  const memberFields = {
+    breed: 'name',
+    name: 'nickname',
+    suffix: 'variantLabel',
+    role: 'roleDescription',
+    avatarPath: 'avatar',
+    tint: 'colorPrimary',
+    fixedColor: 'colorPrimary',
+    good: 'teamStrengths',
+    traits: 'personality',
+    care: 'caution',
+    client: 'clientId',
+    via: 'carrier',
+    acc: 'accountRef',
+    model: 'defaultModel',
+    provider: 'provider',
+    args: 'commandArgs',
+    effort: 'cliEffort',
+    speed: 'codexSpeed',
+    mcp: 'mcpSupport',
+    acpCmd: 'acpCommand',
+    acpArgs: 'acpStartupArgs',
+    acpMax: 'acpMaxLiveProcesses',
+    acpTtl: 'acpIdleTtlMinutes',
+    agyOn: 'agyNativeEnabled',
+    agyPerm: 'agyAutoApprove',
+    agyProfile: 'agyProfileId',
+    agyRoot: 'agyHomeRoot',
+    agyDirs: 'agyTrustedWorkspaces',
+    ctxWin: 'contextWindow',
+    vLang: 'voiceLangCode',
+    vVoice: 'voiceVoice',
+    vSpeed: 'voiceSpeed',
+    vRef: 'voiceRefAudio',
+    vRefText: 'voiceRefText',
+    vTone: 'voiceInstruct',
+    vVar: 'voiceTemperature',
+    executionApproval: 'executionApproval',
+  };
+  // 选择声线: a choice fills the whole voice; the form matches a choice when every voice field equals it
+  const VOICE_FIELDS = {
+    voiceVoice: 'voice',
+    voiceLangCode: 'langCode',
+    voiceSpeed: 'speed',
+    voiceRefAudio: 'refAudio',
+    voiceRefText: 'refText',
+    voiceInstruct: 'instruct',
+    voiceTemperature: 'temperature',
+  };
+  function voiceForm(config) {
+    const out = {};
+    Object.keys(VOICE_FIELDS).forEach(function (k) {
+      const v = config[VOICE_FIELDS[k]];
+      out[k] = v == null ? '' : String(v);
+    });
+    return out;
+  }
+  function voiceChoices(f) {
+    const list = meta.voices || [],
+      x = function (c) {
+        const want = voiceForm(c.voiceConfig);
+        return Object.keys(want).every(function (k) {
+          return String(f[k] == null ? '' : f[k]) === want[k];
+        });
+      },
+      cur = list.find(x);
+    return {
+      error: meta.voices === null,
+      none: !!meta.voices && !list.length,
+      pick: cur ? cur.id : '',
+      defaultVoice: !f.voiceVoice && !f.voiceRefAudio,
+      options: [{ v: '', label: tc('memberForm.voicePick.keep') }].concat(
+        list.map(function (c) {
+          return {
+            v: c.id,
+            label: c.familyName + ' · ' + c.label,
+            why: c.available ? '' : tc('memberForm.voicePick.unavailable'),
+            sub: c.referenceAvailability === 'unknown' ? tc('memberForm.voicePick.unknown') : '',
+          };
+        }),
+      ),
+    };
+  }
+  CHANGES.memberVoice = function (e) {
+    const state = draft(),
+      c = (meta.voices || []).find(function (x) {
+        return x.id === e.target.value;
+      });
+    if (!state || !c || !c.available) return;
+    Object.assign(state.form, voiceForm(c.voiceConfig));
+    render(true);
+  };
+  A.memberVoicesRetry = function () {
+    return read();
+  };
+  function form() {
+    const state = draft();
+    if (!state) return null;
+    const f = state.form,
+      client = meta.clients.find(function (c) {
+        return c.id === f.clientId;
+      }),
+      adapterAccounts = f.carrier === 'acp' && client?.accountsByAgentProvider?.[f.acpAgentProvider],
+      account = meta.accounts.find(function (a) {
+        return a.id === f.accountRef;
+      }),
+      cat = state.member,
+      // protection is the member's current record (pushed), not the copy the editor started from
+      current =
+        cats().find(function (c) {
+          return cat && c.id === cat.id;
+        }) || cat,
+      cloud = !!(current && current.identityProtection && current.identityProtection.kind === 'builtin-cloud'),
+      catalogState = runtimeCatalogState(),
+      runtime = selectedRuntime(f),
+      desktop = dshRuntime(),
+      isDsh = isDshDraft(state, runtime),
+      // Fast is a Codex/DSH request tier. Only Codex OAuth can store cli.serviceTier (hub-cat-editor.payload.ts);
+      // every other applicable binding shows the recorded value read-only, or 未报告 when it recorded none.
+      fastApplicable = isDsh || f.clientId === 'openai',
+      fastEditable =
+        !isDsh && f.clientId === 'openai' && !!account && account.authType === 'oauth' && f.carrier !== 'acp',
+      savedLaunch = savedDshBinding(state) ? f : state.dshBinding,
+      legacyDsh =
+        savedLaunch && !/\/resources\/runtime\/cli\/bin\/dsh\.cmd$/i.test(savedLaunch.acpCommand.replaceAll('\\', '/')),
+      shared = clientSettingsState(),
+      genericAcp = f.clientId === 'acp' && f.carrier === 'acp' && !isDsh,
+      matchedPluginRows = matchingPluginRuntimesFor(f.clientId, f.carrier).filter((row) =>
+        isDsh ? row.id === officialDshAdapter : !genericAcp || !row.isFirstParty,
+      ),
+      implicitRef = implicitPluginRef(f.clientId, f.carrier),
+      implicitSelected =
+        f.acpAgentProvider &&
+        f.acpAgentProvider === implicitRef &&
+        matchedPluginRows.some((row) => row.id === implicitRef && row.isFirstParty),
+      hasRuntimeAlternatives = matchedPluginRows.some((row) => row.id !== implicitRef),
+      choosePluginRuntime = implicitSelected && hasRuntimeAlternatives && !state.showPluginRuntimes,
+      hasPluginRuntimes = isDsh
+        ? false
+        : implicitSelected
+          ? hasRuntimeAlternatives && !!state.showPluginRuntimes
+          : matchedPluginRows.length > 0,
+      pluginRuntimes = matchedPluginRows.map(function (row) {
+        return { id: row.id, label: row.label };
+      });
+    if (!isDsh && f.acpAgentProvider && !pluginRuntimes.some((row) => row.id === f.acpAgentProvider))
+      pluginRuntimes.unshift({ id: f.acpAgentProvider, label: f.acpAgentProvider });
+    if (!isDsh && !matchedPluginRows.some((row) => row.id === implicitRef && row.isFirstParty))
+      pluginRuntimes.unshift({ id: '', label: tc('memberForm.fields.pluginClientNone'), disabled: !canClearPlugin(f) });
+    const d = Object.fromEntries(
+      Object.keys(memberFields).map(function (key) {
+        return [key, f[memberFields[key]]];
+      }),
+    );
+    const claudeReadApproval = isStandaloneClaudeReadRole(f);
+    const savedClaudeReadApproval = state.id && isStandaloneClaudeReadRole(state.original);
+    const nativeClaudeApprovalChoice = needsNativeClaudeApproval(state);
+    d.executionApproval = nativeClaudeApprovalChoice
+      ? (f.nativeClaudeSdkApproval ?? '')
+      : claudeReadApproval && !savedClaudeReadApproval
+        ? (f.standaloneClaudeReadApproval ?? 'ask_user')
+        : (f.executionApproval ?? (claudeReadApproval ? '' : 'auto'));
+    const approval = nativeClaudeApprovalChoice
+      ? {
+          label: tc('memberForm.runtime.claudeNativeApproval'),
+          help: tc('memberForm.runtime.claudeNativeApprovalHelp'),
+          options: [
+            { v: '', label: tc('memberForm.runtime.claudeNativeApprovalChoose') },
+            { v: 'auto', label: tc('memberForm.runtime.claudeNativeApprovalAuto') },
+          ],
+        }
+      : claudeReadApproval
+        ? {
+            label: tc('memberForm.runtime.claudeReadApproval'),
+            help: tc('memberForm.runtime.claudeReadApprovalHelp'),
+            options: [
+              ...(savedClaudeReadApproval && !state.original.executionApproval
+                ? [{ v: '', label: tc('memberForm.runtime.claudeReadUnset') }]
+                : []),
+              { v: 'auto', label: tc('memberForm.runtime.claudeReadAuto') },
+              { v: 'ask_user', label: tc('memberForm.runtime.claudeReadOff') },
+            ],
+          }
+        : {
+            label: tc('memberForm.runtime.executionApproval'),
+            help: tc('memberForm.runtime.executionApprovalHelp'),
+            options: [
+              { v: 'auto', label: tc('memberForm.runtime.auto') },
+              { v: 'ask_user', label: tc('memberForm.runtime.ask_user') },
+            ],
+          };
+    d.aliases = splitList(f.mentionPatterns);
+    d.tags = splitList(f.strengths);
+    d.color = { primary: f.colorPrimary, secondary: f.colorSecondary };
+    if (state.strategy)
+      Object.assign(d, {
+        ctxStrat: state.strategy.strategy,
+        ctxWarn: state.strategy.warnThreshold,
+        ctxLine: state.strategy.actionThreshold,
+        ctxMax: state.strategy.maxCompressions,
+      });
+    Object.assign(d, { cxSandbox: state.shared.sandboxMode, cxApproval: state.shared.approvalPolicy });
+    const active = {
+      provider: f.clientId === 'opencode',
+      acpCmd: f.carrier === 'acp',
+      acpArgs: f.carrier === 'acp',
+      acpMax: f.carrier === 'acp',
+      acpTtl: f.carrier === 'acp',
+      executionApproval: f.carrier === 'acp' || Boolean(claudeReadApproval) || nativeClaudeApprovalChoice,
+      cxSandbox: f.clientId === 'openai',
+      cxApproval: f.clientId === 'openai',
+      agyOn: f.clientId === 'google' && f.carrier !== 'acp',
+      agyPerm: f.clientId === 'google' && (f.carrier !== 'acp' || f.agyAcpEnabled),
+      agyProfile: f.clientId === 'google' && (f.carrier !== 'acp' || f.agyAcpEnabled),
+      agyRoot: f.clientId === 'google' && (f.carrier !== 'acp' || f.agyAcpEnabled),
+      agyDirs: f.clientId === 'google' && (f.carrier !== 'acp' || f.agyAcpEnabled),
+    };
+    const n =
+      Object.keys(f).filter(function (key) {
+        return JSON.stringify(f[key]) !== JSON.stringify(state.original[key]);
+      }).length +
+      (state.strategy
+        ? Object.keys(state.strategy).filter(function (key) {
+            return JSON.stringify(state.strategy[key]) !== JSON.stringify(state.strategyOriginal[key]);
+          }).length
+        : 0) +
+      (JSON.stringify(state.shared) !== JSON.stringify(state.sharedOriginal) ? 1 : 0) +
+      (shared && clientSettingsDirty(shared) ? 1 : 0);
+    const missing = !state.id
+      ? ['breed', 'role', 'aliases'].filter(function (key) {
+          return !d[key] || (Array.isArray(d[key]) && !d[key].length);
+        })
+      : [];
+    const l0 =
+      state.id &&
+      meta.l0 &&
+      meta.l0.members.find(function (m) {
+        return m.catId === state.id;
+      });
+    const preferences = preferencesVM(
+      cloud,
+      f,
+      catalogState,
+      runtime ? runtime.acpMaxDefault : client && client.acpMaxDefault,
+      state.id,
+      isDsh,
+    );
+    return {
+      voices: voiceChoices(f),
+      l0: l0 ? l0.tokens : null,
+      isNew: !state.id,
+      existing: !!state.id,
+      id: state.id,
+      on: !cat || !cat.roster || cat.roster.available,
+      cloud: cloud,
+      configurationSource: f.configurationSource,
+      accountRef: f.accountRef,
+      clientName: isDsh ? (legacyDsh ? 'DeepSeek Harness' : dshClientName) : client && client.label,
+      nativeLogin: runtime && runtime.readiness,
+      d: d,
+      approval,
+      pluginRuntimes,
+      hasPluginRuntimes,
+      choosePluginRuntime,
+      runtimeChoice: f.acpAgentProvider || '',
+      clientChoice: isDsh ? 'dsh' : f.clientId,
+      dsh: !!isDsh,
+      clients: meta.clients
+        .filter((row) => !row.historicalOnly || (state.id && row.id === state.original.clientId))
+        .map(function (c) {
+          return { value: c.id, name: c.label, type: c.plugin ? 'plugin' : 'name', pluginName: c.plugin, why: '' };
+        })
+        .concat(
+          !meta.windowsPluginOnlyRouting || desktop?.installed || (state.id && isDsh)
+            ? {
+                value: 'dsh',
+                name: legacyDsh
+                  ? 'DeepSeek Harness'
+                  : desktop?.installed
+                    ? dshClientName
+                    : dshClientName + ' · ' + tc('common.status.notInstalled'),
+                type: 'name',
+                why: desktop?.installed || state.dshBinding || isDsh ? '' : tc('common.status.notInstalled'),
+              }
+            : [],
+        ),
+      via: [
+        ...new Set([
+          ...(client?.carriers ?? []).map(([carrier]) => carrier),
+          ...(state.id && state.original.clientId === f.clientId ? [state.original.carrier] : []),
+        ]),
+      ].map((carrier) => ({ value: carrier, name: carrier, type: 'name', why: '' })),
+      acp: f.carrier === 'acp',
+      accounts: meta.accounts
+        .filter(function (a) {
+          return (adapterAccounts || client?.accounts)?.includes(a.id);
+        })
+        .map(function (a) {
+          return {
+            id: a.id,
+            name: a.displayName,
+            kind: a.builtin ? 'builtin' : a.authType === 'api_key' ? 'key' : a.authType,
+            blocked:
+              !!a.agy &&
+              (!(adapterAccounts || (f.clientId === 'google' && f.agyNativeEnabled)) ||
+                !['ready', 'refreshable'].includes(a.agyLoginStatus)),
+          };
+        }),
+      preferences: preferences,
+      // `d.model` stays the exact value a save writes; this is what the control shows the person.
+      modelDisplay: cloud ? cat && cat.defaultModel : preferences.modelLabel,
+      dshSetupError:
+        catalogState?.request.dshDesktop && (catalogState.value?.message || catalogState.load === 'error')
+          ? tcOr('runtime.dshSetupError.' + catalogState.value?.message, 'runtime.dshSetupError.default')
+          : '',
+      identityProtection: cat && cat.identityProtection,
+      follow: canFollowAccount(f) && f.accountBindingMode === 'follow',
+      overrideAccount: canFollowAccount(f) && f.accountBindingMode === 'override',
+      required: { provider: f.clientId === 'opencode' },
+      noAccount: !isDsh && !meta.accounts.length,
+      active: active,
+      fromPlugin: hasPluginRuntimes ? f.acpAgentProvider : '',
+      model: { provider: providerVM(), plugin: null },
+      runtime: !state.id || cloud ? null : memberRuntimeVM(f),
+      clientShared: cloud
+        ? null
+        : {
+            name: client && client.label,
+            plugin:
+              shared && shared.plugin
+                ? pcfModel('mrt-c:' + shared.plugin.pluginId, {
+                    plugin: shared.plugin.pluginId,
+                    fields: [
+                      Object.assign({}, shared.field, {
+                        currentValue: JSON.stringify(shared.rows),
+                        configurationMode: shared.library.configurationMode,
+                        defaultClient: shared.library.defaultClient,
+                      }),
+                    ],
+                    steps: [],
+                    installed: true,
+                  })
+                : null,
+          },
+      ext: null,
+      canonBound: !!meta.canon && !!meta.canon.bound,
+      avatarPathOpen: !!CS.voice.avPathOpen,
+      handleLock: cloud ? cat.mentionPatterns[0] : d.aliases.length === 1 ? d.aliases[0] : '',
+      ctxDirty: !!state.strategy && JSON.stringify(state.strategy) !== JSON.stringify(state.strategyOriginal),
+      hybrid: d.ctxStrat === 'hybrid',
+      // Exactly one of three states, and none at all for clients that have no Fast: editable only where the save
+      // path can write it (Codex OAuth), otherwise the recorded tier read-only, otherwise 未报告.
+      speedOn: fastEditable,
+      speedReported: !fastEditable && fastApplicable && !!f.codexSpeed,
+      speedReportedLabel: f.codexSpeed || '',
+      speedUnreported: !fastEditable && fastApplicable && !f.codexSpeed,
+      astra: /astra/.test(f.defaultModel),
+      invalid: {},
+      routing: null,
+      save: {
+        state: state.saveState,
+        error: state.saveError,
+        pendingWrite: state.pendingWrite,
+        n: n,
+        missing: missing.map(function (k) {
+          return { k: k };
+        }),
+        missingCount: missing.length,
+      },
+    };
+  }
+  VM.member = function () {
+    if (projectionNeeded && S.param) projectionNeeded.add('members:' + S.param);
+    const state = draft();
+    if (!state) return null;
+    const cat = state.member;
+    const memberForm = form();
+    return {
+      id: cat.id,
+      load: memberLoad(),
+      name: cat.nickname || cat.displayName,
+      handle: cat.mentionPatterns[0],
+      breed: cat.name,
+      model: memberForm.cloud ? cat.defaultModel : memberForm.preferences.model,
+      modelLabel: memberForm.cloud ? cat.defaultModel : memberForm.preferences.modelLabel,
+      modelSource: memberForm.cloud ? undefined : memberForm.preferences.modelSource,
+      on: !cat.roster || cat.roster.available,
+      is: { ok: !cat.roster || cat.roster.available },
+      note: cat.roster && cat.roster.reason,
+      form: memberForm,
+    };
+  };
+  VM.memberNew = function () {
+    if (projectionNeeded) projectionNeeded.add('members:new');
+    return meta
+      ? {
+          tpl: tpl,
+          load: memberLoad(),
+          tplLoad: '',
+          templates: meta.templates,
+          form: form(),
+        }
+      : null;
+  };
+  function change(e) {
+    const state = draft(),
+      key = memberFields[e.target.dataset.k] || e.target.dataset.k;
+    if (!state) return;
+    const changesRuntime = key === 'clientId' || key === 'carrier';
+    if (changesRuntime || key === 'accountRef') delete state.form.nativeClaudeSdkApproval;
+    if (changesRuntime) {
+      state.showPluginRuntimes = false;
+      const f = state.form;
+      const fields = [
+        'acpAgentProvider',
+        'accountRef',
+        'accountBindingMode',
+        'configurationSource',
+        'cliEffort',
+        'defaultModel',
+        'commandArgs',
+        'cliConfigArgs',
+        'codexSpeed',
+        'mcpSupport',
+        'provider',
+        'acpCommand',
+        'acpStartupArgs',
+        'acpTransport',
+        'acpMaxLiveProcesses',
+        'acpIdleTtlMinutes',
+        'env',
+        'agyAcpEnabled',
+        'agyNativeEnabled',
+        'standaloneClaudeReadApproval',
+        'executionApproval',
+        'agyProfileEnabled',
+        'agyAutoApprove',
+        'agyProfileId',
+        'agyHomeRoot',
+        'agyTrustedWorkspaces',
+      ];
+      state.nativeBindings ??= new Map();
+      const pair = isDshDraft(state) ? 'dsh/acp' : f.clientId + '/' + f.carrier;
+      state.nativeBindings.set(pair, Object.fromEntries(fields.map((field) => [field, f[field]])));
+    }
+    if (key === 'clientId') {
+      const f = state.form;
+      const fromDsh = isDshDraft(state);
+      if (e.target.value === 'dsh') {
+        if (fromDsh) return;
+        const runtime = dshRuntime();
+        const binding = state.dshBinding || (runtime?.installed && runtime.form);
+        if (binding) {
+          Object.assign(f, pdlClone(binding));
+          delete f.accountBindingMode;
+          commitModel(f);
+          render(true);
+        }
+        return;
+      }
+      if (fromDsh) {
+        state.dshBinding = {
+          clientId: f.clientId,
+          carrier: f.carrier,
+          configurationSource: f.configurationSource,
+          accountRef: f.accountRef,
+          acpAgentProvider: f.acpAgentProvider,
+          acpCommand: f.acpCommand,
+          acpStartupArgs: f.acpStartupArgs,
+          acpTransport: f.acpTransport,
+          env: f.env,
+          defaultModel: f.defaultModel,
+          cliEffort: f.cliEffort,
+        };
+        const { DSH_HOME, ...env } = f.env || {};
+        Object.assign(f, {
+          env: Object.keys(env).length ? env : undefined,
+          acpCommand: '',
+          acpStartupArgs: '',
+          acpTransport: 'stdio',
+          defaultModel: '',
+        });
+      }
+    }
+    const strategy = {
+      ctxStrat: 'strategy',
+      ctxWarn: 'warnThreshold',
+      ctxLine: 'actionThreshold',
+      ctxMax: 'maxCompressions',
+    };
+    if (strategy[key]) state.strategy[strategy[key]] = e.target.value;
+    else if (key === 'cxSandbox' || key === 'cxApproval')
+      state.shared[key === 'cxSandbox' ? 'sandboxMode' : 'approvalPolicy'] = e.target.value;
+    else if (typeof state.form[key] === 'boolean') state.form[key] = e.target.value === 'true';
+    else if (key === 'executionApproval') {
+      if (needsNativeClaudeApproval(state)) {
+        state.form.nativeClaudeSdkApproval = e.target.value === 'auto' ? 'auto' : undefined;
+      } else {
+        state.form.executionApproval = e.target.value || undefined;
+        if (isStandaloneClaudeReadRole(state.form) && (!state.id || !isStandaloneClaudeReadRole(state.original)))
+          state.form.standaloneClaudeReadApproval = e.target.value === 'auto' ? 'auto' : 'ask_user';
+      }
+    } else if (key === 'defaultModel') {
+      const { value, defaultValue, dataset } = e.target;
+      // The display label can replace the input value after typing or picking a provider/model route.
+      const renderedRoute = e.type === 'change' && value === defaultValue ? dataset.cur : undefined;
+      state.form[key] = e.detail?.comboValue ?? renderedRoute ?? value;
+    } else state.form[key] = e.target.value;
+    if (e.type === 'change' && (key !== 'defaultModel' || listedModel(state.form))) commitModel(state.form);
+    if (key === 'name') state.form.displayName = e.target.value;
+    if (key === 'accountRef' && e.target.value) {
+      state.form.configurationSource = 'managed_account';
+      if (canFollowAccount(state.form)) state.form.accountBindingMode = 'override';
+    } else if (key === 'accountRef') {
+      state.form.configurationSource = 'native_tool';
+    }
+    if (key === 'clientId') {
+      const client = meta.clients.find(function (row) {
+        return row.id === state.form.clientId;
+      });
+      state.form.carrier = client?.carriers[0]?.[0] ?? state.original.carrier;
+      state.form.accountRef = '';
+      state.form.cliEffort = '';
+    }
+    if (changesRuntime) {
+      const f = state.form;
+      const saved = state.nativeBindings?.get(f.clientId + '/' + f.carrier);
+      if (saved) Object.assign(f, saved);
+      else {
+        Object.assign(f, {
+          acpAgentProvider: undefined,
+          acpCommand: '',
+          acpStartupArgs: '',
+          acpTransport: 'stdio',
+          acpMaxLiveProcesses: '',
+          acpIdleTtlMinutes: '',
+        });
+        if (key === 'clientId') {
+          Object.assign(f, {
+            configurationSource: meta.blank.configurationSource,
+            accountBindingMode: undefined,
+            defaultModel: '',
+            commandArgs: '',
+            cliConfigArgs: [],
+            codexSpeed: '',
+            provider: '',
+            env: undefined,
+            agyAcpEnabled: false,
+            agyNativeEnabled: false,
+          });
+        }
+      }
+      bindPreferredPlugin(f);
+    }
+    if (!canFollowAccount(state.form)) delete state.form.accountBindingMode;
+    render(true);
+  }
+  SET_AFTER['ss.draft.{k}'] = function (v, d) {
+    draft().form[memberFields[d.k]] = v;
+  };
+  INPUTS.md = change;
+  CHANGES.md = change;
+  A.followAcc = async function () {
+    const state = draft(),
+      client = state.form.clientId;
+    if (!canFollowAccount(state.form)) return;
+    if ((await chatAction('settingsFollowRead', { clientId: client })) === false) return;
+    const selected = chatDataSnapshot.project.settings.follows[client];
+    if (selected.accountRef) {
+      state.form.accountRef = selected.accountRef;
+      state.form.accountBindingMode = 'follow';
+      state.form.configurationSource = 'managed_account';
+    }
+    render(true);
+  };
+  INPUTS.mdColor = function (e) {
+    const state = draft();
+    if (state) {
+      state.form.colorPrimary = e.target.value;
+      render(true);
+    }
+  };
+  CHANGES.memberShared = function (e) {
+    draft().shared[e.target.dataset.k] = e.target.value;
+    render(true);
+  };
+  A.memberRuntimeChoose = function () {
+    draft().showPluginRuntimes = true;
+    render(true);
+  };
+  CHANGES.memberRuntime = function (e) {
+    const state = draft(),
+      f = state.form,
+      isDsh = isDshDraft(state),
+      genericAcp = f.clientId === 'acp' && f.carrier === 'acp' && !isDsh,
+      choice = e.target.value,
+      runtime = matchingPluginRuntimesFor(f.clientId, f.carrier).find((row) => row.id === choice);
+    if (choice !== f.acpAgentProvider) delete f.nativeClaudeSdkApproval;
+    const legacyAgy =
+      genericAcp &&
+      choice === officialAgyAdapter &&
+      (!meta.windowsPluginOnlyRouting || f.acpAgentProvider === officialAgyAdapter) &&
+      meta.runtimes.find((row) => row.id === choice && row.installed && row.agyCarriers?.includes('native'));
+    const legacyTool =
+      !meta.windowsPluginOnlyRouting &&
+      !choice.startsWith('plugin:') &&
+      meta.runtimes.find((row) => row.id === choice && row.form);
+    if (legacyTool) {
+      Object.assign(f, pdlClone(legacyTool.form));
+      delete f.accountBindingMode;
+      commitModel(f);
+      render(true);
+      return;
+    }
+    if (legacyAgy) {
+      f.acpAgentProvider = choice;
+      f.acpCommand = legacyAgy.form.acpCommand;
+      f.acpStartupArgs = legacyAgy.form.acpStartupArgs;
+      f.acpTransport = legacyAgy.form.acpTransport;
+      const accounts = meta.clients.find((row) => row.id === 'acp')?.accountsByAgentProvider?.[choice];
+      if (f.accountRef && !accounts?.includes(f.accountRef)) {
+        f.accountRef = '';
+        f.configurationSource = 'native_tool';
+      }
+      delete f.accountBindingMode;
+      commitModel(f);
+      render(true);
+      return;
+    }
+    if (isDsh && choice !== officialDshAdapter) return;
+    if (!isDsh && !choice && canClearPlugin(f)) {
+      f.acpAgentProvider = null;
+      if (f.acpCommand === 'plugin-agent') f.acpCommand = '';
+    } else if (!runtime || (genericAcp && runtime.isFirstParty)) {
+      return;
+    } else {
+      f.acpAgentProvider = runtime.id;
+      if (genericAcp) {
+        f.acpCommand = 'plugin-agent';
+        f.acpStartupArgs = '';
+        f.acpTransport = 'stdio';
+      }
+    }
+    if (genericAcp && f.accountRef) {
+      const client = meta.clients.find((row) => row.id === 'acp');
+      const accounts = client?.accountsByAgentProvider?.[f.acpAgentProvider] ?? client?.accounts;
+      if (!accounts?.includes(f.accountRef)) {
+        f.accountRef = '';
+        f.configurationSource = 'native_tool';
+      }
+    }
+    state.showPluginRuntimes = false;
+    bindPreferredPlugin(f);
+    commitModel(state.form);
+    render(true);
+  };
+
+  CHANGES.memberStrategy = INPUTS.memberStrategy = function (e) {
+    draft().strategy[e.target.dataset.k] = e.target.value;
+    render(true);
+  };
+  function providerState() {
+    const state = draft(),
+      f = state.form,
+      runtime = selectedRuntime(f),
+      signature = JSON.stringify([f.clientId, f.carrier, f.acpCommand, f.acpStartupArgs]),
+      prepared = state.provider && state.provider.receipt && state.provider.signature === signature;
+    if (
+      f.configurationSource !== 'native_tool' ||
+      f.accountRef ||
+      runtime?.dshDesktop ||
+      (!state.id && dshTemplate(f)) ||
+      (!prepared && !(runtime && runtime.dshSetupSupported))
+    )
+      return null;
+    if (!state.provider || state.provider.signature !== signature) {
+      state.provider = {
+        signature: signature,
+        runtimeId: runtime.id,
+        load: '',
+        sourceProfile: 'acp',
+        profiles: ['acp', 'desktop', 'web'],
+        provider: '',
+        model: '',
+        inspection: null,
+        receipt: null,
+        tested: false,
+      };
+    }
+    return state.provider;
+  }
+  function providerVM() {
+    const s = providerState();
+    if (!s) return null;
+    const routes = s.inspection ? s.inspection.source.providers : [],
+      route = routes.find(function (row) {
+        return row.id === s.provider;
+      });
+    return {
+      sourceProfile: s.sourceProfile,
+      error: s.error,
+      load: s.load,
+      profiles: s.profiles,
+      provider: s.provider,
+      model: s.model,
+      routes: routes.map(function (row) {
+        return { v: row.id, label: row.id };
+      }),
+      models: route
+        ? route.models.map(function (row) {
+            return { v: row.id, label: row.label };
+          })
+        : [],
+      canPrepare: !!s.inspection && !!s.provider && !!s.model,
+      canTest: !!s.receipt,
+      tested: s.tested,
+    };
+  }
+  const runtimeSet = CHANGES.runtimeSet;
+  CHANGES.runtimeSet = function (e) {
+    if (!e.target.dataset.path || e.target.dataset.path.indexOf('ss.providerSetup.') !== 0) return runtimeSet(e);
+    const key = e.target.dataset.path.split('.').pop(),
+      previous = providerState(),
+      s = Object.assign({}, previous);
+    editor.provider = s;
+    s[key] = e.target.value;
+    s.receipt = null;
+    s.tested = false;
+    if (key === 'sourceProfile') s.inspection = null;
+    if (key === 'provider') {
+      const route = s.inspection.source.providers.find(function (row) {
+        return row.id === s.provider;
+      });
+      s.model = route.models.length ? route.models[0].id : '';
+    }
+    render(true);
+  };
+  A.memberProviderSetup = async function (data) {
+    if (editor && editor.catalog && editor.catalog.load === 'error') editor.catalog = null;
+    if (editor)
+      Object.keys(editor.clients).forEach(function (key) {
+        if (editor.clients[key].load === 'error') delete editor.clients[key];
+      });
+    if (!meta) return read();
+    const state = draft(),
+      s = providerState();
+    if (!s) return read();
+    const body =
+      data.op === 'inspect'
+        ? { runtimeId: s.runtimeId, sourceProfile: s.sourceProfile }
+        : data.op === 'prepare'
+          ? {
+              runtimeId: s.runtimeId,
+              sourceProfile: s.sourceProfile,
+              revision: s.inspection.revision,
+              provider: s.provider,
+              model: s.model,
+            }
+          : { id: s.receipt };
+    s.load = 'loading';
+    s.error = '';
+    if (data.op === 'inspect') {
+      s.inspection = null;
+      s.receipt = null;
+      s.tested = false;
+    }
+    render(true);
+    try {
+      const receipt = await act('memberProviderSetup', { op: data.op, value: JSON.stringify(body) });
+      if (editor !== state || providerState() !== s) return;
+      if (data.op === 'inspect') {
+        s.inspection = receipt;
+        s.profiles = receipt.profiles;
+        const route =
+          receipt.source.providers.find(function (row) {
+            return row.id === receipt.active.provider;
+          }) || receipt.source.providers[0];
+        s.provider = route ? route.id : '';
+        s.model =
+          route && route.models.length
+            ? (
+                route.models.find(function (row) {
+                  return row.id === receipt.active.model;
+                }) || route.models[0]
+              ).id
+            : '';
+        s.receipt = null;
+        s.tested = false;
+      }
+      if (data.op === 'prepare') {
+        Object.assign(state.form, receipt.launch);
+        s.signature = JSON.stringify([
+          state.form.clientId,
+          state.form.carrier,
+          state.form.acpCommand,
+          state.form.acpStartupArgs,
+        ]);
+        s.receipt = receipt.id;
+        s.tested = false;
+      }
+      if (data.op === 'test') s.tested = true;
+      s.load = '';
+    } catch (error) {
+      if (editor === state && state.provider === s) {
+        s.load = '';
+        s.error = error.message;
+        if (error.profiles) s.profiles = error.profiles;
+      }
+    }
+    render(true);
+  };
+  function clientSettingsState() {
+    const state = draft(),
+      f = state.form;
+    state.clientKey = null;
+    if (f.carrier !== 'acp' || !f.acpAgentProvider) return null;
+    const library = meta.libraries.find(function (row) {
+      return row.clients.some(function (client) {
+        return client.ref === f.acpAgentProvider;
+      });
+    });
+    if (!library || !library.configurationKey) return null;
+    const key = library.pluginId;
+    state.clientKey = key;
+    if (projectionNeeded) projectionNeeded.add('memberClient:' + key);
+    if (!state.clients[key]) {
+      state.clients[key] = {
+        key: key,
+        library: library,
+        load: 'loading',
+        rows: null,
+        original: null,
+        plugin: null,
+      };
+    }
+    return state.clients[key];
+  }
+  api.on('sources:needed', function (diff) {
+    diff.added
+      .filter(function (source) {
+        return source.indexOf('memberClient:') === 0;
+      })
+      .forEach(function (source) {
+        const state = draft(),
+          key = source.slice('memberClient:'.length),
+          client = state.clients[key],
+          library = client.library;
+        settleHold(
+          act('memberPluginRead', { id: key })
+            .then(function (plugin) {
+              if (!heldNeeded.has(source) || editor !== state) return;
+              const field = plugin.configFields.find(function (row) {
+                return row.key === library.configurationKey;
+              });
+              const raw =
+                field.currentValue === null
+                  ? field.default === undefined
+                    ? library.configurationMode === 'single'
+                      ? '{}'
+                      : '[]'
+                    : typeof field.default === 'object'
+                      ? JSON.stringify(field.default)
+                      : String(field.default)
+                  : field.currentValue;
+              client.plugin = plugin;
+              client.field = field;
+              client.rows = JSON.parse(raw);
+              client.original = JSON.stringify(client.rows);
+              client.load = '';
+            })
+            .catch(function () {
+              client.load = 'error';
+            })
+            .finally(function () {
+              return chatDataRender();
+            }),
+        );
+      });
+  });
+  function clientSettingsLoad() {
+    const client = clientSettingsState();
+    return client ? client.load : '';
+  }
+  function clientSettingsDirty(client) {
+    return client.library.configurationMode === 'single'
+      ? pcfDirty('mrt-c:' + client.key)
+      : client.rows && JSON.stringify(client.rows) !== client.original;
+  }
+  function memberLoad() {
+    const provider = providerState();
+    return (provider ? provider.load : '') || clientSettingsLoad();
+  }
+
+  function clientFor(instance) {
+    return draft().clients[instance.slice('mrt-c:'.length)];
+  }
+  function clientList(data, update) {
+    const split = data.l.lastIndexOf('|'),
+      instance = data.l.slice(0, split),
+      path = data.l.slice(split + 1).split('#');
+    const client = clientFor(instance),
+      row = client.rows[+path[1]],
+      items = (row[path[2]] || []).slice();
+    update(items);
+    row[path[2]] = items;
+    render(true);
+  }
+  const pcfOp = A.pcfOp;
+  A.pcfOp = async function (data) {
+    const instance = data.p || (data.l && data.l.slice(0, data.l.lastIndexOf('|')));
+    if (!instance || instance.indexOf('mrt-c:') !== 0) return pcfOp(data);
+    if (clientFor(instance).library.configurationMode === 'single') return pcfOp(data);
+    if (data.op === 'add' || data.op === 'del')
+      return clientList(data, function (items) {
+        if (data.op === 'add') items.push('');
+        else items.splice(+data.i, 1);
+      });
+    const client = clientFor(instance);
+    if (data.op === 'recCheck') {
+      const row = client.rows[+data.i];
+      (client.checks || (client.checks = {}))[row.id] = await pcfCheckRecord(row.bootstrapRoot);
+    }
+    if (data.op === 'recAdd') {
+      const preset = client.library.presets.find(function (row) {
+        return row.id === data.preset;
+      });
+      const profile = preset
+        ? pdlClone(preset)
+        : { id: 'client-' + PLATFORM.uuid(), name: '', command: '', startupArgs: [] };
+      let id = profile.id,
+        n = 2;
+      while (
+        client.rows.some(function (row) {
+          return row.id === id;
+        })
+      )
+        id = profile.id + '-' + n++;
+      profile.id = id;
+      client.rows.push(profile);
+    }
+    if (data.op === 'recDel') client.rows.splice(+data.i, 1);
+    render(true);
+  };
+  const pcfRecIn = INPUTS.pcfRecIn;
+  INPUTS.pcfRecIn = function (e) {
+    const target = e.target;
+    if (target.dataset.p.indexOf('mrt-c:') !== 0) return pcfRecIn(e);
+    if (clientFor(target.dataset.p).library.configurationMode === 'single') return pcfRecIn(e);
+    const path = target.dataset.k.split('#');
+    const row = clientFor(target.dataset.p).rows[+path[1]];
+    if (path[2] === 'bootstrapRoot' && !target.value) delete row.bootstrapRoot;
+    else row[path[2]] = target.value;
+    render(true);
+  };
+  const pcfListIn = INPUTS.pcfListIn;
+  INPUTS.pcfListIn = function (e) {
+    const value = e.target.dataset.draft,
+      split = value.lastIndexOf(':'),
+      list = value.slice(0, split);
+    if (list.indexOf('mrt-c:') !== 0) return pcfListIn(e);
+    if (clientFor(list.slice(0, list.lastIndexOf('|'))).library.configurationMode === 'single') return pcfListIn(e);
+    return clientList({ l: list }, function (items) {
+      items[+value.slice(split + 1)] = e.target.value;
+    });
+  };
+  A.pickTpl = async function (data) {
+    const state = draft();
+    try {
+      state.form = await act('memberTemplate', { id: data.id, value: JSON.stringify(state.form) });
+      state.showPluginRuntimes = false;
+      bindPreferredPlugin(state.form);
+      tpl = data.id;
+      render(true);
+    } catch (error) {
+      if (error.name !== 'PdlReadError') toast(error.message, null, 'danger');
+    }
+  };
+  CHANGES.pickTpl = function (e) {
+    return A.pickTpl({ id: e.target.value });
+  };
+  function chips(data) {
+    const field = dlgFieldById(data.for);
+    if (field && field.chips)
+      return {
+        values: field.chips.vals,
+        put: function (values) {
+          dlgSync();
+          field.chips.vals = values;
+          S.dialog.error = '';
+        },
+      };
+    // The @ names and the specialty tags are each a comma list on the member form.
+    const list = editor && { aliases: 'mentionPatterns', tags: 'strengths' }[data.k];
+    if (list)
+      return {
+        values: splitList(editor.form[list]),
+        put: function (values) {
+          editor.form[list] = values.join(', ');
+        },
+      };
+    return null;
+  }
+  A.chipAdd = function (data) {
+    const target = chips(data);
+    if (!target) return;
+    let value = data.v.trim();
+    if (data.kind === 'handle' && value[0] !== '@') value = '@' + value;
+    if (target.values.indexOf(value) >= 0) return fieldErr(data.for + '-in', tc('memberForm.tags.err', value));
+    target.put(target.values.concat([value]));
+    render(true);
+    focusField(data.for + '-in');
+  };
+  A.chipDel = function (data) {
+    const target = chips(data);
+    if (target) {
+      target.put(
+        target.values.filter(function (value) {
+          return value !== data.v;
+        }),
+      );
+      render(true);
+    }
+  };
+  api.on('member:save', function (update) {
+    if (!editor || editor.key !== update.key) return;
+    const state = editor;
+    state.saveState = update.state;
+    state.saveError = update.error;
+    state.pendingWrite = update.draft.pendingWrite || null;
+    if (update.draft.baseline) {
+      state.member = update.draft.baseline;
+      state.revision = state.member.configurationRevision;
+    }
+    if (update.error === 'recovered_draft') {
+      const form = pdlClone(update.draft.form);
+      Object.keys(state.form).forEach(function (key) {
+        if (JSON.stringify(state.form[key]) !== JSON.stringify(state.submitted[key])) form[key] = state.form[key];
+      });
+      state.form = form;
+    }
+    if (update.error && update.draft.baseline) {
+      state.original = update.baselineForm;
+      state.id = state.member.id;
+      state.key = state.id;
+      if (S.route === 'memberNew') go('member-' + state.id);
+    }
+    return chatDataRender();
+  });
+  FORMS.member = async function () {
+    const state = draft();
+    if (state.saveState !== 'idle') return;
+    if (form().preferences && form().preferences.invalidEffort) return;
+    if (
+      !state.pendingWrite &&
+      isStandaloneClaudeReadRole(state.form) &&
+      (!state.id || !isStandaloneClaudeReadRole(state.original))
+    ) {
+      const previous = state.member?.executionApproval;
+      state.form.executionApproval =
+        state.form.standaloneClaudeReadApproval ?? (previous === 'auto' ? 'ask_user' : previous);
+    }
+    state.submitted = pdlClone(state.form);
+    state.saveState = state.pendingWrite ? 'checking' : 'saving';
+    state.saveError = '';
+    render(true);
+    try {
+      const client = clientSettingsState();
+      if (client && clientSettingsDirty(client)) {
+        client.plugin = await act('memberPluginSave', {
+          plugin: JSON.stringify(client.plugin),
+          key: client.library.configurationKey,
+          value:
+            client.library.configurationMode === 'single'
+              ? pcfRaw('mrt-c:' + client.key, client.field.key)
+              : JSON.stringify(client.rows),
+          fixedClient: client.library.defaultClient ? JSON.stringify(client.library.defaultClient) : '',
+        });
+        client.original = client.plugin.configFields.find(function (field) {
+          return field.key === client.library.configurationKey;
+        }).currentValue;
+        if (client.library.configurationMode === 'single') client.rows = JSON.parse(client.original);
+      }
+      const receipt = await act('memberSave', {
+        id: state.id,
+        expectedRevision: state.revision || '',
+        value: JSON.stringify(state.submitted),
+        shared:
+          JSON.stringify(state.shared) !== JSON.stringify(state.sharedOriginal)
+            ? JSON.stringify({
+                sandboxMode: state.shared.sandboxMode,
+                approvalPolicy: state.shared.approvalPolicy,
+                baseline: state.sharedOriginal,
+              })
+            : '',
+      });
+      if (editor !== state) return;
+      state.saveState = 'saving';
+      const edited = JSON.stringify(state.form) !== JSON.stringify(state.submitted);
+      state.id = receipt.id;
+      state.key = receipt.id;
+      state.member = receipt;
+      state.revision = receipt.configurationRevision;
+      state.original = state.submitted;
+      state.sharedOriginal = pdlClone(state.shared);
+      if (state.strategy && JSON.stringify(state.strategy) !== JSON.stringify(state.strategyOriginal)) {
+        state.strategy = await act('memberStrategySave', { id: receipt.id, value: JSON.stringify(state.strategy) });
+        state.strategyOriginal = pdlClone(state.strategy);
+      }
+      if (!edited) editor = null;
+      await read();
+      go('member-' + receipt.id);
+    } catch (error) {
+      if (error.code === 'configuration_revision_conflict' && editor === state && !state.pendingWrite) {
+        const latest = cats().find(function (cat) {
+          return cat.id === state.id;
+        });
+        if (latest?.configurationRevision && latest.configurationRevision !== state.revision) {
+          const form = pdlClone(latest.form);
+          Object.keys(state.form).forEach(function (key) {
+            if (JSON.stringify(state.form[key]) !== JSON.stringify(state.original[key])) form[key] = state.form[key];
+          });
+          state.form = form;
+          state.original = pdlClone(latest.form);
+          state.member = latest;
+          state.revision = latest.configurationRevision;
+        }
+      }
+      if (!state.saveError) state.saveError = error.code || error.message;
+    } finally {
+      state.saveState = 'idle';
+      if (editor === state) render(true);
+    }
+  };
+  VM.ownerProfile = function () {
+    const owner = model().owner;
+    return {
+      name: owner.name,
+      avatar: owner.avatar,
+      mentions: owner.mentionPatterns.join('  '),
+      primary: (owner.color && owner.color.primary) || '',
+      secondary: (owner.color && owner.color.secondary) || '',
+    };
+  };
+  A.ownerSave = async function (data) {
+    const owner = model().owner,
+      d = data.dialog,
+      field = function (id) {
+        return d.fields.find(function (f) {
+          return f.id === id;
+        });
+      },
+      name = (d ? field('ow-name').value : val('ow-name')).trim(),
+      tags = d
+        ? field('ow-tags').chips.vals
+        : Array.from(
+            new Set(
+              val('ow-tags')
+                .split(/[\s,，]+/)
+                .filter(Boolean)
+                .map(function (t) {
+                  return t[0] === '@' ? t : '@' + t;
+                }),
+            ),
+          ),
+      primary = d ? field('c1').value : val('c1');
+    if (!name) throw new Error(tc('settings.notifications.emptyName'));
+    if (!tags.length) throw new Error(tc('settings.notifications.handleRequired'));
+    const body = {
+      name: name,
+      aliases: d ? field('ow-alias').chips.vals : owner.aliases || [],
+      mentionPatterns: tags,
+      avatar: (d ? field('ow-ava').value : val('ow-ava')) || owner.avatar || null,
+      color: primary
+        ? { primary: primary, secondary: d ? (owner.color ? owner.color.secondary : primary) : val('ow-secondary') }
+        : null,
+    };
+    if (d && field('ow-nickname').value.trim() !== d.args.nickname)
+      body.nickname = field('ow-nickname').value.trim() || null;
+    await act('ownerSave', { value: JSON.stringify(body) });
+  };
+  FORMS.ownerProfile = function () {
+    return A.ownerSave({});
+  };
+  A.ownerOpen = function () {
+    const owner = model().owner;
+    let d = {
+      kind: 'owner',
+      args: {
+        name: owner.name,
+        nickname: owner.nickname || '',
+        lead: { name: owner.name, color: owner.color && owner.color.primary },
+        aliases: owner.aliases || [],
+        tags: owner.mentionPatterns,
+        avatar: owner.avatar,
+      },
+      on: async function () {
+        return A.ownerSave({ dialog: d });
+      },
+    };
+    dialog(d);
+    d = S.dialog;
+  };
+  S.nativeSetup = null;
+  S.nativeSetupFrom = null;
+  let nativeRetryTimer;
+  beforeRender(function () {
+    const setup = S.nativeSetup;
+    if (setup && (!S.popOn.nativeSetup || S.route !== setup.route)) {
+      if (nativeRetryTimer !== undefined) clearTimeout(nativeRetryTimer);
+      nativeRetryTimer = undefined;
+      if (setup.readiness?.state === 'starting') S.popOn.nativeSetup = false;
+    }
+    if (S.popOn.nativeSetup && !S.nativeSetup) {
+      if (!S.nativeSetupFrom) S.nativeSetupFrom = S.route === 'members' ? 'members' : 'guide';
+      A.nativeDetect({ refresh: false });
+    }
+    if (!S.popOn.nativeSetup && S.nativeSetup && !S.nativeSetup.entering) {
+      if (S.nativeSetup.busy && S.nativeSetup.readiness?.state !== 'starting') {
+        S.popOn.nativeSetup = true;
+        return;
+      }
+      const from = S.nativeSetupFrom;
+      S.nativeSetup = null;
+      S.nativeSetupFrom = null;
+      if (from === 'guide') settleHold(chatAction('guideEntryDismiss'));
+    }
+  });
+
+  function nativeRuntimeState(runtime) {
+    if (runtime.selectable) return runtime.readyForQuickStart === false ? 'needsConfig' : 'ready';
+    if (runtime.readiness?.status === 'login_required') return 'loginRequired';
+    if (runtime.readiness?.status === 'error') return 'partialFailure';
+    if (runtime.discoveryStatus === 'adapter_missing') return 'unsupported';
+    if (runtime.installed === false) return 'unavailable';
+    return 'needsConfig';
+  }
+
+  async function nativeRuntimePreferences(row, runtime, changes) {
+    row.loading = true;
+    row.error = '';
+    try {
+      const reply = await act('qsRuntimeModels', {
+        value: JSON.stringify({ slot: row.slot, runtime, ...changes }),
+      });
+      row.slot = reply.slot;
+      row.runtime = reply.slot.runtime;
+      row.capabilities = reply.capabilities;
+      row.modelInput = undefined;
+    } catch (error) {
+      row.error = error.message;
+    } finally {
+      row.loading = false;
+    }
+  }
+
+  A.nativeDetect = function (data) {
+    const previous = S.nativeSetup;
+    if (previous?.busy || previous?.rows.some((row) => row.loading)) return;
+    if (nativeRetryTimer !== undefined) clearTimeout(nativeRetryTimer);
+    nativeRetryTimer = undefined;
+    const setup = (S.nativeSetup = {
+      route: S.route,
+      retryCount: data.retry ? previous.retryCount + 1 : 0,
+      journeyId: previous?.journeyId || PLATFORM.uuid(),
+      rows: previous?.rows || [],
+      detectedRuntimes: data.retry && previous ? previous.detectedRuntimes : [],
+      readiness: data.retry && previous ? previous.readiness : null,
+      partialFailures: data.retry && previous ? previous.partialFailures : [],
+      busy: true,
+      submitError: '',
+      failedPartner: null,
+    });
+    return settleHold(
+      act('nativeDetect', { journeyId: setup.journeyId, refresh: String(data.refresh !== false) })
+        .then(async function (result) {
+          if (S.nativeSetup !== setup) return;
+          const starting = result.readiness?.state === 'starting';
+          const answered = result.detectedRuntimes || [];
+          setup.detectedRuntimes =
+            starting && previous?.detectedRuntimes?.length
+              ? answered.concat(
+                  previous.detectedRuntimes.filter((runtime) => !answered.some((next) => next.id === runtime.id)),
+                )
+              : answered;
+          setup.readiness = result.readiness;
+          setup.occupiedAliases = result.occupiedAliases || (starting && previous?.occupiedAliases) || [];
+          setup.partialFailures = result.partialFailures || [];
+          setup.singleClientReuseMode = result.singleClientReuseMode;
+          const refreshed = result.roleSlots.map(function (slot) {
+            const old = previous?.rows.find((row) => row.slot.id === slot.id);
+            if (old?.created || old?.slot.creationForm) return old;
+            const runtime = setup.detectedRuntimes.find((item) => item.selectable && item.id === old?.slot.runtime?.id);
+            return {
+              slot: old
+                ? {
+                    ...slot,
+                    selected: old.slot.selected,
+                    initialModelIndex: undefined,
+                    ...(runtime
+                      ? {
+                          runtime: old.slot.runtime,
+                          customModel: old.slot.customModel,
+                          serviceTier: old.slot.serviceTier,
+                        }
+                      : {}),
+                    form: runtime
+                      ? old.slot.form
+                      : {
+                          ...slot.form,
+                          ...Object.fromEntries(
+                            [
+                              'name',
+                              'displayName',
+                              'nickname',
+                              'mentionPatterns',
+                              'roleDescription',
+                              'personality',
+                            ].map((key) => [key, old.slot.form[key]]),
+                          ),
+                        },
+                  }
+                : slot,
+              adjusting: old?.adjusting,
+              runtime: runtime || slot.runtime,
+            };
+          });
+          const refreshedIds = new Set(refreshed.map((row) => row.slot.id));
+          const preserved =
+            starting && previous?.rows?.length
+              ? previous.rows.filter(
+                  (row) =>
+                    !row.created &&
+                    !row.slot.creationForm &&
+                    !refreshedIds.has(row.slot.id) &&
+                    row.slot.runtime &&
+                    setup.detectedRuntimes.some((runtime) => runtime.id === row.slot.runtime.id),
+                )
+              : [];
+          setup.rows = refreshed.concat(
+            preserved,
+            setup.rows.filter((row) => (row.created || row.slot.creationForm) && !refreshedIds.has(row.slot.id)),
+          );
+          await Promise.all(
+            setup.rows
+              .filter(
+                (row) =>
+                  row.runtime &&
+                  !row.created &&
+                  !row.slot.creationForm &&
+                  (row.slot.selected || !row.slot.supplemental),
+              )
+              .map((row) => nativeRuntimePreferences(row, row.runtime)),
+          );
+        })
+        .catch(function (error) {
+          if (S.nativeSetup === setup) setup.submitError = error.message;
+        })
+        .finally(function () {
+          setup.busy = false;
+          const readyCount = setup.detectedRuntimes.filter((runtime) => runtime.selectable).length;
+          const retryable =
+            setup.readiness?.state === 'starting' ||
+            (setup.readiness?.state === 'ready' && (setup.partialFailures || []).length > 0 && readyCount === 0);
+          if (
+            S.nativeSetup === setup &&
+            S.popOn.nativeSetup &&
+            S.route === setup.route &&
+            !setup.submitError &&
+            retryable &&
+            setup.retryCount < 3
+          ) {
+            const retryDelayMs = 500 * 3 ** setup.retryCount;
+            nativeRetryTimer = setTimeout(function () {
+              nativeRetryTimer = undefined;
+              if (S.nativeSetup === setup && S.popOn.nativeSetup && S.route === setup.route)
+                return A.nativeDetect({ refresh: false, retry: true });
+            }, retryDelayMs);
+          }
+          return chatDataRender();
+        }),
+    );
+  };
+
+  VM.nativeSetup = function () {
+    const g = S.nativeSetup;
+    if (!g) return null;
+    const readyRuntimes = g.detectedRuntimes.filter((runtime) => runtime.selectable);
+    const busy = g.busy || g.rows.some((row) => row.loading);
+    const detectedRuntimes = g.detectedRuntimes.map(function (runtime) {
+      const state = nativeRuntimeState(runtime);
+      return {
+        id: runtime.id,
+        label: runtime.label,
+        state,
+        selectable: runtime.selectable,
+        statusLabel: tc('nativeSetup.' + state),
+        loginCommand: runtime.readiness?.loginCommand,
+      };
+    });
+    const runtimeOptions = [
+      { v: '', label: tc('nativeSetup.chooseClient'), why: tc('nativeSetup.chooseClient') },
+    ].concat(
+      detectedRuntimes.map((runtime) => ({
+        v: runtime.id,
+        label: runtime.label,
+        why: runtime.selectable ? '' : runtime.statusLabel,
+      })),
+    );
+    const aliases = new Set(g.occupiedAliases);
+    const conflicts = new Set();
+    const owners = new Map();
+    g.rows.forEach(function ({ slot, created }) {
+      if (!slot.selected || !slot.selectable) return;
+      const handles = created?.mentionPatterns || splitList(slot.form.mentionPatterns);
+      if (!handles.length) conflicts.add(slot.id);
+      handles.forEach(function (handle) {
+        const key = '@' + handle.replace(/^@/, '').trim().toLowerCase();
+        const owner = owners.get(key);
+        if (key === '@' || aliases.has(key) || (owner && owner !== slot.id)) conflicts.add(slot.id);
+        if (owner && owner !== slot.id) conflicts.add(owner);
+        owners.set(key, slot.id);
+      });
+    });
+    const options = (values, label) =>
+      values?.length
+        ? values.map(({ value, label: text }) => ({ v: value, label: value === '' ? label : text }))
+        : [{ v: '', label }];
+    const rows = g.rows.map(function (row, index) {
+      const p = row.slot;
+      const form = p.form;
+      const caps = row.capabilities;
+      const existingId = row.created?.id || p.existingId;
+      const selectable = p.selectable && !existingId && !p.identityConflict;
+      const locked = g.busy || row.loading || !!existingId || !!p.creationForm;
+      const disabled = locked || !selectable;
+      const fieldIds = Object.fromEntries(
+        [
+          'runtime',
+          'model',
+          'effort',
+          'speed',
+          'carrier',
+          'account',
+          'nickname',
+          'handle',
+          'roleDescription',
+          'personality',
+        ].map((key) => [key, 'native-' + p.id + '-' + key]),
+      );
+      const unavailable = tc('nativeSetup.needsConfig');
+      const follow = tc('nativeSetup.followNative');
+      const modelOptions = options(caps?.modelOptions, caps ? follow : unavailable);
+      if (caps && !modelOptions.some(({ v }) => v === '')) modelOptions.unshift({ v: '', label: follow });
+      const accountOptions = caps?.accountOptions?.some(({ value }) => !!value)
+        ? options(caps.accountOptions, follow)
+        : null;
+      const speed = caps?.speed;
+      const fastUnavailable = speed?.fastDisabledReason ? tc('nativeSetup.fastUnavailable') : '';
+      const speedOptions =
+        speed &&
+        options(speed.options, follow).map((option) =>
+          option.v === 'standard' ? { ...option, label: tc('nativeSetup.standard') } : option,
+        );
+      if (fastUnavailable) speedOptions.push({ v: 'fast', label: tc('nativeSetup.fast'), why: fastUnavailable });
+      return {
+        id: p.id,
+        name: form.displayName,
+        avatar: { name: form.displayName, avatarPath: form.avatar, tint: (index % 5) + 1 },
+        roleLabel: p.roleLabel,
+        supplemental: p.supplemental,
+        form,
+        handle: form.mentionPatterns,
+        runtimeOptions,
+        modelInput: row.modelInput ?? form.defaultModel,
+        modelPlaceholder: caps ? follow : unavailable,
+        modelOptions,
+        effortOptions: options(
+          caps?.effortOptions,
+          caps?.effortOptions?.length ? follow : caps ? tc('nativeSetup.managedEffort') : unavailable,
+        ),
+        accountOptions,
+        accountDisabled: locked || !p.runtime?.selectable || (accountOptions?.length ?? 0) < 2,
+        runtimeDisabled: locked || !readyRuntimes.length,
+        selectionDisabled: locked || (!p.selected && !selectable),
+        modelDisabled: locked || !p.runtime?.selectable || !caps,
+        effortDisabled: disabled || !caps?.effortOptions?.length,
+        speedOptions,
+        serviceTier: p.serviceTier || '',
+        hasExtras: !!(
+          speed ||
+          caps?.carrierOptions?.length ||
+          accountOptions ||
+          caps?.modelRequired ||
+          caps?.defaultModelLabel ||
+          caps?.defaultEffortLabel
+        ),
+        carrier: form.carrier,
+        carrierDisabled: locked || !p.runtime?.selectable,
+        carrierOptions: caps?.carrierOptions?.length ? options(caps.carrierOptions) : null,
+        identityConflict: p.identityConflict,
+        aliasConflict: !existingId && conflicts.has(p.id),
+        identityFields: ['nickname', 'mentionPatterns', 'roleDescription', 'personality'].map((key) => ({
+          id: fieldIds[key === 'mentionPatterns' ? 'handle' : key],
+          key,
+          label: tc(key === 'mentionPatterns' ? 'nativeSetup.handle' : 'memberForm.fields.' + key),
+          value: form[key],
+          rows: key === 'personality' ? 3 : 0,
+          disabled,
+        })),
+        runtime: p.runtime,
+        selected: p.selected,
+        existingId,
+        selectable,
+        disabled,
+        loading: row.loading,
+        capabilities: caps,
+        effortManaged: !!caps && caps.effortOptions === null,
+        adjusting: !!row.adjusting,
+        error: row.error,
+        fieldIds,
+      };
+    });
+    const selected = rows.filter((row) => row.selected && !row.existingId);
+    const guide = S.nativeSetupFrom === 'guide';
+    const hasCreated = g.rows.some((row) => row.created);
+    return {
+      items: rows.filter((row) => !row.supplemental || row.selected || row.existingId),
+      supplemental: rows.filter((row) => row.supplemental && !row.selected && !row.existingId),
+      detectedRuntimes,
+      showDetectionSummary: !g.busy && (!g.readiness || g.readiness.state === 'ready'),
+      noClients: !g.busy && !readyRuntimes.length && (!g.readiness || g.readiness.state === 'ready'),
+      showSupplemental: rows.some((row) => row.supplemental && !row.selected && !row.existingId),
+      readyRuntimes,
+      readyCount: readyRuntimes.filter((runtime) => runtime.readyForQuickStart !== false).length,
+      totalCount: g.detectedRuntimes.length,
+      singleClientReuseMode: g.singleClientReuseMode,
+      createLabel: tc(
+        hasCreated ? 'nativeSetup.continue' : guide ? 'nativeSetup.createGuide' : 'nativeSetup.create',
+        selected.length,
+      ),
+      busy,
+      guide,
+      createDisabled:
+        busy ||
+        !selected.length ||
+        selected.some((row) => !row.selectable || !row.capabilities || row.error || row.aliasConflict),
+      canEnter: !selected.length && hasCreated,
+      submitError: g.submitError,
+      failedPartner: g.failedPartner,
+      readiness: g.readiness && g.readiness.state !== 'ready' ? g.readiness : null,
+      partialFailureCount: (g.partialFailures || []).length,
+    };
+  };
+
+  A.nativeCopyLogin = function (data) {
+    const command = S.nativeSetup.detectedRuntimes.find((runtime) => runtime.id === data.id)?.readiness?.loginCommand;
+    if (command) return copyText(command);
+  };
+
+  A.nativeSelect = async function (data) {
+    const setup = S.nativeSetup;
+    const row = setup.rows.find((item) => item.slot.id === data.id);
+    if (
+      setup.busy ||
+      row.loading ||
+      row.created ||
+      row.slot.creationForm ||
+      (!row.slot.selected && !row.slot.selectable)
+    )
+      return;
+    row.slot.selected = !row.slot.selected;
+    if (row.slot.selected && !row.capabilities) {
+      const update = nativeRuntimePreferences(row, row.runtime || row.slot.runtime);
+      render(true);
+      await update;
+    }
+    render(true);
+  };
+
+  A.nativeAdjust = function (data) {
+    const row = S.nativeSetup.rows.find((item) => item.slot.id === data.id);
+    row.adjusting = !row.adjusting;
+    render(true);
+  };
+
+  INPUTS.nativeIdentity = function (e) {
+    const { id, k } = e.target.dataset;
+    const row = S.nativeSetup.rows.find((item) => item.slot.id === id);
+    if (S.nativeSetup.busy || row.loading || row.created || row.slot.creationForm) return;
+    row.slot.form[k] = e.target.value;
+    if (k === 'nickname') row.slot.form.displayName = e.target.value;
+  };
+  CHANGES.nativeIdentity = function (e) {
+    INPUTS.nativeIdentity(e);
+    render(true);
+  };
+
+  INPUTS.nativeModelInput = function (e) {
+    const row = S.nativeSetup.rows.find((item) => item.slot.id === e.target.dataset.id);
+    row.modelInput = e.target.value;
+  };
+
+  CHANGES.nativePreference = async function (e) {
+    const { id, k } = e.target.dataset;
+    const picked = e.detail?.comboValue;
+    const value = picked ?? e.target.value;
+    const setup = S.nativeSetup;
+    const row = setup.rows.find((item) => item.slot.id === id);
+    if (setup.busy || row.loading || row.created || row.slot.creationForm) return;
+    if (k === 'effort') {
+      row.slot.form.cliEffort = value;
+    } else if (k === 'speed') {
+      row.slot.serviceTier = value;
+    } else {
+      const runtime = k === 'runtime' ? setup.detectedRuntimes.find((item) => item.id === value) : row.slot.runtime;
+      const changes = k === 'runtime' ? {} : { [k]: value };
+      if (k === 'model') {
+        row.modelInput = value;
+        changes.model = value.trim();
+        if (picked === undefined && changes.model) changes.customModel = true;
+      }
+      const update = nativeRuntimePreferences(row, runtime, changes);
+      render(true);
+      await update;
+    }
+    render(true);
+  };
+
+  A.nativeCreate = async function () {
+    const setup = S.nativeSetup;
+    if (VM.nativeSetup().createDisabled) return;
+    setup.busy = true;
+    setup.submitError = '';
+    setup.failedPartner = null;
+    render(true);
+    let active;
+    try {
+      for (const row of setup.rows.filter(
+        ({ slot, created }) =>
+          slot.selected && slot.selectable && !created && !slot.existingId && !slot.identityConflict,
+      )) {
+        active = row.slot;
+        active.creationForm ||= pdlClone(active.form);
+        row.created = await act('nativeCreate', { journeyId: setup.journeyId, value: JSON.stringify(active) });
+      }
+      await finishNativeSetup(setup);
+    } catch (error) {
+      setup.submitError = error.message;
+      if (active) setup.failedPartner = { name: active.form.displayName, client: active.runtime.label };
+    } finally {
+      setup.busy = false;
+      render(true);
+    }
+  };
+
+  A.nativeReadinessAction = function (data) {
+    if (data?.action === 'retry') return A.nativeDetect({ refresh: true });
+    if (S.nativeSetup.busy) return;
+    S.popOn.nativeSetup = false;
+    S.nativeSetup = null;
+    S.nativeSetupFrom = null;
+    go('ext');
+    render(true);
+  };
+
+  async function finishNativeSetup(setup) {
+    if (S.nativeSetupFrom === 'guide') {
+      const cats = setup.rows
+        .filter((row) => row.created)
+        .map(({ created, slot, capabilities }) => ({
+          id: created.id,
+          name: created.nickname || created.displayName || created.name || slot.form.displayName,
+          handle: created.mentionPatterns?.[0] || slot.form.mentionPatterns,
+          model: created.defaultModel || capabilities.defaultModelLabel,
+          effort: created.cli?.effort || capabilities.defaultEffortLabel,
+          speed: created.cli?.serviceTier,
+          carrier: slot.form.carrier,
+          roleLabel: slot.roleLabel,
+        }));
+      setup.entering = true;
+      try {
+        if (!(await A.qsEnter({ cats, from: 'guide' }))) {
+          S.popOn.nativeSetup = true;
+          return;
+        }
+      } finally {
+        setup.entering = false;
+      }
+    } else {
+      await read();
+    }
+    S.nativeSetup = null;
+    S.nativeSetupFrom = null;
+    S.popOn.nativeSetup = false;
+  }
+
+  A.nativeSetupSkip = function () {
+    if (S.nativeSetup.busy && S.nativeSetup.readiness?.state !== 'starting') return;
+    if (nativeRetryTimer !== undefined) clearTimeout(nativeRetryTimer);
+    nativeRetryTimer = undefined;
+    const from = S.nativeSetupFrom;
+    S.nativeSetup = null;
+    S.nativeSetupFrom = null;
+    S.popOn.nativeSetup = false;
+    if (from === 'guide') settleHold(chatAction('guideEntryDismiss'));
+    render(true);
+  };
+
+  A.nativeSetupDone = async function () {
+    const setup = S.nativeSetup;
+    if (setup.busy) return;
+    setup.busy = true;
+    try {
+      await finishNativeSetup(setup);
+    } finally {
+      setup.busy = false;
+      render(true);
+    }
+  };
+
+  A.memberCloudRestore = async function () {
+    const state = draft();
+    try {
+      const receipt = await act('memberCloudRestore', { id: state.id, expectedRevision: state.revision });
+      state.member = receipt;
+      state.revision = receipt.configurationRevision;
+      state.form = pdlClone(receipt.form);
+      state.original = pdlClone(receipt.form);
+      state.saveError = '';
+    } catch (error) {
+      state.saveError = error.code || error.message;
+    }
+    render(true);
+  };
+  A.canonAvatarOpen = function (data) {
+    const c = meta.canon;
+    dialog({
+      kind: 'canonAvatar',
+      args: {
+        current: c.current,
+        versions: c.versions.map(function (v) {
+          return Object.assign({}, v, { superseded: !!v.supersededReason });
+        }),
+      },
+      on: function () {
+        return A.canonAvatar({ id: data.id, version: picked('canon-v'), reason: val('dlg-in') }, fileOf('canon-file'));
+      },
+    });
+  };
+  A.canonAvatar = async function (data, file) {
+    const c = meta.canon,
+      reason = data.reason.trim();
+    if (!reason) throw new Error(tc('hub.detail.reason'));
+    const selected = c.versions.find(function (v) {
+      return v.id === data.version;
+    });
+    if (!file && !selected) throw new Error(tc('common.select'));
+    const body = { operationId: PLATFORM.uuid(), reason: reason, expectedBindingRevision: c.bindingRevision };
+    if (!file) {
+      body.indexedVersionRef = selected.id;
+      body.expectedAssetRevision = selected.assetRevision;
+    }
+    meta.canon = await act('memberCanonSave', { id: data.id, value: JSON.stringify(body) }, file);
+    editor.form.avatar = editor.original.avatar = meta.canon.avatar;
+    editor.revision = cats().find(function (cat) {
+      return cat.id === data.id;
+    }).configurationRevision;
+    render(true);
+  };
+  document.addEventListener('change', async function (e) {
+    const target = e.target;
+    if (
+      target.type === 'file' &&
+      target.files &&
+      target.files[0] &&
+      memberFields[target.dataset.k] === 'voiceRefAudio' &&
+      target.closest('#mform')
+    ) {
+      const editing = editor;
+      try {
+        const receipt = await act('memberRefAudioUpload', {}, target);
+        editing.form.voiceRefAudio = receipt.url;
+        render(true);
+      } catch (error) {
+        toast(error.message, null, 'danger');
+      }
+      return;
+    }
+    if (target.type !== 'file' || !target.files || !target.files[0] || !target.closest('.ava-up')) return;
+    const owner =
+      S.dialog &&
+      S.dialog.fields &&
+      S.dialog.fields.find(function (row) {
+        return row.id === 'ow-ava';
+      });
+    const editing = editor;
+    if (!owner && (!editor || !target.closest('#mform'))) return;
+    try {
+      const url = await act('avatarUpload', {}, target);
+      if (owner) {
+        owner.value = url;
+        owner.avatar.lead.avatarPath = api.file(url);
+      } else editing.form.avatar = url;
+      render(true);
+    } catch (error) {
+      if (owner) dlgError(error.message);
+      else toast(error.message, null, 'danger');
+    }
+  });
+}

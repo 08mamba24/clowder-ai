@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -6,7 +7,14 @@ const { apiFetch, addMessage } = vi.hoisted(() => ({ apiFetch: vi.fn(), addMessa
 vi.mock('@/utils/api-client', () => ({ apiFetch }));
 vi.mock('@/hooks/useChatCommands', () => ({ useChatCommands: () => ({ processCommand: async () => false }) }));
 vi.mock('@/stores/chatStore', () => {
-  const state = { currentThreadId: 'other-thread', addMessageToThread: addMessage };
+  const state = {
+    currentThreadId: 'other-thread',
+    addMessageToThread: addMessage,
+    patchThreadMessage: vi.fn(),
+    removeThreadMessage: vi.fn(),
+    clearThreadMessageDeletion: vi.fn(),
+    getThreadState: () => ({ messages: [] }),
+  };
   return {
     useChatStore: Object.assign((select: (s: typeof state) => unknown) => select(state), { getState: () => state }),
   };
@@ -59,7 +67,9 @@ describe('recoverable first-message admission preserves canonical send', () => {
         await send('hello', undefined, 'created-thread', undefined, 'reply-1', undefined, ['codex'], options),
       ).toBe(true);
     });
-    const bodies = apiFetch.mock.calls.map((call) => JSON.parse(call[1].body));
+    const bodies = apiFetch.mock.calls
+      .filter((call) => call[0] === '/api/messages')
+      .map((call) => JSON.parse(call[1].body));
     expect(bodies[0]).toEqual(bodies[1]);
     expect(bodies[0]).toMatchObject({
       threadId: 'created-thread',

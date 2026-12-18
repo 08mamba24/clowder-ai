@@ -45,6 +45,8 @@ import { reconcileOwnedTaskWaits } from './callback-task-reconciliation.js';
 import { admissionSourceContext, assertDirectAdmissionSourceCustody } from './entrusted-work-source-custody.js';
 import { type LiveTaskAuthority, withLiveTaskAuthority } from './live-task-authority.js';
 
+const TASK_CALLBACK_AUTHORITY_RETIRED = 'TASK_CALLBACK_AUTHORITY_RETIRED';
+
 // F193-E1: shared refine — single source for status-dependent dispatch gate validation.
 // dispatched → require both dispatchedThreadId AND dispatchedMessageId (trace IDs).
 // not_dispatched → require non-empty reason.
@@ -205,14 +207,23 @@ export function registerCallbackTaskRoutes(
     developmentDocuments?: DevelopmentScopeDocuments;
     liveTaskAuthority?: LiveTaskAuthority;
     ordinaryTaskHandoffs?: OrdinaryTaskHandoffService;
+    taskRecovery?: Pick<
+      import('../domains/ball-custody/TaskRecoveryReadModel.js').TaskRecoveryReadModel,
+      'project' | 'projectMany'
+    >;
   },
 ): void {
   const { taskStore, messageStore, socketManager, threadStore } = deps;
+  const projectTask = (task: TaskItem): Promise<TaskItem> =>
+    deps.taskRecovery ? deps.taskRecovery.project(task) : Promise.resolve(task);
   registerCallbackDevelopmentWorkRoutes(app, deps);
   const entrustedWorkLifecycle = new EntrustedWorkLifecycleService(taskStore, {
     artifactReader: new F232PreparedArtifactReader({ messages: messageStore }),
-    onChanged: (ownerUserId) =>
-      socketManager.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', { ownerUserId }),
+    onChanged: (ownerUserId, reason) =>
+      socketManager.emitToUser(ownerUserId, 'entrusted_work_projection_invalidated', {
+        ownerUserId,
+        ...(reason ? { reason } : {}),
+      }),
   });
 
   app.post(
@@ -295,7 +306,7 @@ export function registerCallbackTaskRoutes(
               async assertCurrent() {
                 await assertCurrent();
                 if (deps.registry && !(await deps.registry.verify(record.invocationId, record.callbackToken)).ok)
-                  throw new Error('TASK_CALLBACK_AUTHORITY_RETIRED');
+                  throw new Error(TASK_CALLBACK_AUTHORITY_RETIRED);
               },
             },
           });
@@ -307,6 +318,10 @@ export function registerCallbackTaskRoutes(
           updated = result.task;
         } else updated = await taskStore.update(taskId, updateData);
       } catch (error) {
+        if (error instanceof Error && error.message === TASK_CALLBACK_AUTHORITY_RETIRED)
+          return reply
+            .code(409)
+            .send({ error: 'Task callback authority retired', reason: TASK_CALLBACK_AUTHORITY_RETIRED });
         if (isEntrustedWorkTerminalActionRequiredError(error)) {
           reply.status(409);
           return {
@@ -321,10 +336,11 @@ export function registerCallbackTaskRoutes(
         return { error: 'Failed to update task' };
       }
 
-      socketManager.broadcastToRoom(`thread:${updated.threadId}`, 'task_updated', updated);
+      const projected = await projectTask(updated);
+      socketManager.broadcastToRoom(`thread:${projected.threadId}`, 'task_updated', projected);
       return {
         status: 'ok',
-        task: updated,
+        task: projected,
         ...(await reconcileOwnedTaskWaits(taskStore, deps.ownedWaitStatusReader, actor)),
       };
     }),
@@ -415,10 +431,11 @@ export function registerCallbackTaskRoutes(
       try {
         await assertCurrent();
         const task = await entrustedWorkLifecycle.close(parsed.data, assertCurrent);
-        socketManager.broadcastToRoom(`thread:${task.threadId}`, 'task_updated', task);
+        const projected = await projectTask(task);
+        socketManager.broadcastToRoom(`thread:${projected.threadId}`, 'task_updated', projected);
         return {
           status: 'closed',
-          task,
+          task: projected,
           ...(await reconcileOwnedTaskWaits(taskStore, deps.ownedWaitStatusReader, actor)),
         };
       } catch (error) {
@@ -464,11 +481,12 @@ export function registerCallbackTaskRoutes(
       }
       try {
         await assertCurrent();
-        const task = await entrustedWorkLifecycle.update(parsed.data);
-        socketManager.broadcastToRoom(`thread:${task.threadId}`, 'task_updated', task);
+        const task = await entrustedWorkLifecycle.update(parsed.data, existing);
+        const projected = await projectTask(task);
+        socketManager.broadcastToRoom(`thread:${projected.threadId}`, 'task_updated', projected);
         return {
           status: 'updated',
-          task,
+          task: projected,
           ...(await reconcileOwnedTaskWaits(taskStore, deps.ownedWaitStatusReader, actor)),
         };
       } catch (error) {
@@ -602,7 +620,7 @@ export function registerCallbackTaskRoutes(
       ...(taskId ? { taskId } : {}),
       ...(featureId ? { featureId } : {}),
     });
-    const tasks = [...result.tasks];
+    const tasks = deps.taskRecovery ? await deps.taskRecovery.projectMany(result.tasks) : [...result.tasks];
 
     // F236 AC-A4: anchor the why field (head preview + whyLength + whyTruncated + drillDown).
     // A taskId drill returns that task's why in full.

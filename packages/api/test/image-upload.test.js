@@ -10,16 +10,16 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import './helpers/setup-cat-registry.js';
 import Fastify from 'fastify';
-import { ensureFakeCliOnPath } from './helpers/fake-cli-path.js';
-import { fakeL0Compiler } from './helpers/fake-l0-compiler.js';
+import sharp from 'sharp';
 import { canonicalTestMessageInput } from './helpers/message-from-fixtures.js';
 
-ensureFakeCliOnPath('claude');
-ensureFakeCliOnPath('codex');
+const png = await sharp({ create: { width: 2, height: 2, channels: 4, background: 'red' } })
+  .png()
+  .toBuffer();
+const jpeg = await sharp(png).jpeg().toBuffer();
 
 describe('saveUploadedImages', () => {
   let uploadDir;
@@ -35,7 +35,7 @@ describe('saveUploadedImages', () => {
   it('saves a valid PNG file and returns metadata', async () => {
     const { saveUploadedImages } = await import('../dist/routes/image-upload.js');
 
-    const fakeFile = createMockFile('test.png', 'image/png', Buffer.from('fake-png'));
+    const fakeFile = createMockFile('test.png', 'image/png', png);
     const saved = await saveUploadedImages([fakeFile], uploadDir);
 
     assert.equal(saved.length, 1);
@@ -48,7 +48,7 @@ describe('saveUploadedImages', () => {
     const files = await readdir(uploadDir);
     assert.equal(files.length, 1);
     const content = await readFile(join(uploadDir, files[0]));
-    assert.equal(content.toString(), 'fake-png');
+    assert.deepEqual(content, png);
   });
 
   it('rejects unsupported MIME types', async () => {
@@ -87,10 +87,7 @@ describe('saveUploadedImages', () => {
   it('saves multiple files with unique names', async () => {
     const { saveUploadedImages } = await import('../dist/routes/image-upload.js');
 
-    const files = [
-      createMockFile('a.png', 'image/png', Buffer.from('aaa')),
-      createMockFile('b.jpg', 'image/jpeg', Buffer.from('bbb')),
-    ];
+    const files = [createMockFile('a.png', 'image/png', png), createMockFile('b.jpg', 'image/jpeg', jpeg)];
     const saved = await saveUploadedImages(files, uploadDir);
 
     assert.equal(saved.length, 2);
@@ -103,7 +100,7 @@ describe('saveUploadedImages', () => {
   it('uses MIME extension, ignores malicious filename (regression: XSS via .html)', async () => {
     const { saveUploadedImages } = await import('../dist/routes/image-upload.js');
 
-    const fakeFile = createMockFile('evil.html', 'image/png', Buffer.from('fake-png'));
+    const fakeFile = createMockFile('evil.html', 'image/png', png);
     const saved = await saveUploadedImages([fakeFile], uploadDir);
 
     assert.equal(saved.length, 1);
@@ -118,7 +115,7 @@ describe('extractImagePaths', () => {
 
     const dir = getDefaultUploadDir();
     assert.ok(
-      dir.endsWith('/packages/api/uploads'),
+      dir.replaceAll('\\', '/').endsWith('/packages/api/uploads'),
       `expected default upload dir to end with /packages/api/uploads, got ${dir}`,
     );
   });
@@ -161,66 +158,6 @@ describe('extractImagePaths', () => {
     const paths = extractImagePaths(blocks, '/custom/upload/dir');
     assert.equal(paths.length, 1);
     assert.equal(paths[0], resolve('/custom/upload/dir', 'test.png'));
-  });
-});
-
-describe('Claude CLI image fallback', () => {
-  it('does not use unsupported --images flag, grants image dir access, and appends local path hints', async () => {
-    const spawnArgs = [];
-    const mockSpawnFn = (cmd, args, opts) => {
-      const proc = createMockProcess([]);
-      spawnArgs.push({ cmd, args: [...args], opts, proc });
-      return proc;
-    };
-
-    const { ClaudeAgentService } = await import('../dist/domains/cats/services/agents/providers/ClaudeAgentService.js');
-    const service = new ClaudeAgentService({ l0CompilerFn: fakeL0Compiler, spawnFn: mockSpawnFn });
-
-    for await (const _ of service.invoke('test', {
-      contentBlocks: [
-        { type: 'text', text: 'look at this' },
-        { type: 'image', url: '/uploads/photo.png' },
-      ],
-    })) {
-      // consume
-    }
-
-    assert.equal(spawnArgs.length, 1);
-    const args = spawnArgs[0].args;
-    const imgIdx = args.indexOf('--images');
-    assert.equal(imgIdx, -1, 'should not pass unsupported --images flag');
-    const addDirIdx = args.indexOf('--add-dir');
-    assert.ok(addDirIdx >= 0, 'should pass --add-dir for image directory');
-    // #840 R2: prompt now flows via stdin, not argv. Verify the image hint is
-    // appended to the prompt content delivered to the CLI.
-    const stdinContent = spawnArgs[0].proc.stdinWrites.join('');
-    assert.ok(stdinContent.includes('[Local image path:'), 'stdin prompt should include local image path hint');
-    assert.ok(stdinContent.includes('photo.png'));
-  });
-});
-
-describe('Codex CLI image text fallback', () => {
-  it('uses native --image arguments instead of prompt text fallback', async () => {
-    const spawnArgs = [];
-    const mockSpawnFn = (cmd, args, opts) => {
-      spawnArgs.push({ cmd, args: [...args], opts });
-      return createMockProcess([]);
-    };
-
-    const { CodexAgentService } = await import('../dist/domains/cats/services/agents/providers/CodexAgentService.js');
-    const service = new CodexAgentService({ l0CompilerFn: fakeL0Compiler, spawnFn: mockSpawnFn });
-
-    for await (const _ of service.invoke('review this', {
-      contentBlocks: [{ type: 'image', url: '/uploads/screenshot.png' }],
-    })) {
-      // consume
-    }
-
-    assert.equal(spawnArgs.length, 1);
-    const args = spawnArgs[0].args;
-    const imageIdx = args.indexOf('--image');
-    assert.ok(imageIdx >= 0, 'should pass --image for codex exec');
-    assert.ok(String(args[imageIdx + 1]).includes('screenshot.png'));
   });
 });
 
@@ -317,9 +254,11 @@ describe('multipart image target routing', () => {
     messageStore = new MessageStore();
     invocationQueue = new InvocationQueue();
     const mockRouter = {
+      previewTargets: async () => ({ targetCats: [], reason: { kind: 'default_cat' } }),
       async resolveTargetsAndIntent() {
         return {
           targetCats: ['opus'],
+          routing_warnings: [],
           intent: { intent: 'execute', explicit: false, promptTags: [] },
         };
       },
@@ -355,8 +294,10 @@ describe('multipart image target routing', () => {
     const payload = Buffer.concat([
       Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="content"\r\n\r\n请看图\r\n`),
       Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="images"; filename="clip.png"\r\nContent-Type: image/png\r\n\r\nfake-png-bytes\r\n`,
+        `--${boundary}\r\nContent-Disposition: form-data; name="images"; filename="clip.png"\r\nContent-Type: image/png\r\n\r\n`,
       ),
+      png,
+      Buffer.from('\r\n'),
       Buffer.from(`--${boundary}--\r\n`),
     ]);
     return app.inject({
@@ -418,52 +359,4 @@ function createMockFile(filename, mimetype, buffer) {
     mimetype,
     toBuffer: async () => buffer,
   };
-}
-
-function createMockProcess(events) {
-  const stdoutData = `${events.map((e) => JSON.stringify(e)).join('\n')}\n`;
-  const stdout = Readable.from(stdoutData);
-  const stderr = Readable.from('');
-
-  // #840 R2: capture stdin writes (main prompt now streams via stdin, not argv).
-  const stdinWrites = [];
-  const stdin = {
-    write: (chunk) => {
-      stdinWrites.push(typeof chunk === 'string' ? chunk : chunk.toString());
-      return true;
-    },
-    end: () => {},
-    on: () => stdin,
-  };
-
-  const child = {
-    stdout,
-    stderr,
-    stdin,
-    stdinWrites, // test inspection hook
-    on: (event, cb) => {
-      if (event === 'close') setTimeout(() => cb(0, null), 10);
-      if (event === 'exit') setTimeout(() => cb(0, null), 8);
-      if (event === 'error') {
-        /* no-op */
-      }
-      return child;
-    },
-    // #840 R2: cli-spawn uses child.once('exit'/'close'/'error') in its
-    // lifecycle handling. Add a minimal `once` shim that mirrors `on` so the
-    // mock satisfies both APIs (real Node ChildProcess inherits from
-    // EventEmitter, which provides both).
-    once: (event, cb) => {
-      if (event === 'close') setTimeout(() => cb(0, null), 10);
-      if (event === 'exit') setTimeout(() => cb(0, null), 8);
-      if (event === 'error') {
-        /* no-op */
-      }
-      return child;
-    },
-    kill: () => true,
-    killed: false,
-    pid: 12345,
-  };
-  return child;
 }

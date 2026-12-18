@@ -16,8 +16,6 @@ import type { IInvocationRecordStore } from '../../stores/ports/InvocationRecord
 import type { IMessageStore } from '../../stores/ports/MessageStore.js';
 import type { ITurnExecutionStore } from '../../stores/ports/TurnExecutionStore.js';
 import type { AgentClientActiveRunDispatcher } from '../../types.js';
-import type { CodexAppServerLifecycleSnapshot } from '../providers/CodexAppServerLifecycle.js';
-import { getCodexAppServerLifecycle } from '../providers/CodexAppServerLifecycleRegistry.js';
 import {
   getThreadLiveInvocations,
   type LiveInvocation,
@@ -52,6 +50,7 @@ export interface InvocationTrackerLike {
   has(threadId: string, catId?: string): boolean;
   getUserId(threadId: string, catId: string): string | null;
   getExecutionId?(threadId: string, catId: string): string | undefined;
+  getController?(threadId: string, catId: string): AbortController | undefined;
   /** Canceled tombstones remain observable while provider teardown commits its durable terminal. */
   getSlotState(threadId: string, catId: string): 'active' | 'canceled' | 'absent';
   /** Optional exact identity for a canceled tombstone; absence must fail closed to repair. */
@@ -101,7 +100,6 @@ export interface ActiveInvocationProjection {
   executionId?: string;
   /** Exact child/turn identity carried by F264 body-exposure receipts. */
   turnInvocationId?: string;
-  appServerLifecycle?: CodexAppServerLifecycleSnapshot;
   freshnessCarrierCapability?: import('@cat-cafe/shared').FreshnessCarrierCapability;
   activeRun?: LifecycleActiveRun;
 }
@@ -138,20 +136,11 @@ function resolveLifecycleOwnerId(
   return getRequestOwnedTrackerExecutionId(threadId, userId, catId, invocationTracker) ?? canonicalExecutionId;
 }
 
-export function projectActiveInvocations(
-  threadId: string,
-  slots: LifecycleProjectionCandidate[],
-): ActiveInvocationProjection[] {
-  return slots.map(({ lifecycleOwnerId, ...slot }) => {
-    const appServerLifecycle = lifecycleOwnerId
-      ? getCodexAppServerLifecycle(threadId, slot.catId, lifecycleOwnerId)
-      : undefined;
-    const projection = {
-      ...slot,
-      ...(lifecycleOwnerId ? { executionId: lifecycleOwnerId } : {}),
-    };
-    return appServerLifecycle ? { ...projection, appServerLifecycle } : projection;
-  });
+export function projectActiveInvocations(slots: LifecycleProjectionCandidate[]): ActiveInvocationProjection[] {
+  return slots.map(({ lifecycleOwnerId, ...slot }) => ({
+    ...slot,
+    ...(lifecycleOwnerId ? { executionId: lifecycleOwnerId } : {}),
+  }));
 }
 
 export function trackerProjectionCandidates(
@@ -239,12 +228,15 @@ export async function resolveActiveInvocationsStrict(
   invocationTracker: InvocationTrackerLike,
   recordStore: IInvocationRecordStore | undefined,
   responseStatus: ResponseStatusReader | undefined,
-  turnExecutionStore: Pick<ITurnExecutionStore, 'listByParent'> | undefined,
+  turnExecutionStore:
+    | (Pick<ITurnExecutionStore, 'listByParent'> & Partial<Pick<ITurnExecutionStore, 'listRunningByUser'>>)
+    | undefined,
   /** F117 KD-23: the caller's CLI owner snapshot; without a complete one, running members stay listed unverified. */
   ownerSnapshot?: OwnerSnapshot,
+  options: { verifiedOnly?: boolean } = {},
 ): Promise<ActiveInvocationProjection[]> {
   if (!recordStore) {
-    return projectActiveInvocations(threadId, trackerProjectionCandidates(threadId, userId, invocationTracker));
+    return projectActiveInvocations(trackerProjectionCandidates(threadId, userId, invocationTracker));
   }
   const childrenByParent = new Map<string, Awaited<ReturnType<ITurnExecutionStore['listByParent']>>>();
   const result = await getThreadLiveInvocations(threadId, userId, {
@@ -259,11 +251,17 @@ export async function resolveActiveInvocationsStrict(
             childrenByParent.set(parentId, children);
             return children;
           },
+          ...(turnExecutionStore.listRunningByUser
+            ? { listRunningChildrenByUser: turnExecutionStore.listRunningByUser.bind(turnExecutionStore) }
+            : {}),
         }
       : {}),
     ...(ownerSnapshot ? { ownerSnapshot } : {}),
   });
-  const active = responseStatus ? await withoutTerminalResponses(result.active, responseStatus) : result.active;
+  const evidence = options.verifiedOnly
+    ? result.active.filter((live) => EVIDENCE_RANK[live.source] > 0)
+    : result.active;
+  const active = responseStatus ? await withoutTerminalResponses(evidence, responseStatus) : evidence;
   // Read the dynamic Active Run only after the asynchronous canonical liveness
   // snapshot. Child admission can bind the run while record/child stores are
   // being read; taking this map before the await returns a torn `/queue`
@@ -288,7 +286,7 @@ export async function resolveActiveInvocationsStrict(
   const candidates = Array.from(chosen.values(), (live) =>
     lifecycleCandidate(threadId, userId, live, invocationTracker, trackerActiveRunByCatId),
   );
-  return projectActiveInvocations(threadId, candidates).map((slot) => {
+  return projectActiveInvocations(candidates).map((slot) => {
     if (!slot.executionId || !slot.turnInvocationId) return slot;
     const settlement = projectInvocationSettlement(
       { threadId, userId, catId: slot.catId, executionId: slot.executionId, turnInvocationId: slot.turnInvocationId },
@@ -315,6 +313,7 @@ export async function resolveActiveInvocations(
   turnExecutionStore: Pick<ITurnExecutionStore, 'listByParent'> | undefined,
   log: { info: (obj: unknown, msg?: string) => void; warn: (obj: unknown, msg?: string) => void },
   ownerSnapshot?: OwnerSnapshot,
+  options: { verifiedOnly?: boolean } = {},
 ): Promise<ActiveInvocationProjection[]> {
   try {
     return await resolveActiveInvocationsStrict(
@@ -325,6 +324,7 @@ export async function resolveActiveInvocations(
       responseStatus,
       turnExecutionStore,
       ownerSnapshot,
+      options,
     );
   } catch (err) {
     // F194 AC-B13: fallback metric — split-brain protection bypassed when this fires.
@@ -332,6 +332,6 @@ export async function resolveActiveInvocations(
       { err, kind: 'liveness_fallback', threadId, userId, feature: 'F194', endpoint: '/queue' },
       'F194 helper failed, fall-back tracker-only',
     );
-    return projectActiveInvocations(threadId, trackerProjectionCandidates(threadId, userId, invocationTracker));
+    return projectActiveInvocations(trackerProjectionCandidates(threadId, userId, invocationTracker));
   }
 }

@@ -10,7 +10,6 @@ import { fileURLToPath } from 'node:url';
 import type {
   CatBreed,
   CatCafeConfig,
-  CatCarrier,
   CatConfig,
   CatFeatures,
   CatId,
@@ -29,12 +28,28 @@ import {
   createCatId,
   developmentPlanRefSchema,
   developmentRevisionSchema,
+  inferGoogleModelEffort,
+  isBuiltinGptProIdentity,
   normalizeCliEffortForProvider,
 } from '@cat-cafe/shared';
+import type { AcpVariantConfig } from '@clowder-ai/agent-contract';
 import { z } from 'zod';
+import { toAllCatConfigs as projectCatConfigs, resolveCatCarrier } from '../domains/cats/roles/role-projection.js';
+import { sessionImplementationKey } from '../domains/cats/services/agents/session-contract/implementation-registry.js';
+import { readSessionContractSettings } from '../domains/cats/services/agents/session-contract/session-contract-settings.js';
+import { officialAgentBindings } from '../domains/plugin/declared/agent-adapter-official-clients.js';
 import { createModuleLogger } from '../infrastructure/logger.js';
 import { isUserSelectedCatalog } from './cat-catalog-initialization.js';
-import { bootstrapCatCatalog, type CatCatalogReadOptions, readCatCatalogRaw } from './cat-catalog-store.js';
+import {
+  bootstrapCatCatalog,
+  type CatCatalogReadOptions,
+  readCatalogBytes,
+  readCatCatalogRaw,
+  readPublishedRoleCatalogSource,
+  readRoleCatalogSnapshotAsync,
+} from './cat-catalog-store.js';
+import { memberEnvironmentSchema } from './member-environment.js';
+import { captureMemberIdentitySources } from './member-identity-sources.js';
 import { resolveProjectTemplatePath } from './project-template-path.js';
 import {
   hasOccupiedMentionAlias,
@@ -43,6 +58,32 @@ import {
 } from './template-variant-backfill.js';
 import { collectTemplateVariantTombstoneCatIds, isTemplateVariantTombstoned } from './template-variant-tombstones.js';
 import { isValidTimeZone } from './time-zone.js';
+
+export { resolveCatCarrier };
+
+/** Apply official lineage in the resolved member view, preserving the raw catalog for rollback. */
+export function toAllCatConfigs(config: CatCafeConfig): Record<string, CatConfig> {
+  const cats = projectCatConfigs(config);
+  const legacyBindings = readSessionContractSettings(process.env).bindings;
+  for (const breed of config.breeds) {
+    for (const variant of breed.variants) {
+      const catId = variant.catId ?? breed.catId;
+      const member = cats[catId];
+      if (!member || isBuiltinGptProIdentity(catId)) continue;
+      const acp = (variant as { acp?: Pick<AcpVariantConfig, 'agentProvider'> }).acp;
+      const ref = officialAgentBindings.resolve(
+        member,
+        legacyBindings.get(catId),
+        member.carrier === 'acp' ? acp?.agentProvider : undefined,
+      );
+      if (ref && 'pluginId' in ref && officialAgentBindings.metadata(ref)) {
+        const agentProvider = sessionImplementationKey(ref);
+        if (member.agentProvider !== agentProvider) cats[catId] = { ...member, agentProvider };
+      }
+    }
+  }
+  return cats;
+}
 
 const log = createModuleLogger('cat-config');
 
@@ -84,11 +125,12 @@ const agyProfileSchema = z
   .object({
     enabled: z.boolean().optional(),
     carrier: z.enum(['legacy', 'native', 'acp']).optional(),
-    loginMode: z.enum(['local', 'isolated']).optional(),
     profileId: z.string().min(1).optional(),
     homeRoot: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
     autoApprove: z.boolean().optional(),
+    allowWorkspaceWrites: z.boolean().optional(),
+    allowWorkspaceExecutableConfig: z.boolean().optional(),
     trustedWorkspaces: z.array(z.string().min(1)).optional(),
   })
   .nullable()
@@ -133,23 +175,21 @@ const catVariantSchema = z
     acp: z.unknown().optional(),
 
     defaultModel: z.string(), // OAuth/subscription CLIs have built-in defaults; api_key validated at route level
+    executionApproval: z.enum(['auto', 'ask_user']).optional(),
     mcpSupport: z.boolean(),
     /** Hub write provenance; absent = template/legacy seed (never an explicit off). */
     mcpSupportExplicit: z.boolean().optional(),
+    env: memberEnvironmentSchema.optional(),
     cli: cliConfigSchema.optional(),
     agyProfile: agyProfileSchema,
     commandArgs: z.array(z.string().min(1)).optional(), // F127: explicit bridge args (e.g. Antigravity)
     cliConfigArgs: z.array(z.string().min(1)).optional(), // F127: extra CLI args per member
-    /** clowder-ai#340 P5: Model provider name (renamed from ocProviderName).
-     *  F161: `null` is an explicit clear tombstone — generic ACP saves record it so
-     *  a template-seeded provider (e.g. provider:zcode) cannot resurrect through the
-     *  template+catalog resolved merge (same pattern as caution's R1 null fix). */
+    /** clowder-ai#340 P5: Model provider name (renamed from ocProviderName). */
     provider: z
       .string()
       .trim()
       .min(1, 'provider must not be blank')
       .refine((v) => !v.includes('/'), 'provider must not contain "/"')
-      .nullable()
       .optional(),
     roleDescription: z.string().min(1).optional(), // F127 review fix: allow variant-scoped roleDescription override
     sessionChain: z.boolean().optional(), // F127 review fix: allow variant-scoped sessionChain override
@@ -192,39 +232,6 @@ const catVariantSchema = z
     }
   });
 
-type CarrierCompatInput = {
-  configurationSource?: 'native_tool' | 'managed_account';
-  carrier?: CatCarrier;
-  transport?: CatCarrier;
-  clientId?: string;
-  cli?: { carrier?: 'exec_json' | 'app_server' };
-  acp?: unknown;
-};
-
-/**
- * The only compatibility boundary for member access-mode configuration.
- * Canonical carrier wins, followed by the legacy top-level transport field.
- * When neither exists, migrate the two historical runtime selectors: an ACP
- * launch block selected ACP before provider routing, while OpenAI's CLI field
- * (then the retired process env selector) selected app-server vs exec-json.
- * Every downstream projection receives only the canonical vocabulary.
- */
-export function resolveCatCarrier(
-  input: CarrierCompatInput,
-  codexCarrierEnv = process.env.CAT_CAFE_CODEX_CARRIER,
-): CatCarrier {
-  if (input.carrier) return input.carrier;
-  if (input.transport) return input.transport;
-  if (input.clientId && input.acp != null) return 'acp';
-  if (input.clientId === 'openai') {
-    if (input.cli?.carrier) return input.cli.carrier === 'app_server' ? 'app_server' : 'cli';
-    if (input.configurationSource === 'native_tool') return 'app_server';
-    const legacy = input.cli?.carrier ?? codexCarrierEnv;
-    if (legacy === 'app_server') return 'app_server';
-  }
-  return 'cli';
-}
-
 /** F33 Phase 2: session strategy config (matches SessionStrategyConfig from shared).
  *  Exported for reuse by Phase 3 API route validation. */
 export const sessionStrategySchema = z
@@ -240,6 +247,7 @@ export const sessionStrategySchema = z
     handoff: z
       .object({
         preSealMemoryDump: z.boolean(),
+        // Legacy generative values only select historical digest files when bootstrapping.
         bootstrapDepth: z.enum(['extractive', 'generative']),
       })
       .optional(),
@@ -301,6 +309,7 @@ const rosterEntrySchema = z.object({
   roles: z.array(z.string().min(1)).min(1),
   lead: z.boolean(),
   available: z.boolean(),
+  successor: z.string().min(1).optional(),
   evaluation: z.string().min(1),
 });
 
@@ -318,6 +327,7 @@ const reviewPolicySchema = z.object({
 const coCreatorConfigSchema = z.object({
   name: z.string().min(1),
   nickname: z.string().min(1).optional(),
+  nicknameSource: z.literal('user').optional(),
   aliases: z.array(z.string().min(1)),
   mentionPatterns: z.array(mentionPatternSchema).min(1),
   timeZone: timeZoneSchema.optional(),
@@ -517,6 +527,7 @@ function removeUnavailableTemplateVariants(
   merged: Record<string, unknown>,
   catalogJson: Record<string, unknown>,
   catalogBreeds: BreedWithResolvedCatIds[],
+  runtimeRolesOnly: boolean,
 ): Set<string> {
   const removedCatIds = new Set<string>();
   if (!Array.isArray(merged.breeds)) return removedCatIds;
@@ -560,7 +571,7 @@ function removeUnavailableTemplateVariants(
       }
       const hasOccupiedCatId = occupancy.catIds.has(catId);
       const hasOccupiedAlias = hasOccupiedMentionAlias(input.mentionPatterns, occupancy.mentionAliases);
-      let keep = isTemplateVariantBackfillAllowed(input, occupancy);
+      let keep = !runtimeRolesOnly && isTemplateVariantBackfillAllowed(input, occupancy);
       if (!keep && ownedByCatalogRoster && !hasOccupiedCatId && !hasOccupiedAlias) keep = true;
       if (!keep) removedCatIds.add(catId);
       return keep;
@@ -573,12 +584,20 @@ function removeUnavailableTemplateVariants(
  * Merge template + catalog with #772 template-only breed filter applied.
  * Shared by loadCatConfig() and getAcpConfig() to avoid duplicate merge paths.
  */
-function mergeTemplateWithCatalog(templatePath: string, options: CatCatalogReadOptions = {}): string | null {
+function mergeTemplateWithCatalog(templatePath: string, options: CatCatalogReadOptions = {}) {
   const projectRoot = dirname(templatePath);
-  const catalogRaw = readCatCatalogRaw(projectRoot, options);
-  if (catalogRaw === null) return null;
+  const catalogRaw = options.runtimeRolesOnly
+    ? readPublishedRoleCatalogSource(projectRoot, templatePath)
+    : readCatCatalogRaw(projectRoot, options);
+  return catalogRaw === null ? null : mergeRuntimeCatalogSnapshot(templatePath, catalogRaw, options.runtimeRolesOnly);
+}
 
-  const baseRaw = readTemplate(templatePath);
+/** Resolve an already captured catalog snapshot through the same merge used by routing. */
+export function mergeRuntimeCatalogSnapshot(templatePath: string, catalogRaw: string, runtimeRolesOnly = false) {
+  return combineRuntimeCatalog(readTemplate(templatePath), catalogRaw, runtimeRolesOnly);
+}
+
+function combineRuntimeCatalog(baseRaw: string, catalogRaw: string, runtimeRolesOnly: boolean) {
   const baseJson = JSON.parse(baseRaw) as Record<string, unknown>;
   const catalogJson = JSON.parse(catalogRaw) as Record<string, unknown>;
   const merged = deepMergeConfig(baseJson, catalogJson);
@@ -602,7 +621,12 @@ function mergeTemplateWithCatalog(templatePath: string, options: CatCatalogReadO
   if (Array.isArray(merged.breeds)) {
     merged.breeds = (merged.breeds as BreedWithResolvedCatIds[]).filter((breed) => catalogBreedIds.has(breed.id));
   }
-  const unavailableTemplateVariantCatIds = removeUnavailableTemplateVariants(merged, catalogJson, catalogBreeds);
+  const unavailableTemplateVariantCatIds = removeUnavailableTemplateVariants(
+    merged,
+    catalogJson,
+    catalogBreeds,
+    runtimeRolesOnly,
+  );
   const runtimeCatIds = Array.isArray(merged.breeds)
     ? collectResolvedCatIds(merged.breeds as BreedWithResolvedCatIds[])
     : new Set<string>();
@@ -628,7 +652,7 @@ function mergeTemplateWithCatalog(templatePath: string, options: CatCatalogReadO
     }
   }
 
-  return JSON.stringify(merged);
+  return { raw: JSON.stringify(merged), catalog: catalogJson as unknown as CatCafeConfig };
 }
 
 function parseCatConfig(raw: string): CatCafeConfig {
@@ -677,8 +701,16 @@ export function parseRawCatConfig(raw: string): CatCafeConfig {
 
 export function loadResolvedCatConfig(templatePath?: string, options: CatCatalogReadOptions = {}): CatCafeConfig {
   const resolvedTemplatePath = templatePath ?? process.env.CAT_TEMPLATE_PATH ?? DEFAULT_CAT_TEMPLATE_PATH;
-  const raw = mergeTemplateWithCatalog(resolvedTemplatePath, options) ?? readTemplate(resolvedTemplatePath);
-  return parseCatConfig(raw);
+  const merged = mergeTemplateWithCatalog(resolvedTemplatePath, options);
+  const config = parseCatConfig(merged?.raw ?? readTemplate(resolvedTemplatePath));
+  return captureMemberIdentitySources(config, merged?.catalog ?? null);
+}
+
+/** The startup registry and its provider details must use the same source. */
+export function resolveRuntimeCatTemplatePath(): string {
+  const configured = process.env.CAT_TEMPLATE_PATH ?? DEFAULT_CAT_TEMPLATE_PATH;
+  if (!configured.trim()) throw new Error('runtime_cat_template_unavailable');
+  return resolve(configured);
 }
 
 /**
@@ -702,11 +734,36 @@ export function loadCatConfig(filePath?: string): CatCafeConfig {
   return loadResolvedCatConfig();
 }
 
+export function loadRuntimeCatConfig(templatePath?: string): CatCafeConfig {
+  return loadResolvedCatConfig(templatePath, { runtimeRolesOnly: true });
+}
+
+/** Request readers share the mtime-validated catalog and template bytes. */
+export async function loadRuntimeCatConfigAsync(
+  templatePath: string,
+  snapshot?: Awaited<ReturnType<typeof readRoleCatalogSnapshotAsync>>,
+): Promise<CatCafeConfig> {
+  const loaded = snapshot ?? (await readRoleCatalogSnapshotAsync(dirname(templatePath), templatePath, 'read'));
+  if (loaded.templateRaw === undefined) throw new Error('Runtime cat template is unavailable');
+  let base = loaded.templateRaw;
+  const basePath = process.env.CAT_TEMPLATE_BASE_PATH?.trim();
+  if (basePath && resolve(basePath) !== resolve(templatePath)) {
+    try {
+      const shipped = await readCatalogBytes(resolve(basePath));
+      if (shipped) base = JSON.stringify(deepMergeConfig(JSON.parse(shipped.toString('utf8')), JSON.parse(base)));
+    } catch {
+      // The project template is the existing fallback for an unavailable shipped template.
+    }
+  }
+  const merged = combineRuntimeCatalog(base, loaded.source, true);
+  return captureMemberIdentitySources(parseCatConfig(merged.raw), merged.catalog);
+}
+
+/** Explicit disk repair for catalog maintenance callers. Runtime startup uses loadRuntimeCatConfig. */
 export function bootstrapDefaultCatCatalog(templatePath?: string): CatCafeConfig {
-  const resolvedTemplatePath = templatePath ?? process.env.CAT_TEMPLATE_PATH ?? DEFAULT_CAT_TEMPLATE_PATH;
-  const projectRoot = dirname(resolvedTemplatePath);
-  bootstrapCatCatalog(projectRoot, resolvedTemplatePath);
-  return loadResolvedCatConfig(resolvedTemplatePath);
+  const path = templatePath ?? process.env.CAT_TEMPLATE_PATH ?? DEFAULT_CAT_TEMPLATE_PATH;
+  bootstrapCatCatalog(dirname(path), path);
+  return loadRuntimeCatConfig(path);
 }
 
 /** Get the default variant for a breed */
@@ -716,110 +773,6 @@ export function getDefaultVariant(breed: CatBreed): CatVariant {
   return found;
 }
 
-/**
- * F32-b: Register ALL variants as independent cats.
- * Each variant becomes a CatConfig entry keyed by its catId.
- * Default variant inherits breed-level mentionPatterns; others default to @catId when unspecified.
- * @throws Error on duplicate catId (fail-fast at startup)
- */
-export function toAllCatConfigs(config: CatCafeConfig): Record<string, CatConfig> {
-  const result: Record<string, CatConfig> = {};
-  for (const breed of config.breeds) {
-    // F32-b P4c: resolve default variant personality for non-default fallback
-    const defaultVariant = breed.variants.find((v) => v.id === breed.defaultVariantId);
-
-    for (const variant of breed.variants) {
-      const isDefault = variant.id === breed.defaultVariantId;
-      const catId = variant.catId ?? breed.catId;
-      const fallbackMentionPatterns = isDefault ? breed.mentionPatterns : [`@${catId}`];
-      const mentionPatterns =
-        variant.mentionPatterns && variant.mentionPatterns.length > 0
-          ? variant.mentionPatterns
-          : fallbackMentionPatterns;
-
-      // F32-b R3: catId uniqueness — duplicate is a hard error (startup failure)
-      if (result[catId]) {
-        throw new Error(
-          `Duplicate catId "${catId}": variant "${variant.id}" in breed "${breed.id}" ` +
-            `conflicts with already registered cat. Each variant must have a unique catId.`,
-        );
-      }
-
-      const teamStrengths = variant.teamStrengths ?? breed.teamStrengths;
-      // R1 fix: null = "explicitly no caution" (don't inherit breed).
-      // undefined (omitted) = inherit from breed. ?? treats null as nullish, so use !== undefined.
-      const caution = variant.caution !== undefined ? variant.caution : breed.caution;
-      const nickname = variant.nickname !== undefined ? variant.nickname : breed.nickname;
-      // F167 Phase E (KD-20): variant restrictions override breed (no merge);
-      // undefined (omitted) inherits breed-level restrictions.
-      const restrictions = variant.restrictions ?? breed.restrictions;
-      const projectedCommandArgs =
-        variant.commandArgs ??
-        (variant.clientId === 'antigravity' && variant.cli?.defaultArgs && variant.cli.defaultArgs.length > 0
-          ? variant.cli.defaultArgs
-          : undefined);
-
-      result[catId] = {
-        id: createCatId(catId),
-        // Identity fields normally follow a clean `variant.<field> ?? breed.<field>` chain.
-        // The `variant.displayName` middle step in `name` is a LEGACY-COMPAT exception:
-        // pre-clowder-ai#1090 catalogs shipped variants with `displayName` overrides but
-        // no `name` field (that field was introduced by this PR), so their resolved name
-        // came from `variant.displayName`. Keep this legacy branch here for read-time
-        // continuity ONLY — write-time coupling is broken in `updateRuntimeCat` (which
-        // snapshots the resolved name into `variant.name` before overwriting
-        // `variant.displayName`). Do NOT extend this cross-field fallback to other
-        // identity fields (nickname / avatar / color / role): they must stay
-        // variant→breed same-field chains to prevent similar leaks.
-        name: variant.name ?? variant.displayName ?? breed.name,
-        displayName: variant.displayName ?? breed.displayName,
-        ...(nickname != null ? { nickname } : {}),
-        avatar: variant.avatar ?? breed.avatar, // F32-b P4c: variant can override
-        ...(variant.banner ? { banner: variant.banner } : {}),
-        color: variant.color ?? breed.color, // F32-b P4c: variant can override
-        mentionPatterns,
-        ...(variant.accountRef != null ? { accountRef: variant.accountRef } : {}),
-        ...(variant.configurationSource ? { configurationSource: variant.configurationSource } : {}),
-        ...(variant.agentProvider !== undefined ? { agentProvider: variant.agentProvider } : {}),
-        ...(variant.accountBindingMode ? { accountBindingMode: variant.accountBindingMode } : {}),
-        clientId: variant.clientId as ClientId, // #252: Zod now accepts any string; downstream switch/case has default branches
-        carrier: resolveCatCarrier(variant as CarrierCompatInput),
-        defaultModel: variant.defaultModel,
-        mcpSupport: variant.mcpSupport,
-        ...(variant.mcpSupportExplicit ? { mcpSupportExplicit: true } : {}),
-        ...(variant.agyProfile != null ? { agyProfile: variant.agyProfile } : {}),
-        ...(projectedCommandArgs != null ? { commandArgs: projectedCommandArgs } : {}),
-        ...(variant.cliConfigArgs != null && variant.cliConfigArgs.length > 0
-          ? { cliConfigArgs: [...variant.cliConfigArgs] }
-          : {}),
-        ...(variant.cli != null ? { cli: variant.cli } : {}),
-        ...(variant.provider != null ? { provider: variant.provider } : {}),
-        ...(variant.contextWindow != null ? { contextWindow: variant.contextWindow } : {}),
-        ...(variant.voiceConfig != null ? { voiceConfig: variant.voiceConfig } : {}),
-        roleDescription: variant.roleDescription ?? breed.roleDescription,
-        personality: variant.personality ?? defaultVariant?.personality ?? '',
-        breedId: breed.id,
-        relationshipKey: variant.relationshipKey ?? breed.relationshipKey ?? breed.id,
-        breedDisplayName: breed.displayName,
-        ...(variant.variantLabel != null ? { variantLabel: variant.variantLabel } : {}),
-        isDefaultVariant: isDefault,
-        ...(teamStrengths != null ? { teamStrengths } : {}),
-        // R1 fix: preserve null (explicit no-caution) in CatConfig; only omit if undefined
-        ...(caution !== undefined ? { caution } : {}),
-        // F167 Phase E: preserve restrictions list for teammate roster + self-awareness injection
-        ...(restrictions != null && restrictions.length > 0 ? { restrictions: [...restrictions] } : {}),
-        ...(variant.strengths != null ? { strengths: variant.strengths } : {}),
-        ...(variant.sessionChain !== undefined
-          ? { sessionChain: variant.sessionChain }
-          : breed.features?.sessionChain !== undefined
-            ? { sessionChain: breed.features.sessionChain }
-            : {}),
-      };
-    }
-  }
-  return result;
-}
-
 /** Backward-compat alias — now registers all variants, not just defaults */
 export function toFlatConfigs(config: CatCafeConfig): Record<string, CatConfig> {
   return toAllCatConfigs(config);
@@ -827,7 +780,7 @@ export function toFlatConfigs(config: CatCafeConfig): Record<string, CatConfig> 
 
 /**
  * F032 P2 cleanup: Get all cat IDs from config (replaces hardcoded fallbacks).
- * Used by cat-voices.ts, cat-budgets.ts, TaskExtractor.ts.
+ * Used by cat-voices.ts and cat-budgets.ts.
  */
 export function getAllCatIdsFromConfig(): readonly string[] {
   try {
@@ -994,65 +947,22 @@ let _defaultCatId: CatId | null = null;
 /** F154 AC-A4: Runtime override for default cat (set via Hub API, owner-gated). */
 let _runtimeDefaultCatId: CatId | null = null;
 
-function isKnownAvailableDefaultCat(catId: string): boolean {
-  const config = getCachedConfig();
-  if (!config) {
-    const id = createCatId(catId);
-    // Empty registry = bootstrap/no members → nothing is "known available".
-    // Returning true here would let any catId pass (including hardcoded ones
-    // that don't exist), causing "Unknown cat ID" errors downstream (#937).
-    if (catRegistry.getAllIds().length === 0) return false;
-    return catRegistry.has(id);
-  }
-
-  if (!_catIdToBreed || _catIdToBreedSource !== config) {
-    _catIdToBreed = buildCatIdToBreedIndex(config);
-    _catIdToBreedSource = config;
-  }
-
-  return _catIdToBreed.has(catId) && isCatAvailable(catId, config);
-}
-
 /**
  * Get the default cat ID.
  * Priority: runtime override (F154) → breeds[0].defaultVariantId (F32-b R4).
  * Used as ultimate fallback in AgentRouter when no mentions/participants/preferredCats.
  */
 export function getDefaultCatId(): CatId {
-  if (_runtimeDefaultCatId) {
-    if (isKnownAvailableDefaultCat(_runtimeDefaultCatId)) return _runtimeDefaultCatId;
-    log.warn({ catId: _runtimeDefaultCatId }, 'Runtime default cat is unavailable or unknown, falling back');
+  const configured = _runtimeDefaultCatId ?? process.env.DEFAULT_CAT_ID?.trim();
+  if (configured) return resolveCatSuccessor(configured) ?? createCatId('__none__');
+  if (!_defaultCatId) {
+    const firstBreed = getCachedConfig()?.breeds[0];
+    if (firstBreed) {
+      const variant = firstBreed.variants.find((v) => v.id === firstBreed.defaultVariantId);
+      _defaultCatId = createCatId(variant?.catId ?? firstBreed.catId);
+    }
   }
-
-  const envCatId = process.env.DEFAULT_CAT_ID?.trim();
-  if (envCatId) {
-    const id = createCatId(envCatId);
-    if (isKnownAvailableDefaultCat(id)) return id;
-    log.warn({ envCatId }, 'DEFAULT_CAT_ID references unavailable or unknown cat, falling back');
-  }
-
-  if (_defaultCatId) return _defaultCatId;
-
-  const config = getCachedConfig();
-  const firstBreed = config?.breeds[0];
-  if (firstBreed) {
-    const defaultVariant = firstBreed.variants.find((v) => v.id === firstBreed.defaultVariantId);
-    // variant has independent catId → use it; otherwise inherit breed's
-    _defaultCatId = createCatId(defaultVariant?.catId ?? firstBreed.catId);
-    return _defaultCatId;
-  }
-
-  // Ultimate fallback: prefer DEFAULT_CAT_ID env even if not yet "known available"
-  // (config may not be loaded yet on first message), then try first registered cat,
-  // then fall back to env value raw. Never hardcode a specific cat ID (#937).
-  const envFallback = process.env.DEFAULT_CAT_ID?.trim();
-  const registeredIds = catRegistry.getAllIds();
-  if (registeredIds.length > 0) return registeredIds[0]!;
-  if (envFallback) return createCatId(envFallback);
-  // Truly empty — no config, no env, no registered cats. Return a sentinel
-  // that callers (AgentRouter) should handle as "no targets available".
-  log.warn('No cats registered and no DEFAULT_CAT_ID set — returning __none__ sentinel');
-  return createCatId('__none__');
+  return (_defaultCatId && resolveCatSuccessor(_defaultCatId)) || createCatId('__none__');
 }
 
 /** F154 AC-A4: Set runtime default cat override. Owner-gated at the API layer. */
@@ -1067,7 +977,7 @@ export function clearRuntimeDefaultCatId(): void {
 
 /** F154 AC-A4: Check whether a runtime override is active. */
 export function hasRuntimeDefaultCatOverride(): boolean {
-  return _runtimeDefaultCatId !== null && isKnownAvailableDefaultCat(_runtimeDefaultCatId);
+  return _runtimeDefaultCatId !== null && resolveCatSuccessor(_runtimeDefaultCatId) !== null;
 }
 
 /** Unified owner userId: configured env or single-user fallback. */
@@ -1111,13 +1021,18 @@ export function getCatEffort(
   catId: string,
   config?: CatCafeConfig,
   fallbackProvider?: ClientId,
-  _effectiveModel?: string | null,
+  effectiveModel?: string | null,
 ): CliEffortLevel {
   const nativeConfig = config ? undefined : catRegistry.tryGet(catId)?.config;
   if (nativeConfig?.configurationSource === 'native_tool') return nativeConfig.cli?.effort?.trim() ?? '';
   const cfg = config ?? getCachedConfig();
   if (!cfg) {
-    const normalized = normalizeCliEffortForProvider(fallbackProvider ?? 'anthropic', undefined);
+    const provider = fallbackProvider ?? 'anthropic';
+    if (provider === 'google' || provider === 'antigravity') {
+      const inferred = inferGoogleModelEffort(effectiveModel);
+      if (inferred) return inferred;
+    }
+    const normalized = normalizeCliEffortForProvider(provider, undefined);
     return normalized ?? 'high';
   }
 
@@ -1136,6 +1051,11 @@ export function getCatEffort(
 
   // Client-aware defaults: use variant's clientId if found, otherwise fallbackProvider
   const effectiveProvider = variant?.clientId ?? fallbackProvider;
+  if (effectiveProvider === 'google' || effectiveProvider === 'antigravity') {
+    const modelForEffort = effectiveModel ?? variant?.agyProfile?.model ?? variant?.defaultModel;
+    const inferred = inferGoogleModelEffort(modelForEffort);
+    if (inferred) return inferred;
+  }
   if (effectiveProvider) {
     const normalized = normalizeCliEffortForProvider(effectiveProvider, undefined);
     if (normalized) return normalized;
@@ -1179,41 +1099,48 @@ export function getCatContextWindowConfig(
 
 // ── F149: ACP config accessor (raw variant field, not in CatConfig type) ──────
 
-export interface AcpVariantConfig {
-  /** Stable plugin reference; the Host resolves launch settings from the active plugin. */
-  agentProvider?: string;
-  command: string;
-  startupArgs: string[];
-  /** Optional owner-selected absolute root; full directory checks, no automatic relocation. */
-  bootstrapRoot?: string;
-  /** F161 Phase C: ACP wire transport. 'stdio' = NDJSON over stdin/stdout (default). 'httpstream' = spawn process that listens on HTTP port. */
-  transport?: 'stdio' | 'httpstream';
-  /** Required for httpstream until ACP publishes a stable HTTP transport spec. */
-  experimental?: boolean;
-  mcpWhitelist?: string[];
-  supportsMultiplexing?: boolean;
-  /** iCode protocol adapter: switches AcpAgentService onto iCode's ACP dialect (session/set_model, per-turn session/close, no stdio MCP injection). */
-  protocolAdapter?: 'icode';
-  /** iCode: model configuration id sent to session/set_model (distinct from defaultModel). */
-  modelProfileId?: string;
-  /** Phase C: optional pool config overrides */
-  pool?: {
-    maxLiveProcesses?: number;
-    idleTtlMs?: number;
-  };
-}
+export type { AcpVariantConfig };
 
 /**
  * Get ACP config for a cat from the resolved raw runtime variant.
  * Returns undefined if the variant has no `acp` section (= use legacy CLI).
  * Reads raw JSON because `acp` is not in the typed CatConfig (intentionally).
  */
-export function getAcpConfig(catId: string, projectRoot?: string): AcpVariantConfig | undefined {
+export function getAcpConfig(
+  catId: string,
+  projectRoot?: string,
+  options?: CatCatalogReadOptions,
+): AcpVariantConfig | undefined {
   try {
-    const templatePath = projectRoot
-      ? resolveProjectTemplatePath(projectRoot)
-      : (process.env.CAT_TEMPLATE_PATH ?? DEFAULT_CAT_TEMPLATE_PATH);
-    const raw = mergeTemplateWithCatalog(templatePath) ?? readTemplate(templatePath);
+    return readAcpConfigFromTemplate(
+      catId,
+      projectRoot ? resolveProjectTemplatePath(projectRoot) : resolveRuntimeCatTemplatePath(),
+      options,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/** Runtime identity provenance is independent of capability/data/workspace roots. */
+export function getRegisteredAcpConfig(
+  catId: string,
+  projectRoot: string,
+  options: CatCatalogReadOptions = {},
+): AcpVariantConfig | undefined {
+  const source = catRegistry.tryGet(catId)?.configurationTemplatePath;
+  return source === undefined
+    ? getAcpConfig(catId, projectRoot, options)
+    : readAcpConfigFromTemplate(catId, source, { persistMigrations: false });
+}
+
+function readAcpConfigFromTemplate(
+  catId: string,
+  templatePath: string,
+  options: CatCatalogReadOptions = {},
+): AcpVariantConfig | undefined {
+  try {
+    const raw = mergeTemplateWithCatalog(templatePath, options)?.raw ?? readTemplate(templatePath);
     const json = JSON.parse(raw) as {
       breeds?: Array<{ catId?: string; variants?: Array<{ catId?: string; acp?: AcpVariantConfig | null }> }>;
     };
@@ -1302,6 +1229,21 @@ export function isCatAvailable(catId: string, config?: CatCafeConfig): boolean {
   const entry = roster[catId];
   // If not in roster, assume available (backward compat)
   return entry?.available !== false;
+}
+
+/** Implicit targets may follow exactly one configured edge; explicit targets use resolveCatTarget. */
+export function resolveCatSuccessor(catId: string): CatId | null {
+  if (catId === '__none__' || !catRegistry.has(catId)) return null;
+  const roster = getRoster();
+  if (roster[catId]?.available !== false) return createCatId(catId);
+  const successor = roster[catId]?.successor;
+  return successor &&
+    successor !== catId &&
+    successor !== '__none__' &&
+    catRegistry.has(successor) &&
+    isCatAvailable(successor)
+    ? createCatId(successor)
+    : null;
 }
 
 /**
