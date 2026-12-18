@@ -3,6 +3,7 @@ import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { catRegistry } from '@cat-cafe/shared';
+import { withInvocationPluginMcpView } from '../../dist/config/capabilities/invocation-plugin-mcp-view.js';
 import { writeCatalogAccount } from '../../dist/config/catalog-accounts.js';
 import { writeCredential } from '../../dist/config/credentials.js';
 import { freezeExecutionAccountBinding } from '../../dist/domains/cats/services/agents/invocation/execution-account-binding.js';
@@ -23,10 +24,15 @@ test('the bundled Kimi turn stages the admitted plugin MCP and releases its priv
     [cwd, nativeHome, bin, join(projectRoot, '.cat-cafe')].map((path) => mkdir(path, { recursive: true })),
   );
   const vars = {
+    HOME: projectRoot,
+    USERPROFILE: projectRoot,
     CAT_CAFE_CONFIG_ROOT: projectRoot,
     CAT_CAFE_GLOBAL_CONFIG_ROOT: projectRoot,
     CAT_CAFE_DATA_DIR: join(projectRoot, 'data'),
     KIMI_CODE_HOME: nativeHome,
+    CAT_CAFE_CALLBACK_TOKEN: 'fixture-present-only-in-host',
+    KIMI_MODEL_THINKING_EFFORT: 'fixture-present-only-in-host',
+    KIMI_FIXTURE_HOST_ONLY: 'fixture-present-only-in-host',
     PATH: bin + delimiter + process.env.PATH,
   };
   const previous = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
@@ -58,6 +64,7 @@ test('the bundled Kimi turn stages the admitted plugin MCP and releases its priv
     id: 'plugin:effective:native',
     type: 'mcp',
     source: 'plugin',
+    pluginId: 'fixture.effective',
     globalEnabled: true,
     mcpServer: { command: process.execPath, args: ['never-executed.js'], env: references },
   };
@@ -121,7 +128,39 @@ test('the bundled Kimi turn stages the admitted plugin MCP and releases its priv
   });
   const invocation = service.forInvocation();
   const input = { workingDirectory: cwd, accountEnv: account.accountEnv, mcpSupport: true };
-  const captured = await invocation.captureInvocationOptions(input);
+  const registryPath = join(projectRoot, '.cat-cafe', 'capabilities.json');
+  for (const variable of [
+    'CAT_CAFE_CALLBACK_TOKEN',
+    'KIMI_MODEL_THINKING_EFFORT',
+    'KIMI_FIXTURE_HOST_ONLY',
+    'KIMI_FIXTURE_MISSING',
+  ]) {
+    const external = {
+      id: 'fixture-external',
+      type: 'mcp',
+      source: 'external',
+      globalEnabled: true,
+      mcpServer: { command: process.execPath, env: { FIXTURE_VALUE: `\${${variable}}` } },
+    };
+    await writeFile(registryPath, JSON.stringify({ version: 2, capabilities: [external] }));
+    await assert.rejects(invocation.captureInvocationOptions(input), {
+      name: 'MissingMcpEnvironmentVariableError',
+      variableNames: [variable],
+    });
+    await assert.rejects(readFile(witness), { code: 'ENOENT' });
+    await assert.rejects(readFile(join(cwd, '.kimi-code', 'mcp.json')), { code: 'ENOENT' });
+  }
+  await writeFile(registryPath, JSON.stringify({ version: 2, capabilities: [capability] }));
+  const captured = await withInvocationPluginMcpView(() => invocation.captureInvocationOptions(input), {
+    entries: [
+      {
+        capabilityId: capability.id,
+        pluginId: capability.pluginId,
+        isCurrent: () => true,
+        server: { ...capability.mcpServer, transport: 'stdio', workingDir: cwd, env: issued },
+      },
+    ],
+  });
   const owner = { catId, threadId: 'kimi-effective-fixture-thread', userId: 'fixture-owner' };
   const invocationId = 'kimi-effective-fixture-invocation';
   const sessionChainStore = new SessionChainStore();

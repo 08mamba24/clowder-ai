@@ -10,12 +10,14 @@
 
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { resolveManagedMcpEntrypoint } from '../dist/config/capabilities/managed-mcp-config.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const DIST = join(here, '..', 'dist', 'domains', 'cats', 'services', 'agents', 'providers');
@@ -31,14 +33,7 @@ const {
 } = svcModule;
 
 const CAT = 'cat_test_qoder';
-const FAMILY_SERVERS = [
-  'cat-cafe-audio',
-  'cat-cafe-collab',
-  'cat-cafe-finance',
-  'cat-cafe-limb',
-  'cat-cafe-memory',
-  'cat-cafe-signals',
-];
+const FAMILY_SERVERS = ['cat-cafe-audio', 'cat-cafe-collab', 'cat-cafe-limb', 'cat-cafe-memory', 'cat-cafe-signals'];
 
 function fixtureLines(name) {
   return readFileSync(join(FIXTURE, 'current', `${name}.jsonl`), 'utf8')
@@ -177,7 +172,7 @@ async function runInvoke(svc, prompt, options) {
   return out;
 }
 
-const FAMILY_ENTRIES = ['audio', 'collab', 'finance', 'limb', 'memory', 'signals'];
+const FAMILY_ENTRIES = ['audio', 'collab', 'limb', 'memory', 'signals'];
 
 function writeFamilyMcpDist(root, entries = FAMILY_ENTRIES) {
   const dist = join(root, 'packages', 'mcp-server', 'dist');
@@ -188,7 +183,7 @@ function writeFamilyMcpDist(root, entries = FAMILY_ENTRIES) {
   return { root, mcpServerPath: join(dist, 'memory.js') };
 }
 
-/** Project capabilities.json with the six managed family splits. */
+/** Project capabilities.json with the managed family splits. */
 function writeFamilyCapabilities(workspace, { blockedCat, entries = FAMILY_ENTRIES } = {}) {
   const dir = join(workspace, '.cat-cafe');
   mkdirSync(dir, { recursive: true });
@@ -474,6 +469,48 @@ test('parity: member MCP off switch removes servers without touching the built-i
   }
 });
 
+test('Qoder family MCP uses the captured child environment and refuses filtered host variables', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'qoder-mcp-references-'));
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace);
+  const { mcpServerPath } = writeFamilyMcpDist(root);
+  const key = 'QODERCN_SHELL_PREFIX';
+  const previous = process.env[key];
+  process.env[key] = 'filtered-fixture-value';
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const projectMcp = join(workspace, '.mcp.json');
+  const writeReference = (variable) =>
+    writeFileSync(
+      projectMcp,
+      JSON.stringify({
+        mcpServers: { fixture: { command: process.execPath, env: { VALUE: `\${${variable}}` } } },
+      }),
+    );
+  const input = {
+    mcpServerPath,
+    workingDirectory: workspace,
+    profileDir: join(root, 'profile'),
+    mcpSupport: true,
+    accountEnv: { MCP_FIXTURE_ACCOUNT_VALUE: 'fixture-account-value' },
+  };
+  writeReference(key);
+  await assert.rejects(createQoderFamilyMcpRuntime(input), {
+    name: 'MissingMcpEnvironmentVariableError',
+    variableNames: [key],
+  });
+  writeReference('MCP_FIXTURE_ACCOUNT_VALUE');
+  const runtime = await createQoderFamilyMcpRuntime(input);
+  t.after(() => runtime.dispose());
+  const { mcpServers } = JSON.parse(readFileSync(runtime.mcpConfigPath, 'utf8'));
+  assert.equal(mcpServers.fixture.env.VALUE, runtime.childEnv.MCP_FIXTURE_ACCOUNT_VALUE);
+  assert.equal(mcpServers.fixture.env.VALUE, 'fixture-account-value');
+  assert.equal(runtime.childEnv[key], undefined);
+});
+
 test('parity: project policy that blocks every family server leaves the ordinary tools usable', async () => {
   const root = mkdtempSync(join(tmpdir(), 'qoder-blocked-family-'));
   const workspace = join(root, 'workspace');
@@ -519,15 +556,15 @@ test('parity: project policy that blocks every family server leaves the ordinary
   }
 });
 
-test('parity: a policy-enabled family server missing from dist fails closed instead of half-mounting', async () => {
+test('parity: a policy-enabled family server missing from dist fails closed instead of half-mounting', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'qoder-missing-family-'));
   const workspace = join(root, 'workspace');
   mkdirSync(workspace, { recursive: true });
-  // Project policy enables all six, but the compiled collab entrypoint is absent.
-  const { mcpServerPath } = writeFamilyMcpDist(
-    root,
-    FAMILY_ENTRIES.filter((entry) => entry !== 'collab'),
-  );
+  const { mcpServerPath } = writeFamilyMcpDist(root);
+  const collab = resolveManagedMcpEntrypoint('collab.js');
+  const exists = fs.existsSync;
+  const missingEntrypoint = t.mock.method(fs, 'existsSync', (path) => path !== collab && exists(path));
+  syncBuiltinESMExports();
   writeFamilyCapabilities(workspace);
   const savedEnv = {
     CAT_CAFE_CONFIG_ROOT: process.env.CAT_CAFE_CONFIG_ROOT,
@@ -556,6 +593,8 @@ test('parity: a policy-enabled family server missing from dist fails closed inst
     assert.match(error.error, /cat-cafe-collab/);
     assert.match(error.error, /not materialized/);
   } finally {
+    missingEntrypoint.mock.restore();
+    syncBuiltinESMExports();
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;

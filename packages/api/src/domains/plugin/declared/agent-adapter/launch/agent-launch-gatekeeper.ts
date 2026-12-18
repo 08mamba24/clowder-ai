@@ -481,6 +481,10 @@ export function materializeAgentLaunchArguments(
 }
 
 const systemKeys = ['PATH', 'PATHEXT', 'SystemRoot', 'WINDIR', 'ComSpec', 'LANG', 'LC_ALL'] as const;
+
+export function readAgentLaunchSystemEnvironment(): Record<string, string | null> {
+  return Object.fromEntries(systemKeys.map((key) => [key, process.env[key] ?? null]));
+}
 const controlEnv =
   /^(?:AGENT_ADAPTER_|CAT_CAFE_|NODE_|NPM_|LD_|DYLD_|PYTHON|GIT_|BASH_|PSMODULEPATH$|PATH$|PATHEXT$|SYSTEMROOT$|WINDIR$|COMSPEC$|HOME$|USERPROFILE$|APPDATA$|LOCALAPPDATA$|XDG_|TEMP$|TMP$|TMPDIR$|PWD$|INIT_CWD$)/i;
 
@@ -661,7 +665,7 @@ export function createAgentLaunchProcess(scope: LaunchScope): NonNullable<AgentA
       const redact = secrets.length ? redactAgentCredentialOutput(secrets) : undefined;
       const env = buildChildEnv(
         {
-          ...Object.fromEntries(systemKeys.map((key) => [key, process.env[key] ?? null])),
+          ...readAgentLaunchSystemEnvironment(),
           ...plan.env,
           ...accountEnv,
           ...scope.diagnosticEnv,

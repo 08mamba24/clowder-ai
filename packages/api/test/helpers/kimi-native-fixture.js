@@ -25,6 +25,7 @@ export function captureKimiMcpFixture(input) {
     {
       ...input,
       callbackEnv,
+      referenceEnvironment: input.childEnv,
       provider: 'kimi',
       mcpSupport: input.mcpSupport ?? catRegistry.tryGet(callbackEnv.CAT_CAFE_CAT_ID)?.config.mcpSupport,
       mcpServerPath: input.mcpServerPath ?? join(resolveBinaryRoot(), 'packages/mcp-server/dist/index.js'),

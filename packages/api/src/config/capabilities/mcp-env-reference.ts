@@ -1,3 +1,5 @@
+import { readEnvironmentReference } from '../../utils/env-references.js';
+
 const ENV_REFERENCE_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const EXACT_ENV_REFERENCE_PATTERN = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
 
@@ -22,7 +24,7 @@ export class MissingMcpEnvironmentVariableError extends Error {
 
 function resolveValue(value: string, env: Readonly<Record<string, string | undefined>>, missing: string[]): string {
   return value.replace(ENV_REFERENCE_PATTERN, (placeholder, name: string) => {
-    const resolved = env[name];
+    const resolved = readEnvironmentReference(name, env);
     if (resolved === undefined || resolved === '') {
       missing.push(name);
       return placeholder;

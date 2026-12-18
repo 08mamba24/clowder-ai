@@ -6,7 +6,6 @@ import { createAcpStdioSessionProvider } from '../../dist/domains/cats/services/
 export function createRebuildFixtureService(catId, wire, leaseState) {
   const client = {
     agentCapabilities: { loadSession: true },
-    sessionResumeSupport: () => 'unknown',
     setSessionPermissionHandler() {},
     hasPromptFinalResponse: () => true,
     ...wire,

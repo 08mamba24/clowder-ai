@@ -11,6 +11,7 @@ import {
 import { observeInvocationMcpSource, readInvocationMcpFile } from '../invoke-mcp-config.js';
 import { bindManagedMcpStdioConfig, materializeNativeMcpHttp } from '../managed-mcp-config.js';
 import { isRetiredHostMcpDescriptor, MCP_SESSION_ENV_KEYS } from '../mcp-constants.js';
+import { MissingMcpEnvironmentVariableError } from '../mcp-env-reference.js';
 import { captureMcpEnvironment } from '../mcp-environment-capture.js';
 import { bindPluginMcpEnvironment } from '../plugin-mcp-environment.js';
 import { isRetiredGithubMcpConfigEntry } from '../retired-github-mcp.js';
@@ -69,6 +70,8 @@ export async function captureProviderMcpConfig(input: {
   mcpServerPath: string;
   credentialFile?: string;
   provider?: string;
+  /** Sandboxed carriers supply their admitted reference environment, with no ambient fallback. */
+  referenceEnvironment?: Readonly<Record<string, string | undefined>>;
   /** When installing a declared workspace file, preserve capability tombstones across both file layers. */
   reserveConfiguredNames?: boolean;
   /** Native clients may inherit a Git-root MCP file while executing in a child directory. */
@@ -77,13 +80,15 @@ export async function captureProviderMcpConfig(input: {
   const distDir = dirname(input.mcpServerPath);
   const binaryProjectRoot = resolve(distDir, '../../..');
   const catId = input.callbackEnv.CAT_CAFE_CAT_ID;
+  const referenceEnvironment = input.referenceEnvironment ?? (input.provider === 'kimi' ? {} : undefined);
 
   const { servers, resolved, allowedWorkspaceDirs, configuredNames, managedNames, familyServerNames } =
     await resolveMemberMcp({
-    binaryRoot: binaryProjectRoot,
-    catId,
-    workingDirectory: input.workingDirectory,
-  });
+      binaryRoot: binaryProjectRoot,
+      catId,
+      workingDirectory: input.workingDirectory,
+      referenceEnvironment,
+    });
   const catCafeEnvEntries = catCafeEnvironment(input, { ALLOWED_WORKSPACE_DIRS: allowedWorkspaceDirs });
   const mcpServers: Record<string, Record<string, unknown>> = {};
   const suppressed: Record<string, { url?: string }> = {};
@@ -140,8 +145,8 @@ export async function captureProviderMcpConfig(input: {
             for (const [name, entry] of Object.entries(userMcp.mcpServers)) {
               if (isRetiredGithubMcpConfigEntry(name, entry)) continue;
               if (!excludedMcpServerNames.has(name) && entry && typeof entry === 'object') {
-                const server = captureMcpEnvironment(entry as Record<string, unknown>);
-                if (isRetiredHostMcpDescriptor(name, server, binaryProjectRoot)) continue;
+                if (isRetiredHostMcpDescriptor(name, entry as Record<string, unknown>, binaryProjectRoot)) continue;
+                const server = captureMcpEnvironment(entry as Record<string, unknown>, referenceEnvironment, name);
                 if (input.projectMcpRoot && typeof server.command === 'string') {
                   server.cwd = resolve(userMcpRoot, typeof server.cwd === 'string' ? server.cwd : '.');
                 }
@@ -151,7 +156,8 @@ export async function captureProviderMcpConfig(input: {
           }
         } else observeInvocationMcpSource(userMcpPath, null);
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof MissingMcpEnvironmentVariableError) throw error;
       // best-effort: unreadable user config → capabilities-only
     }
   }

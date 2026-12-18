@@ -180,7 +180,11 @@ export function createAcpStdioSessionProvider({
       )
         throw new Error('Could not provision DeepSeek Harness MCP credentials');
       let rebuild: MessageMetadata['sessionRebuild'];
-      if (requested && (!turnLease.resumeAvailable || wire.sessionResumeSupport() === 'none')) {
+      if (
+        requested &&
+        (!turnLease.resumeAvailable ||
+          (typeof wire.sessionResumeSupport === 'function' && wire.sessionResumeSupport() === 'none'))
+      ) {
         if (requireExact) throw new AcpSessionBindingError('原 ACP 会话不可用，历史已保留。');
         const header = options?.rebuildContextPrompt?.match(REBUILD_REPLAY_HEADER);
         if (!header) throw new AcpSessionBindingError('受控历史重放缺失或不合规；已保留原历史并阻断新建会话。');

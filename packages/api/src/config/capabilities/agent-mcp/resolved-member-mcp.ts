@@ -14,6 +14,7 @@ import { readInvocationMcpConfig } from '../invoke-mcp-config.js';
 import { resolveManagedMcpEntrypoint } from '../managed-mcp-config.js';
 import { resolveWorkspaceRoot } from '../mcp-config-adapters.js';
 import { CAT_CAFE_SPLIT_ENTRYPOINTS, isManagedCatCafeSplit, resolveCatCafeNodeCommand } from '../mcp-constants.js';
+import { MissingMcpEnvironmentVariableError, resolveMcpServerEnvReferences } from '../mcp-env-reference.js';
 import { resolveMcpArgs, resolveMcpCommand, resolveMcpWorkingDir } from '../mcp-launch-paths.js';
 import { pluginMcpEnvironment } from '../plugin-mcp-environment.js';
 
@@ -64,11 +65,13 @@ export async function resolveMemberMcp({
   catId,
   workingDirectory,
   globalPolicy,
+  referenceEnvironment,
 }: {
   binaryRoot: string;
   catId?: string;
   workingDirectory?: string;
   globalPolicy?: boolean;
+  referenceEnvironment?: Readonly<Record<string, string | undefined>>;
 }) {
   const capabilityRoot = await resolveInvokeCapabilityRoot(binaryRoot);
   const allowedWorkspaceDirs = resolveWorkspaceRoot(workingDirectory);
@@ -135,7 +138,10 @@ export async function resolveMemberMcp({
         if (server.transport === 'streamableHttp' && server.url) {
           servers.push({
             ...server,
-            headers: server.headers ? resolveEnvReferences(server.headers) : undefined,
+            headers: referenceEnvironment
+              ? resolveMcpServerEnvReferences({ name: server.name, headers: server.headers }, referenceEnvironment)
+                  .headers
+              : server.headers && resolveEnvReferences(server.headers),
             catCafe: false,
             plugin: false,
           });
@@ -157,7 +163,11 @@ export async function resolveMemberMcp({
               plugin: false,
             });
         } else if (server.command) {
-          const env = pluginMcpEnvironment(server, {});
+          // Verified plugin views already carry their admitted action values. Resolve
+          // ordinary references only against the environment admitted for this carrier.
+          const env = referenceEnvironment
+            ? resolveMcpServerEnvReferences({ name: server.name, env: server.env }, referenceEnvironment).env
+            : pluginMcpEnvironment(server, {});
           servers.push({
             ...server,
             command: resolveMcpCommand(server.command, workingDir, configSourceRoot),
@@ -172,7 +182,8 @@ export async function resolveMemberMcp({
       }
       resolved = true;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof MissingMcpEnvironmentVariableError) throw error;
     // Preserve the existing best-effort fallback and already resolved entries.
   }
   assertMappedCapabilitySource(resolved, binaryRoot, capabilityRoot);

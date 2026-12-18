@@ -8,9 +8,11 @@ import {
 } from '../../../../../config/capabilities/agent-mcp/native-mcp-plan.js';
 import { isSameCapabilityRoot } from '../../../../../config/capabilities/invoke-capability-root.js';
 import { observeInvocationMcpSource } from '../../../../../config/capabilities/invoke-mcp-config.js';
+import { buildChildEnv } from '../../../../../utils/cli-spawn.js';
 import { pathsEqual } from '../../../../../utils/project-path.js';
 import { HostProviderLaunchRejected } from '../../../../cats/services/agents/session-contract/types.js';
 import { ensureAgentProfileDirectory, readAgentResourceFile } from '../agent-file-resources.js';
+import { readAgentLaunchSystemEnvironment } from './agent-launch-gatekeeper.js';
 
 function optionalFileStat(path: string, inspect = lstat) {
   return inspect(path).catch((error: NodeJS.ErrnoException) => {
@@ -251,6 +253,7 @@ export async function captureDeclaredWorkspaceMcp(
     mcpServerPath?: string;
     mcpSupport?: boolean;
     provider?: string;
+    referenceEnvironment?: Readonly<Record<string, string | undefined>>;
   },
   declaration: { defaultDirectory: string; overrideEnvironment: string; workspaceFile: string },
   signal: AbortSignal = new AbortController().signal,
@@ -273,6 +276,21 @@ export async function captureDeclaredWorkspaceMcp(
           : []),
       ]
     : [];
+  // The signed helper admits system keys and the declared Kimi credential slots.
+  // The callback snapshot also carries Host-only authority, so it cannot supply arbitrary references.
+  const referenceEnvironment =
+    input.referenceEnvironment ??
+    (input.provider === 'kimi'
+      ? buildChildEnv(
+          {
+            ...readAgentLaunchSystemEnvironment(),
+            KIMI_MODEL_API_KEY: callbackEnv.KIMI_MODEL_API_KEY ?? null,
+            KIMI_MODEL_BASE_URL: callbackEnv.KIMI_MODEL_BASE_URL ?? null,
+            KIMI_CODE_TRUST_WORKSPACE: '1',
+          },
+          { workingDirectory, inheritParentEnv: false },
+        )
+      : undefined);
   // The fallback admits no servers at all (MCP off, unsupported, or no server path), so it
   // carries no plugin / cat-cafe / managed family server names either.
   const admitted: ProviderMcpConfigPlan =
@@ -282,6 +300,7 @@ export async function captureDeclaredWorkspaceMcp(
           mcpServerPath,
           projectMcpRoot: projectRoot,
           reserveConfiguredNames: true,
+          referenceEnvironment,
         })
       : {
           servers: {},

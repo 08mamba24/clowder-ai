@@ -13,6 +13,7 @@ function fixture(t, { multiplex = false, maxProcesses = 1, construct = () => ({}
         async close() {
           this.isAlive = false;
         },
+        isSafeForSingleFlightReuse: true,
         isSessionSafeForReuse: () => true,
         ...construct(),
       };
@@ -42,6 +43,17 @@ test('single-flight capacity can be reused after the owned lease releases', asyn
   assert.equal(replay.client, first.client);
   assert.equal(pool.getMetrics().activeLeaseCount, 1);
   await replay.release();
+});
+
+test('an ACP carrier with per-process credentials retires after the lease while still allowing native resume', async (t) => {
+  const { acquire } = fixture(t, { construct: () => ({ isSafeForSingleFlightReuse: false }) });
+  const first = await acquire();
+  first.remember('saved');
+  assert.equal(await first.release(), true);
+  const next = await acquire('saved');
+  assert.notEqual(next.client, first.client);
+  assert.equal(next.resumeAvailable, true);
+  await next.release();
 });
 
 test('multiplexing keeps siblings on one carrier and rejects a duplicate active native ID', async (t) => {

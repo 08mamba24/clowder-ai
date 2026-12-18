@@ -18,6 +18,22 @@ export async function captureEnvironmentReferences<T>(capture: () => T | Promise
   };
 }
 
+export function readEnvironmentReference(
+  name: string,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+  { hostOnly = false }: { hostOnly?: boolean } = {},
+): string | undefined {
+  const overrides = environment === process.env && !hostOnly ? invocationOverrides.getStore() : undefined;
+  if (overrides && Object.hasOwn(overrides, name)) return overrides[name];
+  const value = environment === process.env || Object.hasOwn(environment, name) ? environment[name] : undefined;
+  const state = environment === process.env ? referenceReads.getStore() : undefined;
+  if (state) {
+    if (state.values.has(name) && state.values.get(name) !== value) state.changed = true;
+    else state.values.set(name, value);
+  }
+  return value;
+}
+
 /** Expand ordinary ${NAME} references once, without recursively interpreting secret values as templates. */
 export function resolveEnvReferences(
   values: Readonly<Record<string, string>>,
@@ -27,17 +43,10 @@ export function resolveEnvReferences(
   return Object.fromEntries(
     Object.entries(values).map(([key, value]) => [
       key,
-      value.replace(/\$\{([^}]+)\}/g, (_reference, name: string) => {
-        const overrides = environment === process.env && !options.hostOnly ? invocationOverrides.getStore() : undefined;
-        const overridden = overrides !== undefined && Object.hasOwn(overrides, name);
-        const value = overridden ? overrides[name] : environment[name];
-        const state = environment === process.env && !overridden ? referenceReads.getStore() : undefined;
-        if (state) {
-          if (state.values.has(name) && state.values.get(name) !== value) state.changed = true;
-          else state.values.set(name, value);
-        }
-        return value ?? '';
-      }),
+      value.replace(
+        /\$\{([^}]+)\}/g,
+        (_reference, name: string) => readEnvironmentReference(name, environment, options) ?? '',
+      ),
     ]),
   );
 }

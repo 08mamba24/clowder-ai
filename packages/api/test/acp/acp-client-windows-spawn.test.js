@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -189,7 +189,7 @@ describe('AcpClient Windows default spawn path', () => {
     const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
     Object.defineProperty(process, 'platform', { ...platformDescriptor, value: 'win32' });
     restorePlatform = () => Object.defineProperty(process, 'platform', platformDescriptor);
-    const tempRoot = mkdtempSync(join(tmpdir(), 'acp-desktop-spawn-'));
+    const tempRoot = mkdtempSync(join(realpathSync(tmpdir()), 'acp-desktop-spawn-'));
     const bin = join(tempRoot, 'resources/runtime/cli/bin');
     mkdirSync(bin, { recursive: true });
     mkdirSync(join(tempRoot, 'resources/runtime/primary-runtime'), { recursive: true });
