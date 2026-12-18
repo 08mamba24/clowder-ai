@@ -141,6 +141,76 @@ test('a tool-only reply is valid output and an explicit upstream error retains i
   }
 });
 
+// MiniMax Code reports a local runtime failure as -32603 "Internal error" with the cause in
+// `data.details`, spread over several lines. Whatever known key an agent uses, the cause has to
+// reach the member's error text on the code line — sanitized and bounded — or the only way to
+// read it is to reproduce the failure.
+test('an explicit upstream error keeps its cause on the code line whichever known key carries it', async () => {
+  const cases = [
+    { key: 'error', data: { error: 'Insufficient quota' }, cause: /Insufficient quota/ },
+    {
+      key: 'details',
+      data: {
+        details:
+          'current_local_runtime_v2_migration_failed:sqlite:runtime-state:open:The module\nwas compiled against a different Node.js version using\nNODE_MODULE_VERSION 137. This version of Node.js requires\nNODE_MODULE_VERSION 147.',
+      },
+      cause:
+        /was compiled against a different Node\.js version using NODE_MODULE_VERSION 137\. This version of Node\.js requires NODE_MODULE_VERSION 147\./,
+    },
+  ];
+  for (const { key, data, cause } of cases) {
+    const f = fixture({ failure: new AcpProtocolError(-32603, 'Internal error', data) });
+    try {
+      const messages = await Array.fromAsync(f.service.invoke('hello'));
+      const error = messages.find((message) => message.type === 'error');
+      assert.equal(error?.errorCode, 'prompt_failure', key);
+      assert.match(error.error, /^prompt_failure: ACP error -32603: Internal error — /, key);
+      assert.match(error.error, cause, `${key}: the cause is on the code line`);
+      assert.doesNotMatch(error.error, /\n/, `${key}: a multi-line cause must not break the code line`);
+    } finally {
+      f.cleanup();
+    }
+  }
+});
+
+test('a surfaced error cause is sanitized and bounded, and an unknown shape adds nothing', async () => {
+  const prefix = 'prompt_failure: ACP error -32603: Internal error';
+  const cases = [
+    {
+      name: 'a token in the cause is redacted',
+      data: { details: 'connect to http://127.0.0.1:3003/x?token=abc123def456 failed' },
+      check: (error, name) => {
+        assert.match(error, /\?\[QUERY_REDACTED\] failed/, name);
+        assert.doesNotMatch(error, /abc123def456/, name);
+      },
+    },
+    {
+      name: 'a very long cause is cut',
+      data: { details: 'cause '.repeat(400) },
+      check: (error, name) => assert.ok(error.length <= `${prefix} — `.length + 1000, name),
+    },
+    {
+      name: 'a key we do not recognize',
+      data: { reason: 'not a known key' },
+      check: (error, name) => assert.equal(error, prefix, name),
+    },
+    {
+      name: 'a non-string detail',
+      data: { details: { code: 'OBJ' } },
+      check: (error, name) => assert.equal(error, prefix, name),
+    },
+  ];
+  for (const { name, data, check } of cases) {
+    const f = fixture({ failure: new AcpProtocolError(-32603, 'Internal error', data) });
+    try {
+      const messages = await Array.fromAsync(f.service.invoke('hello'));
+      check(messages.find((message) => message.type === 'error').error, name);
+    } finally {
+      f.cleanup();
+    }
+  }
+});
+
 test('a user cancel is never reported as an empty or failed turn', async () => {
   const partial = [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } }];
   const cases = [
