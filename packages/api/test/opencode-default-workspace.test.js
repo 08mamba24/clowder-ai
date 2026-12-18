@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { catRegistry } from '@cat-cafe/shared';
 
+await import('../dist/config/test-config-write-guard.js');
+
 const keys = [
   'HOME',
   'USERPROFILE',

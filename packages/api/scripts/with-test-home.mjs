@@ -118,6 +118,7 @@ function configureSandbox(env) {
   env.HOME = testHome;
   env.USERPROFILE = testHome;
   env.CAT_CAFE_TEST_SANDBOX = '1';
+  env.CAT_CAFE_TEST_SANDBOX_ROOT = testHome;
   env.CAT_CAFE_TEST_REAL_HOME = realHome;
   env.CAT_CAFE_TEST_TEMPLATE_ROOT = join(testHome, 'templates');
   env.NODE_ENV = 'test';

@@ -1,5 +1,6 @@
 import './helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -216,7 +217,7 @@ test('a recorded Stop winning a verified Windows Job reports that the reply is s
 });
 
 test('a provider that declares process ownership keeps its exact scope even with tmux configured', async (t) => {
-  const workspace = tmpdir();
+  const workspace = realpathSync(tmpdir());
   const old = process.env.CAT_CAFE_WORKSPACE_ROOT;
   process.env.CAT_CAFE_WORKSPACE_ROOT = workspace;
   t.after(() => {

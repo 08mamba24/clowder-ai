@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
 import { PassThrough } from 'node:stream';
 import { resolveCodexAccountLaunch, resolveCodexApiExecutionHome } from '../../dist/config/codex-account-launch.js';
 import { projectSessionEvent } from '../../dist/domains/cats/services/agents/session-contract/event-projection.js';
@@ -10,12 +10,13 @@ import { bindCodexAccountConfiguration } from './codex-control-account.js';
 
 /** Real isolated CLI fixture. The synthetic Responses endpoint always stays on loopback. */
 export async function* runWatcherFixtureCarrier(prompt, options, hooks = {}) {
-  const cwd = options.workingDirectory;
+  const workspace = options.workingDirectory;
   const watcher = options.boundedWatcher;
   const endpoint = new URL(options.callbackEnv.OPENAI_BASE_URL);
-  if (!cwd || endpoint.protocol !== 'http:' || !['127.0.0.1', '127.0.0.2'].includes(endpoint.hostname)) {
+  if (!workspace || endpoint.protocol !== 'http:' || !['127.0.0.1', '127.0.0.2'].includes(endpoint.hostname)) {
     throw new Error('Watcher fixture requires an isolated loopback provider');
   }
+  const cwd = await realpath(workspace);
   const executable = resolveCliCommand('codex');
   if (!executable) throw new Error('Watcher fixture executable unavailable');
   const descriptor = resolveCodexAccountLaunch({ id: 'codex', authType: 'api_key' }, { cwd });
@@ -90,6 +91,7 @@ export async function* runWatcherFixtureCarrier(prompt, options, hooks = {}) {
           USERPROFILE: home,
           CODEX_HOME: home,
           CODEX_SQLITE_HOME: home,
+          CAT_CAFE_DATA_DIR: hooks.dataDir ?? home,
           TMP: home,
           TEMP: home,
           TMPDIR: home,

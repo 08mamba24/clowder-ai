@@ -193,6 +193,7 @@ export async function watcherNativeFixture(w, fixtureOptions = {}) {
           },
         },
         {
+          dataDir: join(root, 'data'),
           providerId: fixtureOptions.providerId,
           model: fixtureOptions.model,
           proxyEnv: state.nativeEnv,

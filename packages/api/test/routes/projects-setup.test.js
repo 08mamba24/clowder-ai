@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -27,7 +27,7 @@ describe('POST /api/projects/setup', () => {
     fakeCatCafeRoot = join(tmpdir(), `catcafe-root-${randomUUID()}`);
     await mkdir(fakeCatCafeRoot, { recursive: true });
     app = buildApp(fakeCatCafeRoot);
-    testRoot = join(tmpdir(), `setup-test-${randomUUID()}`);
+    testRoot = join(await realpath(tmpdir()), `setup-test-${randomUUID()}`);
     await mkdir(testRoot, { recursive: true });
   });
 

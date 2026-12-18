@@ -119,7 +119,9 @@ test('every ps lstart identity read runs its child in the C locale under a non-C
   for (const { reader: name, options } of seen) {
     const expected = name.endsWith('pre-fix compatibility read') ? NON_C_LOCALE.LC_ALL : 'C';
     assert.equal(options?.env?.LC_ALL, expected, `${name} uses LC_ALL=${expected}`);
-    assert.equal(options.env.LANG, NON_C_LOCALE.LANG, `${name} keeps the rest of the parent environment`);
+    const expectedLang = name === 'macOS environment worker' ? 'C' : NON_C_LOCALE.LANG;
+    assert.equal(options.env.LANG, expectedLang, `${name} uses LANG=${expectedLang}`);
+    assert.equal(options.env.LC_TIME, NON_C_LOCALE.LC_TIME, `${name} preserves LC_TIME`);
   }
 });
 

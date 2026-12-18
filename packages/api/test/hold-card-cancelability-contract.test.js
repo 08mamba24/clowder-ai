@@ -52,6 +52,12 @@ const EXPECTED_PRODUCERS = [
     count: 1,
   },
   {
+    file: 'domains/ball-custody/ConsumedManagedCommandCancellationRecovery.ts',
+    path: 'terminal cancellation receipt for a consumed wake',
+    cancelable: false,
+    count: 1,
+  },
+  {
     file: 'domains/ball-custody/managed-command-wake-message-fence.ts',
     path: 'wake receipt',
     cancelable: false,

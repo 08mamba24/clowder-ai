@@ -174,7 +174,8 @@ test('local HTTP and log input paths are independent of ordinary output paths', 
   decide(`tail -50 ${runtime}/api.log > ${runtime}/tail.log`, 'deny');
   decide(`tail -50 ${runtime}/api.log > tail.log`, 'deny', runtime);
   decide(`curl -sS http://127.0.0.1:3004/api/cats -o ${runtime}/cats.json`, 'deny');
-  decide(`curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/api/cats`, 'allow', runtime);
+  // The fork's runtime policy requires a proved HTTP shape in the protected cwd.
+  decide(`curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/api/cats`, 'deny', runtime);
   decide(`curl -sS http://127.0.0.1:3004/api/cats -o ${root}/cats.json`, 'allow', runtime);
   decide(`curl -X POST http://127.0.0.1:3004/api/cats -o ${root}/cats.json`, 'deny', runtime);
   for (const redirect of ['> -', '2> -'])

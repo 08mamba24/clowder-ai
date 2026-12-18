@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -35,7 +35,7 @@ const client = `
 `;
 
 test('the Host reads a configured ACP catalog without Agent Access and only selects an advertised exact model', async (t) => {
-  const cwd = await mkdtemp(join(tmpdir(), 'host-acp-catalog-'));
+  const cwd = await mkdtemp(join(await realpath(tmpdir()), 'host-acp-catalog-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const { discoverModelCatalog: discover, modelCatalogGeneration } = createRuntimeModelCatalog({
     catalogGeneration: async () => assert.fail('ACP read must use the Host catalog generation'),

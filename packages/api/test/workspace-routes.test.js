@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -80,7 +80,9 @@ describe('current discovery root identity', () => {
     const { listWorktrees } = await import('../dist/domains/workspace/workspace-security.js');
     const { durableIdForCanonicalRoot } = await import('../dist/domains/workspace/workspace-worktree-identity.js');
     const repoRoot = realpathSync(execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
-    const listed = (await listWorktrees()).find((item) => realpathSync(item.root) === repoRoot);
+    const listed = (await listWorktrees()).find(
+      (item) => existsSync(item.root) && realpathSync(item.root) === repoRoot,
+    );
     assert.ok(listed);
     const res = await app.inject('/api/workspace/worktrees');
     assert.equal(res.statusCode, 200);
