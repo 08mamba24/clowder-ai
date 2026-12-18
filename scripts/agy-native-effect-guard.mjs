@@ -245,9 +245,7 @@ export function decideAgyNativeHookPayload(payload, options = {}) {
     // 1.5 file tools execute Path; a legacy field must never substitute a
     // different target for policy checks, even in a malformed mixed payload.
     const writer = canonicalWriterName(name);
-    fileTarget = PATH_TARGET_FILE_TOOLS.has(name) || PATH_TARGET_FILE_TOOLS.has(writer)
-      ? args.Path
-      : (args.TargetFile ?? args.NotebookPath);
+    fileTarget = PATH_TARGET_FILE_TOOLS.has(name) ? args.Path : (args.TargetFile ?? args.NotebookPath);
     if (typeof fileTarget !== 'string' || !fileTarget) return deny('missing file target');
     if (isControl(fileTarget, cwd, options.profileHome)) return deny('AGY executable control-plane write');
     toolName = WRITE_TARGET_FILE_TOOLS.has(name) || WRITE_TARGET_FILE_TOOLS.has(writer) ? 'Write' : 'Edit';
