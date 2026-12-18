@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { attachLegacyProcessStarts } from '../dist/utils/cli-process-legacy-start.js';
 import {
   readUnixProcessSnapshot,
   readUnixProcessSnapshotSync,
@@ -80,4 +81,10 @@ test('legacy locale normalization preserves PID-reuse and malformed-identity fen
   ])
     assert.equal(sameUnixProcess(original, identity(changed)), false, changed);
   assert.equal(sameUnixProcess(original, undefined), false);
+});
+
+test('an observed legacy start takes precedence over the normalized timestamp', () => {
+  const actual = identity('Tue Nov 10 16:05:03 2026');
+  attachLegacyProcessStarts([actual], new Map([[actual.pid, '二 11月/10 16:05:03 2026 /different']]));
+  assert.equal(sameUnixProcess(identity('二 11月/10 16:05:03 2026 /node'), actual), false);
 });
