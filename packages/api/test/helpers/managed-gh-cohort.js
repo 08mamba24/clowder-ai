@@ -6,7 +6,8 @@ import { GH_COHORT_FILES } from '../../../../scripts/native-effect-gh-cohort.mjs
 
 /** A managed entry fixture must carry the same scanner imports it would load. */
 export function copyManagedGhCohort(destination) {
-  for (const file of GH_COHORT_FILES) {
+  // Keep the source-tree layout marker alongside the scanner import closure.
+  for (const file of ['packages/shared/src/deployment-defaults.ts', ...GH_COHORT_FILES]) {
     const target = join(destination, file);
     mkdirSync(dirname(target), { recursive: true });
     copyFileSync(new URL('../../../../' + file, import.meta.url), target);

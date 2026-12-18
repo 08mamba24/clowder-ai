@@ -9,8 +9,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { copyManagedGhCohort } from './helpers/managed-gh-cohort.js';
+import { copyManagedGhCohort, isolateManagedGhProgramFixture } from './helpers/managed-gh-cohort.js';
 import { nativeHookPrograms, nativeHookTestEnv } from './helpers/native-hook-programs.js';
+
+isolateManagedGhProgramFixture();
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'f306-home-provider-')));
 const main = join(root, 'cat-cafe');

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
-import { GH_COHORT_FILES } from './native-effect-gh-cohort.mjs';
+import { copyManagedGhCohort, isolateManagedGhProgramFixture } from '../packages/api/test/helpers/managed-gh-cohort.js';
 import { constrainedGhApiOperation } from './native-effect-github-classifier.mjs';
 import { observedGhOperation } from './native-effect-invocation-targets.mjs';
 
@@ -13,13 +13,8 @@ import { observedGhOperation } from './native-effect-invocation-targets.mjs';
 // normalizes to its delegated argv and classifies with an honest effect.
 // Anything else — tampered bytes, unpinned binaries — proves nothing.
 
-// The delegate proof requires the real gh binary to resolve as an ordinary
-// executable. Interactive machines often front PATH with another guarded
-// wrapper; deployments carry CAT_CAFE_REAL_GH_PATH for exactly this reason.
 const REAL_GH = '/opt/homebrew/bin/gh';
-if (process.env.CAT_CAFE_REAL_GH_PATH === undefined && existsSync(REAL_GH)) {
-  process.env.CAT_CAFE_REAL_GH_PATH = REAL_GH;
-}
+isolateManagedGhProgramFixture();
 
 const roots = [];
 afterEach(() => {
@@ -27,17 +22,12 @@ afterEach(() => {
 });
 
 function runtimeWrapperFixture({ tamper = false } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'gh-wrapper-chain-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'gh-wrapper-chain-')));
   roots.push(root);
   const component = join(root, 'cat-cafe-runtime');
   // The guard trusts a managed entry only together with the package-local modules it
   // would load (the reviewed cohort), exactly like a staged deployment.
-  for (const file of GH_COHORT_FILES) {
-    mkdirSync(dirname(join(component, file)), { recursive: true });
-    copyFileSync(resolve(file), join(component, file));
-  }
-  const dir = join(component, 'scripts', 'guarded-bin');
-  const wrapper = join(dir, 'gh');
+  const wrapper = copyManagedGhCohort(component);
   chmodSync(wrapper, 0o755);
   if (tamper) writeFileSync(wrapper, '#!/bin/sh\nexec gh "$@"\n');
   return { root, wrapper };

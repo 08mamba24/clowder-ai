@@ -4,7 +4,6 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -26,6 +25,7 @@ import {
 } from '../../../scripts/native-effect-github-classifier.mjs';
 import { proveProgramSelection } from '../../../scripts/native-effect-program-selection.mjs';
 import { decideShellHookPayload } from '../../../scripts/native-effect-shell-decision.mjs';
+import { copyManagedGhCohort } from './helpers/managed-gh-cohort.js';
 
 // The pinned wrapper entry is proved by content, so this test owns its own copy of
 // the merged guarded wrapper instead of binding to whatever install happens to sit
@@ -37,13 +37,10 @@ import { decideShellHookPayload } from '../../../scripts/native-effect-shell-dec
 // temp directory, so `runtime_sanctuary` evidence below is produced by the path
 // component rather than by this machine's real install.
 const WRAPPER_SOURCE = fileURLToPath(new URL('../../../scripts/guarded-bin/gh', import.meta.url));
-const WRAPPER_FIXTURE_ROOT = mkdtempSync(join(tmpdir(), 'f306-gh-wrapper-'));
+const WRAPPER_FIXTURE_ROOT = realpathSync(mkdtempSync(join(tmpdir(), 'f306-gh-wrapper-')));
 after(() => rmSync(WRAPPER_FIXTURE_ROOT, { recursive: true, force: true }));
 const RUNTIME_ROOT = join(WRAPPER_FIXTURE_ROOT, 'cat-cafe-runtime');
-const GH_WRAPPER = join(RUNTIME_ROOT, 'scripts', 'guarded-bin', 'gh');
-mkdirSync(dirname(GH_WRAPPER), { recursive: true });
-copyFileSync(WRAPPER_SOURCE, GH_WRAPPER);
-chmodSync(GH_WRAPPER, 0o755);
+const GH_WRAPPER = copyManagedGhCohort(RUNTIME_ROOT);
 // Same bytes as the repository wrapper the program-selection pin covers, so the
 // fixture copies the merged artifact rather than an install that may drift.
 const GH_WRAPPER_SHA256 = createHash('sha256').update(readFileSync(WRAPPER_SOURCE)).digest('hex');

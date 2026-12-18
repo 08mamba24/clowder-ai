@@ -6,8 +6,6 @@ import { fileURLToPath } from 'node:url';
 // Package-local import closure of the reviewed gh entry, including its scanners.
 // Host API/MCP modules remain the existing executor-owned boundary, as in the packager.
 export const GH_COHORT_FILES = Object.freeze([
-  'packages/shared/src/deployment-defaults.ts',
-  'packages/shared/src/deployment-profiles.json',
   'scripts/guarded-bin/gh',
   'scripts/lib/gh-read-cache.mjs',
   'scripts/lib/git-invocation.mjs',
@@ -83,8 +81,11 @@ const PUBLISHED_6988_COHORT = '1f3f4ef41ccbe34810a6aed19a77d2482a45de18a85288e8c
 // Reviewed #7025, merged 1534161048: retain the deployed wrapper's complete
 // scanner identity while this guard upgrades its query argument grammar.
 const PUBLISHED_7025_COHORT = 'c0ed34b83f30656894d2aaea8d45189bb4167ca35381819fe1c7886d5dfaf7d4';
+// The published wrappers imported these two modules. The merged entry uses the
+// Host package boundary instead, but the old proofs still cover the full files.
+const PUBLISHED_FILES = [DEFAULTS, 'packages/shared/src/deployment-profiles.json', ...GH_COHORT_FILES];
 const LEGACY_FILES = [
-  ...GH_COHORT_FILES.filter((file) => file !== 'scripts/native-effect-gh-cohort.mjs'),
+  ...PUBLISHED_FILES.filter((file) => file !== 'scripts/native-effect-gh-cohort.mjs'),
   'scripts/native-effect-invocation-targets.mjs',
 ].sort();
 let ownCohort;
@@ -144,7 +145,9 @@ export function verifiedGhCohort(entry, stage) {
   if (!selected) return false;
   if (current) {
     if (GH_COHORT_FILES.every((file) => selected.get(file) === ownCohort.get(file))) return true;
-    const published = cohortDigest(selected, GH_COHORT_FILES);
+    const old = cohort(root, stage, PUBLISHED_FILES);
+    if (!old) return false;
+    const published = cohortDigest(old, PUBLISHED_FILES);
     return [PUBLISHED_6899_COHORT, PUBLISHED_6988_COHORT, PUBLISHED_7025_COHORT].includes(published);
   }
   return cohortDigest(selected, LEGACY_FILES) === PREVIOUS_COHORT;
