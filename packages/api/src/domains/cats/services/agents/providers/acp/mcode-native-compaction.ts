@@ -25,13 +25,16 @@ export function isMcodeAcpLaunch(acpConfig: {
 /**
  * One native compact under Host session custody. The lease pool refuses a
  * second owner of a session that still has an active lease, so a turn and a
- * compact cannot both write to it.
+ * compact cannot both write to it. The compact passes the owning member's
+ * currentness check like a turn does: a stale member is refused before it
+ * reaches the wire, again once the lease is owned, and before a carrier spawns.
  */
 export function createMcodeNativeCompaction(input: {
   pool: {
     acquire(
       requestedId: string | undefined,
       signal: AbortSignal,
+      currentness?: { readonly assertCurrent?: () => void },
     ): Promise<{
       client: Pick<AcpClient, 'loadSession' | 'promptStream' | 'cancelSession'>;
       resumeAvailable: boolean;
@@ -41,13 +44,24 @@ export function createMcodeNativeCompaction(input: {
   };
   lifetime: AbortSignal;
   projectRoot: string;
+  assertCurrent: () => void;
 }): NonNullable<AgentService['requestNativeCompaction']> {
-  const { pool, lifetime, projectRoot } = input;
+  const { pool, lifetime, projectRoot, assertCurrent } = input;
   return async (request) => {
+    assertCurrent();
     const lease = await pool.acquire(
       request.sessionId,
       AbortSignal.any([lifetime, AbortSignal.timeout(request.timeoutMs)]),
+      { assertCurrent },
     );
+    try {
+      // The lease may have waited for a predecessor or a cold start; the member can change meanwhile.
+      assertCurrent();
+    } catch (error) {
+      // Custody returns to the pool even when the carrier cannot be closed.
+      await lease.release().catch(() => undefined);
+      throw error;
+    }
     if (!lease.resumeAvailable) {
       await lease.release();
       throw new Error('mcode_native_session_owner_unavailable');

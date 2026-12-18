@@ -106,6 +106,7 @@ test('all four mcode members expose native control while ordinary ACP launches d
       },
       lifetime: new AbortController().signal,
       projectRoot: '/project',
+      assertCurrent() {},
     });
     assert.equal(typeof requestNativeCompaction, 'function', catId);
     await requestNativeCompaction({ sessionId: 'native-1', invocationId: 'control', timeoutMs: 1000 });
@@ -135,6 +136,7 @@ test('custody refuses a sealed session before any native load and releases once'
     },
     lifetime: new AbortController().signal,
     projectRoot: '/project',
+    assertCurrent() {},
   });
   await assert.rejects(
     requestNativeCompaction({ sessionId: 'native-1', invocationId: 'control', timeoutMs: 1000 }),
@@ -168,6 +170,7 @@ test('custody binds the exact session and loads it in the requested native direc
       },
       lifetime: new AbortController().signal,
       projectRoot: '/project',
+      assertCurrent() {},
     });
     const result = await requestNativeCompaction({
       sessionId: 'native-1',
@@ -206,6 +209,7 @@ test('custody outlives a deadline until the late native load settles', async () 
     },
     lifetime: new AbortController().signal,
     projectRoot: '/project',
+    assertCurrent() {},
   });
   await assert.rejects(
     requestNativeCompaction({ sessionId: 'native-1', invocationId: 'control', timeoutMs: 20 }),

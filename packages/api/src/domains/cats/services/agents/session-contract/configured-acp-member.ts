@@ -243,8 +243,9 @@ export function createConfiguredAcpMember(
     leases,
     assertCurrent,
   });
+  // The compact shares the turn's admission: a stale member never reaches its session.
   const requestNativeCompaction = isMcodeAcpLaunch(acpConfig)
-    ? createMcodeNativeCompaction({ pool: leases, lifetime: lifetime.signal, projectRoot })
+    ? createMcodeNativeCompaction({ pool: leases, lifetime: lifetime.signal, projectRoot, assertCurrent })
     : undefined;
   const info = { provider: config.provider ?? 'acp', model: launch.model ?? config.defaultModel };
   const bridge = new AgentSessionBridgeService({

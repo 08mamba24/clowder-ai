@@ -70,10 +70,13 @@ export function scriptedAcpMember({
   acpConfig = {},
   multiplex = true,
   nativeCompaction = false,
+  assertCurrent = () => {},
+  predecessor,
 }) {
   const lifetime = new AbortController();
   const leases = createAcpStdioLeases({
     lifetime: lifetime.signal,
+    ...(predecessor ? { predecessor: () => predecessor } : {}),
     idleTtlMs: 60_000,
     maxProcesses: 1,
     multiplex,
@@ -106,7 +109,7 @@ export function scriptedAcpMember({
     sessionModel: model,
     lifetime: lifetime.signal,
     leases,
-    assertCurrent() {},
+    assertCurrent,
   });
   const bridge = new AgentSessionBridgeService({
     catId: config.id,
@@ -118,9 +121,10 @@ export function scriptedAcpMember({
       resumeNativeSessionId: options?.sessionId,
     }),
   });
-  // Same composition as the configured member: one vendor request leases the same session pool.
+  // Same composition as the configured member: one vendor request leases the same
+  // session pool, and both the turn and the compact pass the same currentness check.
   const requestNativeCompaction = nativeCompaction
-    ? createMcodeNativeCompaction({ pool: leases, lifetime: lifetime.signal, projectRoot })
+    ? createMcodeNativeCompaction({ pool: leases, lifetime: lifetime.signal, projectRoot, assertCurrent })
     : undefined;
   const generation = randomUUID();
   return {
