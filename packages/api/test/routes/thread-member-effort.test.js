@@ -26,7 +26,7 @@ for (const [id, clientId, defaultModel] of [
   ['cloud-kimi-effort-test', 'kimi', 'k3'],
 ]) {
   if (catRegistry.has(id)) continue;
-  const { cli: _cli, ...base } = catRegistry.getOrThrow('codex').config;
+  const { cli: _cli, agentProvider: _agentProvider, ...base } = catRegistry.getOrThrow('codex').config;
   catRegistry.register(id, { ...base, id: createCatId(id), displayName: id, clientId, defaultModel });
 }
 
@@ -43,7 +43,11 @@ for (const [catId, model] of [
     displayName: catId,
     defaultModel: model,
     ...(catId === GOOGLE_NEON_XHIGH
-      ? { agyProfile: { enabled: true, carrier: 'native', profileId: catId, model, autoApprove: true } }
+      ? {
+          cli: undefined,
+          agentProvider: undefined,
+          agyProfile: { enabled: true, carrier: 'native', profileId: catId, model, autoApprove: true },
+        }
       : {}),
   });
 }
@@ -178,7 +182,7 @@ describe('F262 thread member effort routes', () => {
     });
   }
 
-  for (const catId of ['cloud-pro-effort-test', 'cloud-claude-effort-test', 'cloud-kimi-effort-test']) {
+  for (const catId of ['gpt-pro', 'cloud-pro-effort-test', 'cloud-claude-effort-test', 'cloud-kimi-effort-test']) {
     it(`does not expose CLI effort controls for ${catId} without a CLI runtime`, async () => {
       threadStore._addThread(THREAD_ID, 'test-user', [catId, 'codex-sol']);
       threadStore._setEffort(THREAD_ID, catId, 'high');
