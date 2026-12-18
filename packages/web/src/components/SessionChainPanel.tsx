@@ -125,7 +125,11 @@ export interface SessionChainProjection {
   compactingSessionId: string | null;
   /** null/absent means this deployment's capability has not been confirmed. */
   nativeCompactionCatIds?: ReadonlySet<string> | null;
-  nativeCompactionResult?: { sessionId: string; outcome: 'observed' | 'not_needed' } | null;
+  nativeCompactionResult?: {
+    sessionId: string;
+    outcome: 'observed' | 'not_needed';
+    contextUsageStatus?: 'unavailable';
+  } | null;
   sealingSessionId: string | null;
   restoringSessionId: string | null;
   onCompact: (session: SessionSummary) => Promise<void>;
@@ -263,6 +267,7 @@ export function SessionChainPanel({
     threadId: string;
     sessionId: string;
     outcome: 'observed' | 'not_needed';
+    contextUsageStatus?: 'unavailable';
   } | null>(null);
   const [actionFailure, setActionFailure] = useState<SessionActionFailure | null>(null);
   const actionError = actionFailure?.message ?? null;
@@ -496,10 +501,15 @@ export function SessionChainPanel({
         setActionFailure(await readSessionActionFailure(response, 'compact'));
         return;
       }
-      const result = (await response.json()) as { outcome?: unknown };
+      const result = (await response.json()) as { outcome?: unknown; contextUsageStatus?: unknown };
       if (result.outcome !== 'observed' && result.outcome !== 'not_needed')
         throw new Error('Unknown compaction result');
-      setCompactionResult({ threadId, sessionId: session.id, outcome: result.outcome });
+      setCompactionResult({
+        threadId,
+        sessionId: session.id,
+        outcome: result.outcome,
+        ...(result.contextUsageStatus === 'unavailable' ? { contextUsageStatus: 'unavailable' as const } : {}),
+      });
       setRefreshKey((key) => key + 1);
     } catch {
       setActionFailure({ operation: 'compact', message: '原生压缩请求失败' });
@@ -573,6 +583,7 @@ export function SessionChainPanel({
       {nativeCompactionResult && (
         <p role="status" className="mb-2 px-2 text-micro text-cafe-muted">
           {nativeCompactionResult.outcome === 'not_needed' ? t.compactNotNeeded : t.compactObserved}
+          {nativeCompactionResult.contextUsageStatus === 'unavailable' && <> · {t.compactUsageUnavailable}</>}
         </p>
       )}
 

@@ -139,6 +139,7 @@ async function handleNativeCompaction(
       contextEpoch: decision.contextEpoch,
       contextMode: decision.contextMode,
       cursorState: 'preserved',
+      ...(event.contextUsageStatus ? { contextUsageStatus: event.contextUsageStatus } : {}),
     });
   } catch (error) {
     const unavailable = isNativeSessionUnavailable(error);
@@ -209,6 +210,7 @@ function isNativeSessionUnavailable(error: unknown): boolean {
     (error.message === 'codex_native_session_owner_unavailable' ||
       error.message === 'agy_native_session_owner_unavailable' ||
       error.message === 'mcode_native_session_owner_unavailable' ||
+      error.message === 'ACP session has an active lease; refusing concurrent ownership' ||
       error.message.includes('already has an active host lease'))
   );
 }

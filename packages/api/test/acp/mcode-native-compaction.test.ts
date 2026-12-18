@@ -139,15 +139,14 @@ test('metadata failure preserves the native compaction already observed', async 
     };
     return 'end_turn';
   };
-  await assert.rejects(
-    requestMcodeCompaction({
-      ...f.input,
-      onObserved: async (e) => {
-        observed.push(e);
-      },
-    }),
-    /metadata unavailable/,
-  );
+  const result = await requestMcodeCompaction({
+    ...f.input,
+    onObserved: async (e) => {
+      observed.push(e);
+    },
+  });
+  assert.equal(result.contextUsageStatus, 'unavailable');
+  assert.equal(result.runtimeSessionId, 'native-1');
   assert.equal(observed.length, 1);
 });
 
@@ -166,4 +165,42 @@ test('a late load response after the deadline never starts /compact', async () =
     f.calls.some((call) => Array.isArray(call) && call[0] === 'prompt'),
     false,
   );
+});
+
+test('a usage read deadline returns the proven native success and releases only after the read settles', async () => {
+  const f = fixture();
+  let finishRead!: () => void;
+  let settled = false;
+  f.client.promptStream = async function* (id, prompt) {
+    if (prompt === '/context') {
+      await new Promise<void>((resolve) => {
+        finishRead = resolve;
+      });
+    } else {
+      yield {
+        sessionId: id,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: 'Compaction completed.\nMessages: 10 → 2',
+          },
+        },
+      };
+    }
+    return 'end_turn';
+  };
+  const result = await requestMcodeCompaction({
+    ...f.input,
+    timeoutMs: 20,
+    onSettled: () => {
+      settled = true;
+    },
+  });
+  assert.equal(result.contextUsageStatus, 'unavailable');
+  assert.equal(result.runtimeSessionId, 'native-1');
+  assert.equal(settled, false);
+  finishRead();
+  await new Promise(setImmediate);
+  assert.equal(settled, true);
 });

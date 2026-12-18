@@ -10,12 +10,12 @@ Canonical source: AcpAgentService#requestNativeCompaction；native-session-contr
 Consumer evidence: rg -n 'requestNativeCompaction|native-compaction-capabilities' packages/api/src packages/web/src。
 Claim guard: native command reduction/no-op/timeout tests + route owner/busy/stale-session/cursor tests + sidebar真实组件能力/结果 tests。
 
-命令使用已有pool租约，加载精确原session，仅提交/compact，不创建替代会话。MiniMax Code 0.8.8 原生命令完成回执和结构化计数证明动作已完成（token可因指令重建增加，不作下降启发式），无需压缩不推进epoch；失败不回报成功。控制请求保持pool所有权，绝对deadline为120秒，超时取消精确session。并发点击仅接纳一次，同session普通prompt冲突由ACP pool拒绝；冷加载/native busy错误继续保留历史，不隐式new。
+命令使用已有pool租约，加载精确原session，仅提交/compact，不创建替代会话。MiniMax Code 0.8.8 原生命令完成回执和结构化计数证明动作已完成（token可因指令重建增加，不作下降启发式），无需压缩不推进epoch；失败不回报成功。控制请求保持pool所有权，绝对deadline为120秒，超时取消精确session。并发点击仅接纳一次，同session普通prompt与压缩在acquire首个await前共用池占用；超时后占用保留到晚到load/RPC结束，之后才能重入；冷加载/native busy错误继续保留历史，不隐式new。
 
 能力由当前deployment+注册service只读计算，原接口的Alpha支持保留；日用仅开放明确声明native compression control的ACP服务。侧栏通过owned-thread能力GET读取；未知时不能启用。POST携期望sessionId，避免旧卡片压到替代session。
 
 代价：一次能力GET和用户主动点击时一次原生控制turn；无新增常驻进程/依赖/数据存储。复用现有UI，反馈完成/无需/失败。验收用独立MINIMAX_DATA_DIR和隔离Hub数据；不使用日用会话测试。
 
-Native usage_update 实测可能晚于 /compact response：若当前命令未收齐用量，通过原生只读 /context 查询 Budget，绝对deadline覆盖整段；已证明压缩先经onObserved提交epoch/日记，后续metadata失败也不丢边界。共享SessionChainStore持久化真实事件与新contextHealth，无需压缩不增计数。
+Native usage_update 实测可能晚于 /compact response：若当前命令未收齐用量，通过原生只读 /context 查询 Budget，绝对deadline覆盖整段；已证明压缩先经onObserved提交epoch/日记，后续metadata缺失、失败或超时保留成功，另报用量暂未更新并刷新原记录。共享SessionChainStore持久化真实事件与新contextHealth，无需压缩不增计数。
 
 Convention gap: 内置graph覆盖fastapi-route，未覆盖此Fastify route；本次用上述可重跑rg和服务/路由/React测试核受影响consumer，不把0条图边解释为无影响。

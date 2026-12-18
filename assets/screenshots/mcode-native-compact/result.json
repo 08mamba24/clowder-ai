@@ -1,5 +1,5 @@
 {
-  "boundary": "Real production React components; controlled API, no model/native session invocation",
+  "boundary": "Production React components; usage_unavailable exercises real Fastify handler, compact controller and in-memory stores with scripted ACP replies; other API responses controlled; no native model invocation",
   "base": "http://127.0.0.1:5418",
   "results": [
     {
@@ -20,6 +20,10 @@
     },
     {
       "scenario": "unknown",
+      "outcome": "passed"
+    },
+    {
+      "scenario": "usage_unavailable",
       "outcome": "passed"
     }
   ],

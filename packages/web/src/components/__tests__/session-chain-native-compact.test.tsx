@@ -19,6 +19,7 @@ let catIds: string[];
 let outcome: string;
 let compressionCount: number;
 let capabilityFailure: boolean;
+let contextUsageStatus: string | undefined;
 const record = () => ({
   id: 'mcode-session',
   cliSessionId: 'native-mcode-id',
@@ -66,6 +67,7 @@ beforeEach(() => {
   outcome = 'not_needed';
   compressionCount = 0;
   capabilityFailure = false;
+  contextUsageStatus = undefined;
   fetchMock.mockReset();
   fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
     if (url.endsWith('/native-compaction-capabilities')) {
@@ -74,7 +76,7 @@ beforeEach(() => {
     }
     if (init?.method === 'POST') {
       if (outcome === 'observed') compressionCount++;
-      return { ok: true, json: async () => ({ outcome, cursorState: 'preserved' }) };
+      return { ok: true, json: async () => ({ outcome, contextUsageStatus, cursorState: 'preserved' }) };
     }
     return { ok: true, json: async () => ({ sessions: [record()] }) };
   });
@@ -104,6 +106,17 @@ for (const mode of ['classic', 'v2'] as const) {
     expect(host.textContent).toContain('当前无需压缩');
     const post = fetchMock.mock.calls.find((call) => call[1]?.method === 'POST');
     expect(JSON.parse(post?.[1].body)).toEqual({ sessionId: 'native-mcode-id' });
+    expect(button()).not.toBeNull();
+  });
+  it(`${mode}: successful compact with missing usage refreshes the original record and shows a separate hint`, async () => {
+    outcome = 'observed';
+    contextUsageStatus = 'unavailable';
+    await render(mode);
+    await act(async () => button().click());
+    expect(host.textContent).toContain('上下文已压缩');
+    expect(host.textContent).toContain('用量暂未更新');
+    expect(host.textContent).toContain('压缩 1 次');
+    expect(host.textContent).not.toContain('原生压缩请求失败');
     expect(button()).not.toBeNull();
   });
   it(`${mode}: observed compaction refreshes the original session and reports completion`, async () => {

@@ -11,7 +11,7 @@ const tree = path.resolve(web, '../..');
 const port = Number(process.env.MCODE_COMPACT_UI_PORT ?? 5418);
 const base = `http://127.0.0.1:${port}`;
 const evidence = path.join(tree, 'assets/screenshots/mcode-native-compact');
-const scenarios = ['observed', 'not_needed', 'failed', 'unsupported', 'unknown'];
+const scenarios = ['observed', 'not_needed', 'failed', 'unsupported', 'unknown', 'usage_unavailable'];
 
 if (process.argv[2] === 'serve') {
   const { build } = await import('../../node_modules/esbuild/lib/main.js').catch(
@@ -70,6 +70,10 @@ if (process.argv[2] === 'serve') {
       },
     ],
   });
+  const { createMcodeCompactionApiFixture } = await import(
+    '../../../api/test/helpers/mcode-compaction-api-fixture.mjs'
+  );
+  const native = await createMcodeCompactionApiFixture();
   const counts = new Map();
   const html =
     '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>米可原生压缩验收</title><link rel="stylesheet" href="/app.css"><style>body{margin:0;padding:32px;background:#fffbf6;color:#141413;font:14px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:600px;margin:auto}h1{font-size:22px;font-weight:500}nav{margin:20px 0}a{color:inherit}.status-v2{border:1px solid #e5dfd5;border-radius:12px;background:#fcf7f0;--console-font-xs:13px;--console-card-bg:#fffbf6;--console-border-soft:#e5dfd5;--shell-body:#3d3d3a;--console-shell-bg:#fcf7f0;--cafe-text:#141413;--cafe-muted:#5f5d57}button{font:inherit;cursor:pointer}button:disabled{cursor:not-allowed;opacity:.5}</style><div id="root"></div><script type="module" src="/app.js"></script></html>';
@@ -93,6 +97,20 @@ if (process.argv[2] === 'serve') {
       const parts = url.pathname.split('/'),
         scenario = parts[3];
       if (!scenarios.includes(scenario)) return send(404, { error: 'Unknown fixture' });
+      if (
+        scenario === 'usage_unavailable' &&
+        (request.method === 'POST' || url.pathname.endsWith('/native-compaction-capabilities'))
+      ) {
+        let payload = '';
+        for await (const chunk of request) payload += chunk;
+        const result = await native.app.inject({
+          method: request.method,
+          url: url.pathname,
+          headers: native.headers,
+          ...(payload ? { payload: JSON.parse(payload) } : {}),
+        });
+        return send(result.statusCode, result.json());
+      }
       if (url.pathname.endsWith('/native-compaction-capabilities'))
         return send(scenario === 'unknown' ? 503 : 200, { catIds: scenario === 'unsupported' ? [] : ['mcode-m3'] });
       if (request.method === 'POST') {
@@ -114,7 +132,10 @@ if (process.argv[2] === 'serve') {
             status: 'active',
             createdAt: Date.now() - 60000,
             messageCount: 10,
-            compressionCount: counts.get(scenario) || 0,
+            compressionCount:
+              scenario === 'usage_unavailable'
+                ? native.store.get(native.session.id).compressionCount
+                : counts.get(scenario) || 0,
           },
         ],
       });
@@ -142,15 +163,18 @@ if (process.argv[2] === 'serve') {
           await button.click();
           await page
             .getByText(
-              scenario === 'observed'
-                ? '上下文已压缩，可以继续原会话'
-                : scenario === 'not_needed'
-                  ? '当前无需压缩，可以继续原会话'
-                  : 'Provider compaction failed',
+              scenario === 'usage_unavailable'
+                ? '上下文已压缩，可以继续原会话 · 用量暂未更新'
+                : scenario === 'observed'
+                  ? '上下文已压缩，可以继续原会话'
+                  : scenario === 'not_needed'
+                    ? '当前无需压缩，可以继续原会话'
+                    : 'Provider compaction failed',
               { exact: true },
             )
             .waitFor();
           assert.equal(await page.locator('[data-session-id="same-session"]').count(), 1);
+          if (scenario === 'usage_unavailable') await page.getByText(/已压缩 1 次/).waitFor();
         }
         await page.screenshot({ path: path.join(evidence, `${scenario}.png`), fullPage: true });
         results.push({ scenario, outcome: 'passed' });
@@ -160,7 +184,8 @@ if (process.argv[2] === 'serve') {
         path.join(evidence, 'result.json'),
         JSON.stringify(
           {
-            boundary: 'Real production React components; controlled API, no model/native session invocation',
+            boundary:
+              'Production React components; usage_unavailable exercises real Fastify handler, compact controller and in-memory stores with scripted ACP replies; other API responses controlled; no native model invocation',
             base,
             results,
             pageErrors: errors,

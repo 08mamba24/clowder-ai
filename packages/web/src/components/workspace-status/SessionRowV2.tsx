@@ -111,6 +111,7 @@ export function SessionRowV2({
       {owner.nativeCompactionResult?.sessionId === session.id && (
         <p role="status" className="status-v2-muted">
           {owner.nativeCompactionResult.outcome === 'not_needed' ? chain.compactNotNeeded : chain.compactObserved}
+          {owner.nativeCompactionResult.contextUsageStatus === 'unavailable' && <> · {chain.compactUsageUnavailable}</>}
         </p>
       )}
       <div className="status-v2-actions">

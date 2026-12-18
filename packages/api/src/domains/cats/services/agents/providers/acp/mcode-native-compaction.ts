@@ -13,8 +13,11 @@ export async function requestMcodeCompaction(input: {
   invocationId: string;
   timeoutMs: number;
   onObserved?: (event: ProviderCompactionObservation) => Promise<void>;
+  /** Releases session custody only when the actual operation (including a late load) settles. */
+  onSettled?: () => void;
 }): Promise<ProviderCompactionObservation | NativeCompactionNotNeeded> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let compacted: ProviderCompactionObservation | undefined;
   const operation = async () => {
     const loaded = await input.client.loadSession(input.sessionId, input.workingDirectory, []);
     if (expired) throw new Error('mcode_native_compaction_timeout');
@@ -61,29 +64,35 @@ export async function requestMcodeCompaction(input: {
     };
     // Preserve the proven boundary even if the subsequent metadata read fails.
     await input.onObserved?.(event);
+    compacted = event;
     if (contextUsage) return { ...event, contextUsage };
     // Native usage_update may arrive after the command's response. /context is
     // a built-in read, so refresh the completed native state without a model turn.
-    if (expired) throw new Error('mcode_native_compaction_timeout');
-    const context = await collectCommand(input.client, input.sessionId, '/context', input.timeoutMs);
-    if (expired) throw new Error('mcode_native_compaction_timeout');
-    const budget = /^Budget: ([\d,]+) \/ ([\d,]+) tokens/m.exec(context.text);
-    if (context.stopReason !== 'end_turn' || !budget) throw new Error('mcode_context_usage_unavailable');
-    const usedTokens = Number(budget[1].replaceAll(',', ''));
-    const windowTokens = Number(budget[2].replaceAll(',', ''));
-    if (!Number.isSafeInteger(usedTokens) || !Number.isSafeInteger(windowTokens) || windowTokens <= 0)
-      throw new Error('mcode_context_usage_unavailable');
-    return { ...event, contextUsage: { usedTokens, windowTokens } };
+    try {
+      if (expired) throw new Error('mcode_native_compaction_timeout');
+      const context = await collectCommand(input.client, input.sessionId, '/context', input.timeoutMs);
+      if (expired) throw new Error('mcode_native_compaction_timeout');
+      const budget = /^Budget: ([\d,]+) \/ ([\d,]+) tokens/m.exec(context.text);
+      if (context.stopReason !== 'end_turn' || !budget) throw new Error('mcode_context_usage_unavailable');
+      const usedTokens = Number(budget[1].replaceAll(',', ''));
+      const windowTokens = Number(budget[2].replaceAll(',', ''));
+      if (!Number.isSafeInteger(usedTokens) || !Number.isSafeInteger(windowTokens) || windowTokens <= 0)
+        throw new Error('mcode_context_usage_unavailable');
+      return { ...event, contextUsage: { usedTokens, windowTokens } };
+    } catch {
+      return { ...event, contextUsageStatus: 'unavailable' as const };
+    }
   };
   let expired = false;
   try {
     return await Promise.race([
-      operation(),
-      new Promise<never>((_, reject) => {
+      operation().finally(input.onSettled),
+      new Promise<ProviderCompactionObservation>((resolve, reject) => {
         timer = setTimeout(() => {
           expired = true;
           input.client.cancelSession(input.sessionId);
-          reject(new Error('mcode_native_compaction_timeout'));
+          if (compacted) resolve({ ...compacted, contextUsageStatus: 'unavailable' });
+          else reject(new Error('mcode_native_compaction_timeout'));
         }, input.timeoutMs);
       }),
     ]);

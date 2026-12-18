@@ -267,13 +267,17 @@ export class AcpAgentService implements AgentService {
         try {
           if (lease.canResumeRequestedSession === false) throw new Error('mcode_native_session_owner_unavailable');
           this.pool.rememberSession?.(this.poolKey, input.sessionId, lease);
-          return await requestMcodeCompaction({
+          return requestMcodeCompaction({
             ...input,
             workingDirectory: input.workingDirectory ?? this.projectRoot,
             client: lease.client as unknown as Parameters<typeof requestMcodeCompaction>[0]['client'],
+            // A deadline can return before a delayed session/load settles. Keep
+            // its lease until the actual operation drains, preventing a new writer.
+            onSettled: () => lease.release(),
           });
-        } finally {
+        } catch (error) {
           lease.release();
+          throw error;
         }
       };
     }
