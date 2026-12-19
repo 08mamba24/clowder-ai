@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import type { IMessageStore, StoredMessage } from '../cats/services/stores/ports/MessageStore.js';
 import type { ITaskStore } from '../cats/services/stores/ports/TaskStoreContract.js';
 import { CustodyOpportunityCohortStore, type CustodyOpportunityRead } from './CustodyOpportunityCohortStore.js';
@@ -106,13 +106,29 @@ function readReviewReadiness(
   return capturedAt >= cohort.reviewAt ? 'insufficient_evidence' : 'collecting';
 }
 
+/**
+ * Resolve a `.js` sibling against the module that actually loaded. A source run loads `.ts`
+ * files; the loader remaps import specifiers, so a raw read has to follow the same extension.
+ */
+export function custodyRecognitionSourceUrl(moduleUrl: string | URL, specifier: string): URL {
+  const base = new URL(moduleUrl);
+  const ownExtension = extname(base.pathname) || '.js';
+  const source = new URL(specifier, base);
+  source.pathname = source.pathname.replace(/\.js$/, ownExtension);
+  return source;
+}
+
 /** Pin the actual recognition code and skill bytes; a changed policy starts a fresh prospective cohort. */
-export async function custodyRecognitionPolicyVersion(repoRoot: string): Promise<string> {
+export async function custodyRecognitionPolicyVersion(
+  repoRoot: string,
+  moduleUrl: string | URL = import.meta.url,
+): Promise<string> {
+  const source = (specifier: string) => readFile(custodyRecognitionSourceUrl(moduleUrl, specifier));
   const files = await Promise.all([
-    readFile(new URL('../cats/services/context/IntentParser.js', import.meta.url)),
-    readFile(new URL('./CustodyOfferService.js', import.meta.url)),
-    readFile(new URL('./CustodyOpportunitySourceProjection.js', import.meta.url)),
-    readFile(new URL('./EntrustedWorkSourceSignals.js', import.meta.url)),
+    source('../cats/services/context/IntentParser.js'),
+    source('./CustodyOfferService.js'),
+    source('./CustodyOpportunitySourceProjection.js'),
+    source('./EntrustedWorkSourceSignals.js'),
     readFile(join(repoRoot, 'cat-cafe-skills/custody-recognition/SKILL.md')),
   ]);
   const hash = createHash('sha256');
