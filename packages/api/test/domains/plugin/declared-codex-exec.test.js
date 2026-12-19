@@ -1,12 +1,67 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmod, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { parse } from 'smol-toml';
 import { writeCatalogAccount } from '../../../dist/config/catalog-accounts.js';
 import { writeCredential } from '../../../dist/config/credentials.js';
 import { createAgentLaunchHome } from '../../../dist/domains/plugin/declared/agent-adapter/launch/agent-launch-gatekeeper.js';
-import { declaredCodexExecFixture } from '../../helpers/declared-codex-exec.js';
+import { declaredCodexExecFixture, loadCodexFixturePackage } from '../../helpers/declared-codex-exec.js';
+
+test('bundled Codex Exec sends dotted MCP server names as literal table keys', async (t) => {
+  const { packageRoot } = await loadCodexFixturePackage(t);
+  const root = await createAgentLaunchHome();
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const fixture = join(root, 'fake-codex.mjs');
+  await writeFile(fixture, 'await Array.fromAsync(process.stdin); console.log(JSON.stringify(process.argv.slice(2)));');
+  const profileHome = await createAgentLaunchHome(root);
+  const runHome = await createAgentLaunchHome(root);
+  const inputFile = join(runHome, 'input.json');
+  const dotted = 'plugin__official.github-operations__github-tracking';
+  await writeFile(
+    inputFile,
+    JSON.stringify({
+      command: process.execPath,
+      args: [fixture],
+      workspace: root,
+      hostHome: root,
+      profileHome,
+      runHome,
+      prompt: 'PONG',
+      instructions: 'fixture instructions',
+      mcpConfiguration: {
+        mcpServers: {
+          [dotted]: { command: process.execPath, args: ['fixture-mcp.mjs'] },
+          'example.http': { url: 'https://example.test/mcp', headers: { Authorization: 'fixture-value' } },
+        },
+        suppressedServers: { 'disabled.example': { command: 'fixture' } },
+      },
+    }),
+  );
+  const result = spawnSync(process.execPath, [join(packageRoot, 'src', 'exec-helper.mjs')], {
+    cwd: root,
+    env: { ...process.env, AGENT_ADAPTER_INPUT_FILE: inputFile },
+    input: JSON.stringify({ text: 'PONG' }) + '\n',
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const [, output] = result.stdout
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  const overrides = output.value.filter((arg) => arg.startsWith('mcp_servers'));
+  assert.equal(overrides.length, 1);
+  const { mcp_servers: servers } = parse(overrides[0]);
+  assert.deepEqual(Object.keys(servers).sort(), [dotted, 'example.http', 'disabled.example', 'cat-cafe'].sort());
+  assert.equal(servers[dotted].enabled, true);
+  assert.equal(servers['example.http'].env_http_headers.Authorization, 'CLOWDER_CODEX_MCP_1_0');
+  assert.equal(servers['disabled.example'].enabled, false);
+  assert.equal(servers['cat-cafe'].enabled, false);
+  assert.doesNotMatch(overrides[0], /fixture-value/);
+});
 
 test(
   'Codex Exec observes its rollout after the native process retires, and retains the existing profile',
