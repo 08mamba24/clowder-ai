@@ -22,6 +22,7 @@ import type { CatId, CatRoutingError, MessageContent } from '@cat-cafe/shared';
 import {
   catRegistry,
   collectBreedMentionGroups,
+  collectModelFamilyMentionForms,
   deploymentDefaults,
   escapeRegExp,
   isMentionPathSuffix,
@@ -1033,9 +1034,13 @@ export class AgentRouter {
   }
 
   /**
-   * F078: Parse group mentions (@all, @全体, @全体{breed}, @all-{breed}, @thread, @本帖, @全体参与者).
-   * Returns matched CatIds or null if no group mention found.
-   * Called BEFORE individual parseMentions — group patterns are longer and take priority.
+   * F078: Parse group mentions (@all, @全体, @全体{breed}, @all-{breed}, @thread, @本帖, @全体参与者,
+   * plus model-family forms @全体{family}猫 / @全体{family} / @all-{family}).
+   * Returns one expansion per boundary-valid mention position — empty array when no
+   * group mention matches. Called BEFORE individual parseMentions: at one position
+   * the longest group pattern wins (prefix ambiguity only), while different
+   * positions each contribute their own expansion, so "@全体glm @全体gemini猫"
+   * reaches both groups instead of only the longer-pattern one.
    *
    * Group aliases must end before any word continuation, including Chinese text.
    * This keeps an unknown family or a longer word from matching @全体 or a shorter family.
@@ -1046,28 +1051,9 @@ export class AgentRouter {
     message: string,
     threadId: string,
     options?: { allowFallback?: boolean },
-  ): Promise<{ cats: CatId[]; matchPosition: number } | null> {
+  ): Promise<Array<{ matchPosition: number; cats: CatId[] }>> {
     const lowerMessage = this.normalizeSpeechMentions(message).toLowerCase();
 
-    /** Find first boundary-valid match position, or -1 if not found */
-    const findMatchPosition = (pattern: string): number => {
-      const lowerPattern = pattern.toLowerCase();
-      let found = -1;
-      forEachUserMentionCandidate(lowerMessage, (candidate) => {
-        if (found >= 0) return;
-        const end = matchMentionPatternEnd(lowerMessage, candidate, lowerPattern);
-        if (
-          end !== null &&
-          isMentionEndBoundary(lowerMessage, end) &&
-          !GROUP_MENTION_CONTINUATION_RE.test(lowerMessage.slice(end))
-        ) {
-          found = candidate;
-        }
-      });
-      return found;
-    };
-
-    // Build all group patterns sorted longest-first for correct priority
     interface GroupPattern {
       pattern: string;
       resolve: () => Promise<CatId[] | null>;
@@ -1106,7 +1092,22 @@ export class AgentRouter {
       });
     }
 
-    // Global @all / @全体 (shortest — must be last)
+    // Model-family groups: same model vendor across breeds and tools (e.g. a
+    // zcode glm-5.3 member and an mcode zhipu-plan glm-5.3 member). Forms a breed
+    // group already owns are dropped up front (collectModelFamilyMentionForms),
+    // so one string never routes to two groups; the family falls back to its
+    // remaining forms and matches even when no member can run.
+    const byFamily = collectModelFamilyMentionForms(Object.values(catRegistry.getAllConfigs()));
+    for (const { members, forms } of byFamily.values()) {
+      for (const pattern of forms) {
+        patterns.push({
+          pattern,
+          resolve: async () => this.filterRoutableCats(members.map((cat) => cat.id)),
+        });
+      }
+    }
+
+    // Global @all / @全体
     patterns.push({
       pattern: '@全体',
       resolve: async () => {
@@ -1128,18 +1129,29 @@ export class AgentRouter {
       },
     });
 
-    // Sort longest-first to avoid prefix collisions (@全体布偶猫 before @全体)
-    patterns.sort((a, b) => b.pattern.length - a.pattern.length);
-
-    for (const { pattern, resolve } of patterns) {
-      const pos = findMatchPosition(pattern);
-      if (pos >= 0) {
-        const cats = await resolve();
-        return cats ? { cats, matchPosition: pos } : null;
+    // Longest-first resolves prefix ambiguity WITHIN one mention position;
+    // every position contributes its own expansion.
+    const matches: Array<{ matchPosition: number; resolve: () => Promise<CatId[] | null> }> = [];
+    forEachUserMentionCandidate(lowerMessage, (candidate) => {
+      let best: GroupPattern | null = null;
+      for (const entry of patterns) {
+        const end = matchMentionPatternEnd(lowerMessage, candidate, entry.pattern.toLowerCase());
+        if (end === null) continue;
+        if (!isMentionEndBoundary(lowerMessage, end)) continue;
+        if (GROUP_MENTION_CONTINUATION_RE.test(lowerMessage.slice(end))) continue;
+        if (best === null || entry.pattern.length > best.pattern.length) best = entry;
       }
-    }
+      if (best) matches.push({ matchPosition: candidate, resolve: best.resolve });
+    });
 
-    return null;
+    const expansions: Array<{ matchPosition: number; cats: CatId[] }> = [];
+    for (const { matchPosition, resolve } of matches) {
+      const cats = await resolve();
+      // An expansion with no routable member contributes nothing; the mention
+      // still counts as "matched" for callers via the remaining expansions.
+      if (cats && cats.length > 0) expansions.push({ matchPosition, cats });
+    }
+    return expansions;
   }
 
   /**
@@ -1151,9 +1163,13 @@ export class AgentRouter {
    * the explicit @gemini. Now we union both: group-expanded cats + any
    * explicit individual mentions not already in the group set.
    *
-   * Order: respects mention position in original message. "@gemini @thread"
-   * routes gemini first, then thread participants. "@thread @gemini" routes
-   * thread participants first, then gemini.
+   * Bug fix (model-family round): multiple group mentions in one message used
+   * to collapse onto whichever group owned the globally longest pattern, so
+   * "@全体glm @全体gemini猫" silently dropped the glm group. Every group
+   * expansion now contributes: group expansions and individual mentions are
+   * merged by their position in the original message, deduplicated by first
+   * occurrence. "@全体glm @全体gemini猫" routes both groups; "@gemini @thread"
+   * routes gemini first, then thread participants.
    */
   private async parseAllMentions(
     message: string,
@@ -1161,36 +1177,30 @@ export class AgentRouter {
     options?: { allowGroupFallback?: boolean },
   ): Promise<{ mentions: CatId[]; routing_warnings: CatRoutingError[] }> {
     const plugins = (await this.addressedPlugins?.list(true)) ?? [];
-    const groupResult = await this.parseGroupMentions(message, threadId, {
-      allowFallback: options?.allowGroupFallback,
-    });
-    if (groupResult !== null) {
-      // Position-aware union: merge individual mentions around group based on message position
-      const individual = this.parseMentionsRaw(message, plugins);
-      const groupPos = groupResult.matchPosition;
-      const groupSet = new Set<string>(groupResult.cats.map(String));
+    const [expansions, individual] = [
+      await this.parseGroupMentions(message, threadId, {
+        allowFallback: options?.allowGroupFallback,
+      }),
+      this.parseMentionsRaw(message, plugins),
+    ];
 
-      const before: CatId[] = [];
-      const after: CatId[] = [];
-      for (const m of individual.mentions) {
-        if (groupSet.has(String(m.catId))) continue; // dedup: already in group expansion
-        if (m.position < groupPos) {
-          before.push(m.catId);
-        } else {
-          after.push(m.catId);
-        }
+    // Position-ordered union: one entry per group expansion plus one per
+    // individual mention, sorted by where they appear in the message.
+    const positioned = [
+      ...expansions.map((expansion) => ({ position: expansion.matchPosition, catIds: expansion.cats })),
+      ...individual.mentions.map((mention) => ({ position: mention.position, catIds: [mention.catId] })),
+    ].sort((a, b) => a.position - b.position);
+    const seen = new Set<string>();
+    const mentions: CatId[] = [];
+    for (const { catIds } of positioned) {
+      for (const catId of catIds) {
+        if (seen.has(String(catId))) continue;
+        seen.add(String(catId));
+        mentions.push(catId);
       }
-
-      return {
-        mentions: [...before, ...groupResult.cats, ...after],
-        routing_warnings: individual.routing_warnings,
-      };
     }
-    const individual = this.parseMentionsRaw(message, plugins);
-    return {
-      mentions: individual.mentions.map((mention) => mention.catId),
-      routing_warnings: individual.routing_warnings,
-    };
+
+    return { mentions, routing_warnings: individual.routing_warnings };
   }
 
   private applyRoutingPolicyForPreview(

@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { collectRosterFamilyLabels, formatCatDisplayName, formatRosterLabel } from '../cat-display-name.js';
+import {
+  collectModelFamilyMentionForms,
+  collectModelFamilyMentionGroups,
+  collectRosterFamilyLabels,
+  extractModelFamily,
+  formatCatDisplayName,
+  formatRosterLabel,
+} from '../cat-display-name.js';
 
 describe('formatRosterLabel', () => {
   it('keeps the nickname next to a variant label, so the roster answers "who is 烁烁"', () => {
@@ -58,5 +65,84 @@ describe('formatCatDisplayName', () => {
 
   it('omits an empty variant label', () => {
     expect(formatCatDisplayName({ displayName: ' 布偶猫 ', variantLabel: ' ' })).toBe('布偶猫');
+  });
+});
+
+describe('extractModelFamily', () => {
+  it('extracts the vendor prefix from every configured model-string shape', () => {
+    expect(extractModelFamily('glm-5.3')).toBe('glm');
+    expect(extractModelFamily('GLM-5.3-Flash')).toBe('glm');
+    expect(extractModelFamily('custom_provider:zhipu-ai-coding-plan/glm-5.3')).toBe('glm');
+    expect(extractModelFamily('custom_provider:volcengine-ark/deepseek-v4-1-flash-261214')).toBe('deepseek');
+    expect(extractModelFamily('bailian/qwen4.0-max-tp')).toBe('qwen');
+    expect(extractModelFamily('Qwen3.8-Max')).toBe('qwen');
+    expect(extractModelFamily('minimax/DeepSeek-Flash')).toBe('deepseek');
+    expect(extractModelFamily('zhipu/glm-5.2')).toBe('glm');
+    expect(extractModelFamily('gpt-pro')).toBe('gpt');
+    expect(extractModelFamily('Gemini 3.1 Pro (High)')).toBe('gemini');
+    expect(extractModelFamily('Claude Opus 4.6 (Thinking)')).toBe('claude');
+    expect(extractModelFamily('kimi-code/kimi-for-coding')).toBe('kimi');
+  });
+
+  it('returns undefined for missing or family-less model strings', () => {
+    expect(extractModelFamily(undefined)).toBeUndefined();
+    expect(extractModelFamily('')).toBeUndefined();
+    expect(extractModelFamily('4.5-turbo')).toBeUndefined();
+  });
+});
+
+describe('collectModelFamilyMentionGroups', () => {
+  it('groups members of one family across breed IDs, tools and carriers', () => {
+    const cats = [
+      { id: 'zcode-glm53', defaultModel: 'glm-5.3' },
+      { id: 'mcode-glm53', defaultModel: 'custom_provider:zhipu-ai-coding-plan/glm-5.3' },
+      { id: 'golden', defaultModel: 'zhipuai-coding-plan/glm-5.3' },
+      { id: 'mcode-ds', defaultModel: 'custom_provider:provider-bf746e/deepseek-v4.1-flash-1214' },
+      { id: 'no-model' },
+    ];
+    const byFamily = collectModelFamilyMentionGroups(cats);
+    expect([...byFamily.keys()].sort()).toEqual(['deepseek', 'glm']);
+    expect(byFamily.get('glm')?.map((cat) => cat.id)).toEqual(['zcode-glm53', 'mcode-glm53', 'golden']);
+    expect(byFamily.get('deepseek')?.map((cat) => cat.id)).toEqual(['mcode-ds']);
+  });
+});
+
+describe('collectModelFamilyMentionForms', () => {
+  const cats = [
+    { id: 'zcode-glm53', breedId: 'ragdoll', displayName: '布偶猫', defaultModel: 'glm-5.3' },
+    { id: 'mcode-glm53', breedId: 'san-hua', displayName: '三花猫', defaultModel: 'glm-5.3' },
+    { id: 'mcode-ds', breedId: 'dsh', displayName: '奶牛猫', defaultModel: 'deepseek-v4.1-flash' },
+  ];
+
+  it('keeps all three forms when no breed owns them', () => {
+    const glm = collectModelFamilyMentionForms(cats).get('glm');
+    expect(glm?.members.map((cat) => cat.id)).toEqual(['zcode-glm53', 'mcode-glm53']);
+    expect(glm?.forms).toEqual(['@全体glm猫', '@全体glm', '@all-glm']);
+  });
+
+  it('drops exactly the forms a breed group owns, so one string never routes to two groups', () => {
+    // A breed with breedId=glm and displayName=GLM猫 claims @all-glm and @全体glm猫.
+    const conflicted = [
+      ...cats,
+      { id: 'breed-a', breedId: 'glm', displayName: 'GLM猫', defaultModel: 'qwen3-max' },
+      { id: 'breed-b', breedId: 'glm', displayName: 'GLM猫', defaultModel: 'qwen3-max' },
+    ];
+    const glm = collectModelFamilyMentionForms(conflicted).get('glm');
+    expect(glm?.forms).toEqual(['@全体glm']);
+    // The qwen family keeps its own forms untouched.
+    expect(collectModelFamilyMentionForms(conflicted).get('qwen')?.forms).toEqual([
+      '@全体qwen猫',
+      '@全体qwen',
+      '@all-qwen',
+    ]);
+  });
+
+  it('reports an empty form list when breeds own every family form', () => {
+    const fullyOwned = [
+      ...cats,
+      { id: 'breed-a', breedId: 'glm', displayName: 'GLM猫', defaultModel: 'qwen3-max' },
+      { id: 'breed-b', breedId: 'glm猫', displayName: 'glm', defaultModel: 'qwen3-max' },
+    ];
+    expect(collectModelFamilyMentionForms(fullyOwned).get('glm')?.forms).toEqual([]);
   });
 });

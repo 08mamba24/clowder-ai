@@ -1,4 +1,4 @@
-import { collectBreedMentionGroups } from '@cat-cafe/shared';
+import { collectBreedMentionGroups, collectModelFamilyMentionForms } from '@cat-cafe/shared';
 import type { CatData } from '@/hooks/useCatData';
 import { formatCatDisplayName } from '@/lib/cat-display-name';
 import { catColorVar } from '@/lib/cat-slug';
@@ -80,6 +80,32 @@ function buildBreedGroupOptions(cats: CatData[]): CatOption[] {
     }));
 }
 
+/** Build model-family group mention options (e.g. @全体glm猫) from cat data.
+ *  A family spans breeds and tools — same model vendor, different cats.
+ *  Only generates options for families with 2+ available cats. The insert form
+ *  comes from the router's collision-free forms (computed over the full cat
+ *  list), so a breed-owned string never inserts a family mention and vice versa. */
+function buildModelFamilyGroupOptions(cats: CatData[]): CatOption[] {
+  const byFamily = collectModelFamilyMentionForms(cats);
+  const options: CatOption[] = [];
+  for (const [family, { members, forms }] of byFamily) {
+    const available = members.filter(isAvailable);
+    if (available.length < 2 || forms.length === 0) continue;
+    const insert = forms[0];
+    options.push({
+      id: `family:${family}`,
+      label: insert,
+      desc: `${family} 模型家族（${available.length} 只已启用）`,
+      insert: `${insert} `,
+      // A family spans several breeds' colors — keep the neutral group color.
+      color: GROUP_MENTION_COLOR,
+      avatar: '',
+      isGroup: true,
+    });
+  }
+  return options;
+}
+
 /** Build @mention autocomplete options from dynamic cat data.
  *  Filters out cats with no mentionPatterns (not routable via @mention). */
 /** Format display label with optional variant disambiguation */
@@ -111,6 +137,7 @@ function detectCloudProvider(cat: CatData): string | undefined {
 
 export function buildCatOptions(cats: CatData[], plugins: readonly PluginMentionTarget[] = []): CatOption[] {
   const breedGroups = buildBreedGroupOptions(cats);
+  const familyGroups = buildModelFamilyGroupOptions(cats);
   const individuals = cats
     .filter((cat) => cat.mentionPatterns.length > 0 && isAvailable(cat))
     .map((cat) => {
@@ -126,7 +153,7 @@ export function buildCatOptions(cats: CatData[], plugins: readonly PluginMention
         ...(providerLabel ? { isCloud: true as const, providerLabel } : {}),
       };
     });
-  // Group mentions (@thread, @all, @全体xx猫) are low-frequency — put them
+  // Group mentions (@thread, @all, @全体xx猫, @全体xx模型猫) are low-frequency — put them
   // at the bottom so individual cats occupy the prime visible slots.
   // Users can still reach groups via arrow-up or by typing the filter text.
   const pluginOptions = plugins.map((plugin) => ({
@@ -139,7 +166,7 @@ export function buildCatOptions(cats: CatData[], plugins: readonly PluginMention
     isPlugin: true,
     pluginIcon: plugin.icon ?? 'blocks',
   }));
-  return [...individuals, ...pluginOptions, ...STATIC_GROUP_MENTIONS, ...breedGroups];
+  return [...individuals, ...pluginOptions, ...STATIC_GROUP_MENTIONS, ...breedGroups, ...familyGroups];
 }
 
 /** Build whisper target options from dynamic cat data.
