@@ -411,6 +411,51 @@ for (const { name, breedDisplayName = 'GLM @sonnet 猫', content, unavailable, t
   });
 }
 
+test('a group mention with a case-folding prefix keeps its embedded speech alias inside the span', async (t) => {
+  const f = await fixture(t, { extraCats: ['sonnet'] });
+  const configs = catRegistry.getAllConfigs();
+  t.mock.method(catRegistry, 'getAllConfigs', () => ({
+    ...configs,
+    gemini: {
+      ...configs.gemini,
+      breedId: 'space-breed',
+      breedDisplayName: 'GLM at sonnet 猫',
+      defaultModel: 'qwen3-max',
+    },
+    opus: { ...configs.opus, defaultModel: 'glm-5.3' },
+    codex: { ...configs.codex, defaultModel: 'glm-5.3' },
+    sonnet: { ...configs.sonnet, defaultModel: 'claude-sonnet-4-6' },
+  }));
+  f.router.refreshFromRegistry(f.agents);
+
+  // İ lowercases to two UTF-16 code units; the speech-normalized scan and the
+  // group span must share one lowercased coordinate system or the embedded
+  // "at sonnet" alias leaks out of the group token and routes to Sonnet.
+  const content = `${'İstanbul '.repeat(16)}\n@全体GLM at sonnet 猫\n正文 at                    codex`;
+  const preview = await f.app.inject({
+    method: 'POST',
+    url: '/api/routing/preview',
+    headers: { 'x-cat-cafe-user': 'owner' },
+    payload: { scope: 'thread', threadId: f.thread.id, content },
+  });
+  assert.equal(preview.statusCode, 200, preview.body);
+  const sent = await f.app.inject({
+    method: 'POST',
+    url: '/api/messages',
+    headers: { 'x-cat-cafe-user': 'owner' },
+    payload: { threadId: f.thread.id, content, idempotencyKey: randomUUID() },
+  });
+  assert.equal(sent.statusCode, 202, sent.body);
+  assert.deepEqual(
+    {
+      preview: preview.json().targetCats,
+      mentions: f.messages.getById(sent.json().userMessageId).mentions,
+      queue: f.queue.list(f.thread.id, 'owner')[0].targets,
+    },
+    { preview: ['gemini'], mentions: ['gemini'], queue: ['gemini'] },
+  );
+});
+
 for (const { name, content, unavailable, targets, reason } of [
   {
     name: 'a family with no routable member uses the ordinary fallback and never broadcasts',

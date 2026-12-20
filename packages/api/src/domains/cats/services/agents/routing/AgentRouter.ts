@@ -120,7 +120,7 @@ interface ParsedMention {
   position: number;
 }
 
-/** Half-open span in the ORIGINAL message text (UTF-16 indices). */
+/** Half-open span in the shared lowercased scan text (UTF-16 indices). */
 interface MentionSpan {
   start: number;
   end: number;
@@ -979,19 +979,21 @@ export class AgentRouter {
   }
 
   /**
-   * Normalize speech patterns like "at 布偶" → "@布偶" while keeping an EXACT
-   * position map back to the original message. Replacements shorten the text
-   * (the trigger "at"/"艾特"/"@。" + optional spaces collapses into "@"), so
-   * normalized-text offsets cannot be compared with original-text offsets.
+   * Normalize speech patterns like "at 布偶" → "@布偶" over the ALREADY
+   * lowercased scan text while keeping an EXACT position map back to that same
+   * text. Callers pass message.toLowerCase(): Unicode case folding can change
+   * UTF-16 length (e.g. "İ" expands to two code units), so building the map
+   * before lowercasing would misalign it with the lowercased group spans and
+   * explicit scans.
    *
-   * Mapping is piecewise exact (no interpolation): the preserved prefix maps
-   * 1:1, the synthetic "@" maps to the start of the original trigger, and the
-   * captured alias characters map 1:1 to the alias at the end of the original
-   * match (the regex consumes exactly the captured alias there). Lowercasing is
-   * length-preserving for the scripts this router serves, so offsets also hold
-   * for the lowered variants both scans use.
+   * Replacements shorten the text (the trigger "at"/"艾特"/"@。" + optional
+   * spaces collapses into "@"), so normalized offsets cannot be compared with
+   * scan-text offsets directly. Mapping is piecewise exact (no interpolation):
+   * the preserved prefix maps 1:1, the synthetic "@" maps to the start of the
+   * trigger, and the captured alias characters map 1:1 to the alias at the end
+   * of the match (the regex consumes exactly the captured alias there).
    */
-  private buildSpeechNormalization(message: string): {
+  private buildSpeechNormalization(lowerMessage: string): {
     normalized: string;
     toOriginal: (position: number) => number;
   } {
@@ -1004,13 +1006,13 @@ export class AgentRouter {
     }> = [];
     let normalized = '';
     let cursor = 0;
-    for (const match of message.matchAll(this.speechMentionRe)) {
+    for (const match of lowerMessage.matchAll(this.speechMentionRe)) {
       const origStart = match.index ?? 0;
       const origEnd = origStart + match[0].length;
       const prefix = match[1] ?? '';
       const mention = match[2] ?? '';
       const replacement = `${prefix}@${mention}`;
-      normalized += message.slice(cursor, origStart) + replacement;
+      normalized += lowerMessage.slice(cursor, origStart) + replacement;
       replacements.push({
         normStart: normalized.length - replacement.length,
         normEnd: normalized.length,
@@ -1020,7 +1022,7 @@ export class AgentRouter {
       });
       cursor = origEnd;
     }
-    normalized += message.slice(cursor);
+    normalized += lowerMessage.slice(cursor);
     return {
       normalized,
       toOriginal: (position: number): number => {
@@ -1053,8 +1055,10 @@ export class AgentRouter {
     excludedSpans: readonly MentionSpan[] = [],
   ): { mentions: ParsedMention[]; routing_warnings: CatRoutingError[] } {
     const lowerMessage = message.toLowerCase();
-    const speech = this.buildSpeechNormalization(message);
-    const speechRouteMessage = speech.normalized.toLowerCase();
+    // Build the speech position map on the same lowercased text that group spans
+    // and explicit scans use, so Unicode case-folding length changes stay aligned.
+    const speech = this.buildSpeechNormalization(lowerMessage);
+    const speechRouteMessage = speech.normalized;
     const isExcluded = (position: number) =>
       excludedSpans.some((span) => position >= span.start && position < span.end);
 
@@ -1082,8 +1086,8 @@ export class AgentRouter {
 
     // Speech aliases like "at 砚砚" stay limited to route-line syntax; otherwise ordinary
     // prose such as "look at codex docs" would become an implicit route. Map scanned
-    // positions back to the original message so spans, ordering and dedup share one
-    // coordinate system.
+    // positions back to the lowercased scan text so spans, ordering and dedup share
+    // one coordinate system.
     if (speechRouteMessage !== lowerMessage) {
       recordRouteLineMentions(speechRouteMessage, allPatterns, seenCats, mentions, {
         mapPosition: speech.toOriginal,
@@ -1136,9 +1140,10 @@ export class AgentRouter {
     options?: { allowFallback?: boolean },
   ): Promise<Array<MentionSpan & { cats: CatId[] }>> {
     // Group patterns are authored literally (display names may themselves contain
-    // "at <alias>" or "@all"), so match them against the ORIGINAL text. Speech
-    // normalization would rewrite part of a literal group name and shift offsets;
-    // spans returned here are always original-text coordinates.
+    // "at <alias>" or "@all"), so match them against the lowercased scan text.
+    // Speech normalization would rewrite part of a literal group name and shift
+    // offsets; spans returned here use the same lowercased scan-text coordinates
+    // as every individual/speech scan.
     const lowerMessage = message.toLowerCase();
 
     interface GroupPattern {
@@ -1286,7 +1291,7 @@ export class AgentRouter {
     const plugins = (await this.addressedPlugins?.list(true)) ?? [];
     // Group tokens are identified first and own their complete spans (including
     // empty groups); the individual scan excludes candidates inside those spans
-    // before dedup, all in original-text coordinates.
+    // before dedup, all in the shared lowercased scan-text coordinates.
     const expansions = await this.parseGroupMentions(message, threadId, {
       allowFallback: options?.allowGroupFallback,
     });
