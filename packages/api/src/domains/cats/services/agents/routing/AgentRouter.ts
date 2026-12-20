@@ -120,6 +120,12 @@ interface ParsedMention {
   position: number;
 }
 
+/** Half-open span in the ORIGINAL message text (UTF-16 indices). */
+interface MentionSpan {
+  start: number;
+  end: number;
+}
+
 type MentionPattern = MentionHandle<CatId>;
 
 type MarkdownMentionMarker = '*' | '_';
@@ -391,16 +397,22 @@ function recordRouteLineMentions(
   patterns: readonly MentionPattern[],
   seenCats: Set<string>,
   mentions: ParsedMention[],
+  options?: {
+    mapPosition?: (position: number) => number;
+    isExcluded?: (position: number) => boolean;
+  },
 ): void {
   const excluded = buildMentionExclusionSpans(message);
   forEachRouteLineMentionCandidate(message, (_line, lineOffset, candidate) => {
     const position = lineOffset + candidate;
     if (isInsideSpan(position, excluded)) return;
+    const originalPosition = options?.mapPosition ? options.mapPosition(position) : position;
+    if (options?.isExcluded?.(originalPosition)) return;
     const openingMarkers = getOpeningRouteMarkdownMarkers(message, position);
     const matched = findMentionPatternAt(message, position, patterns, (end) =>
       skipClosingRouteMarkdownMarkers(message, end, openingMarkers),
     );
-    if (matched) recordResolvedMention(matched.catId, position, seenCats, mentions);
+    if (matched) recordResolvedMention(matched.catId, originalPosition, seenCats, mentions);
   });
 }
 
@@ -966,9 +978,68 @@ export class AgentRouter {
     return fallback ? [fallback] : [];
   }
 
-  /** Normalize speech patterns like "at 布偶" → "@布偶" */
-  private normalizeSpeechMentions(message: string): string {
-    return message.replace(this.speechMentionRe, (_match, prefix: string, mention: string) => `${prefix}@${mention}`);
+  /**
+   * Normalize speech patterns like "at 布偶" → "@布偶" while keeping an EXACT
+   * position map back to the original message. Replacements shorten the text
+   * (the trigger "at"/"艾特"/"@。" + optional spaces collapses into "@"), so
+   * normalized-text offsets cannot be compared with original-text offsets.
+   *
+   * Mapping is piecewise exact (no interpolation): the preserved prefix maps
+   * 1:1, the synthetic "@" maps to the start of the original trigger, and the
+   * captured alias characters map 1:1 to the alias at the end of the original
+   * match (the regex consumes exactly the captured alias there). Lowercasing is
+   * length-preserving for the scripts this router serves, so offsets also hold
+   * for the lowered variants both scans use.
+   */
+  private buildSpeechNormalization(message: string): {
+    normalized: string;
+    toOriginal: (position: number) => number;
+  } {
+    const replacements: Array<{
+      normStart: number;
+      normEnd: number;
+      origStart: number;
+      origEnd: number;
+      prefixLength: number;
+    }> = [];
+    let normalized = '';
+    let cursor = 0;
+    for (const match of message.matchAll(this.speechMentionRe)) {
+      const origStart = match.index ?? 0;
+      const origEnd = origStart + match[0].length;
+      const prefix = match[1] ?? '';
+      const mention = match[2] ?? '';
+      const replacement = `${prefix}@${mention}`;
+      normalized += message.slice(cursor, origStart) + replacement;
+      replacements.push({
+        normStart: normalized.length - replacement.length,
+        normEnd: normalized.length,
+        origStart,
+        origEnd,
+        prefixLength: prefix.length,
+      });
+      cursor = origEnd;
+    }
+    normalized += message.slice(cursor);
+    return {
+      normalized,
+      toOriginal: (position: number): number => {
+        let shift = 0;
+        for (const replacement of replacements) {
+          if (position < replacement.normStart) return position + shift;
+          if (position === replacement.normStart) return replacement.origStart;
+          const atPosition = replacement.normStart + replacement.prefixLength;
+          if (position <= atPosition) {
+            return replacement.origStart + (position - replacement.normStart);
+          }
+          if (position <= replacement.normEnd) {
+            return position + (replacement.origEnd - replacement.normEnd);
+          }
+          shift = replacement.origEnd - replacement.normEnd;
+        }
+        return position + shift;
+      },
+    };
   }
 
   /**
@@ -979,9 +1050,13 @@ export class AgentRouter {
   private parseMentionsRaw(
     message: string,
     plugins: readonly { id: string; alias: string }[] = [],
+    excludedSpans: readonly MentionSpan[] = [],
   ): { mentions: ParsedMention[]; routing_warnings: CatRoutingError[] } {
     const lowerMessage = message.toLowerCase();
-    const speechRouteMessage = this.normalizeSpeechMentions(message).toLowerCase();
+    const speech = this.buildSpeechNormalization(message);
+    const speechRouteMessage = speech.normalized.toLowerCase();
+    const isExcluded = (position: number) =>
+      excludedSpans.some((span) => position >= span.start && position < span.end);
 
     const allPatterns = getCatRoutingHandles(plugins).sort((a, b) => b.pattern.length - a.pattern.length);
 
@@ -991,10 +1066,13 @@ export class AgentRouter {
     const seenCats = new Set<string>();
     const routing_warnings: CatRoutingError[] = [];
     // Route-line grammar handles markdown/list wrappers before the broader inline scan.
-    recordRouteLineMentions(lowerMessage, allPatterns, seenCats, mentions);
+    recordRouteLineMentions(lowerMessage, allPatterns, seenCats, mentions, { isExcluded });
 
     // Explicit @mentions are user-authored route tokens and may appear anywhere in prose.
+    // Positions inside a matched group-token span are excluded BEFORE recording, so an
+    // embedded alias cannot claim a member's dedup slot ahead of a mention outside the span.
     forEachUserMentionCandidate(lowerMessage, (pos) => {
+      if (isExcluded(pos)) return;
       const matched = findMentionPatternAt(lowerMessage, pos, allPatterns);
       if (matched) {
         recordResolvedMention(matched.catId, pos, seenCats, mentions);
@@ -1003,9 +1081,14 @@ export class AgentRouter {
     });
 
     // Speech aliases like "at 砚砚" stay limited to route-line syntax; otherwise ordinary
-    // prose such as "look at codex docs" would become an implicit route.
+    // prose such as "look at codex docs" would become an implicit route. Map scanned
+    // positions back to the original message so spans, ordering and dedup share one
+    // coordinate system.
     if (speechRouteMessage !== lowerMessage) {
-      recordRouteLineMentions(speechRouteMessage, allPatterns, seenCats, mentions);
+      recordRouteLineMentions(speechRouteMessage, allPatterns, seenCats, mentions, {
+        mapPosition: speech.toOriginal,
+        isExcluded,
+      });
     }
 
     mentions.sort((a, b) => a.position - b.position);
@@ -1051,8 +1134,12 @@ export class AgentRouter {
     message: string,
     threadId: string,
     options?: { allowFallback?: boolean },
-  ): Promise<Array<{ matchPosition: number; matchEnd: number; cats: CatId[] }>> {
-    const lowerMessage = this.normalizeSpeechMentions(message).toLowerCase();
+  ): Promise<Array<MentionSpan & { cats: CatId[] }>> {
+    // Group patterns are authored literally (display names may themselves contain
+    // "at <alias>" or "@all"), so match them against the ORIGINAL text. Speech
+    // normalization would rewrite part of a literal group name and shift offsets;
+    // spans returned here are always original-text coordinates.
+    const lowerMessage = message.toLowerCase();
 
     interface GroupPattern {
       pattern: string;
@@ -1159,12 +1246,13 @@ export class AgentRouter {
       }
     });
 
-    const expansions: Array<{ matchPosition: number; matchEnd: number; cats: CatId[] }> = [];
+    const expansions: Array<MentionSpan & { cats: CatId[] }> = [];
     for (const { matchPosition, matchEnd, resolve } of matches) {
       const cats = await resolve();
-      // An expansion with no routable member contributes nothing; the mention
-      // still counts as "matched" for callers via the remaining expansions.
-      if (cats && cats.length > 0) expansions.push({ matchPosition, matchEnd, cats });
+      // Every matched group token keeps its full span even when it has no
+      // routable member (cats: []): the token still owns its range for
+      // exclusion, while contributing no delivery targets.
+      expansions.push({ start: matchPosition, end: matchEnd, cats: cats ?? [] });
     }
     return expansions;
   }
@@ -1196,24 +1284,21 @@ export class AgentRouter {
     options?: { allowGroupFallback?: boolean },
   ): Promise<{ mentions: CatId[]; routing_warnings: CatRoutingError[] }> {
     const plugins = (await this.addressedPlugins?.list(true)) ?? [];
-    const [expansions, individual] = [
-      await this.parseGroupMentions(message, threadId, {
-        allowFallback: options?.allowGroupFallback,
-      }),
-      this.parseMentionsRaw(message, plugins),
-    ];
-    const individualMentions = individual.mentions.filter(
-      (mention) =>
-        !expansions.some(
-          (expansion) => mention.position >= expansion.matchPosition && mention.position < expansion.matchEnd,
-        ),
-    );
+    // Group tokens are identified first and own their complete spans (including
+    // empty groups); the individual scan excludes candidates inside those spans
+    // before dedup, all in original-text coordinates.
+    const expansions = await this.parseGroupMentions(message, threadId, {
+      allowFallback: options?.allowGroupFallback,
+    });
+    const individual = this.parseMentionsRaw(message, plugins, expansions);
 
-    // Position-ordered union: one entry per group expansion plus one per
-    // individual mention, sorted by where they appear in the message.
+    // Position-ordered union: one entry per group expansion with routable
+    // members plus one per individual mention, sorted by where they appear.
     const positioned = [
-      ...expansions.map((expansion) => ({ position: expansion.matchPosition, catIds: expansion.cats })),
-      ...individualMentions.map((mention) => ({ position: mention.position, catIds: [mention.catId] })),
+      ...expansions
+        .filter((expansion) => expansion.cats.length > 0)
+        .map((expansion) => ({ position: expansion.start, catIds: expansion.cats })),
+      ...individual.mentions.map((mention) => ({ position: mention.position, catIds: [mention.catId] })),
     ].sort((a, b) => a.position - b.position);
     const seen = new Set<string>();
     const mentions: CatId[] = [];

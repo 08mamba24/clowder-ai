@@ -350,42 +350,66 @@ test('a family whose primary forms are all owned stays reachable via the 家族 
   }
 });
 
-test('a matched group mention is one token: embedded mentions inside its span stay inert', async (t) => {
-  const f = await fixture(t, { extraCats: ['sonnet'] });
-  const configs = catRegistry.getAllConfigs();
-  // A spaced breed display name whose interior contains an @all; the full
-  // matched span is one token and the interior never opens a second delivery.
-  t.mock.method(catRegistry, 'getAllConfigs', () => ({
-    ...configs,
-    gemini: { ...configs.gemini, breedId: 'space-breed', breedDisplayName: 'GLM @all 猫', defaultModel: 'qwen3-max' },
-    opus: { ...configs.opus, defaultModel: 'glm-5.3' },
-    codex: { ...configs.codex, defaultModel: 'glm-5.3' },
-    sonnet: { ...configs.sonnet, defaultModel: 'claude-sonnet-4-6' },
-  }));
-  f.router.refreshFromRegistry(f.agents);
+for (const { name, breedDisplayName = 'GLM @sonnet 猫', content, unavailable, targets } of [
+  { name: 'nested broadcast', breedDisplayName: 'GLM @all 猫', content: '@全体GLM @all 猫 你好', targets: ['gemini'] },
+  { name: 'repeated alias outside the name', content: '@全体GLM @sonnet 猫 @sonnet', targets: ['gemini', 'sonnet'] },
+  { name: 'no routable member', content: '@全体GLM @sonnet 猫 @codex', unavailable: true, targets: ['codex'] },
+  {
+    name: 'literal speech alias in the display name',
+    breedDisplayName: 'GLM at sonnet 猫',
+    content: '@全体GLM at sonnet 猫 @codex',
+    targets: ['gemini', 'codex'],
+  },
+  {
+    name: 'speech-like prose before the group',
+    content: `${'请看 at 宪宪 的名字。'.repeat(12)}@全体GLM @sonnet 猫`,
+    targets: ['gemini'],
+  },
+  {
+    name: 'speech route line with an explicit alias after the group',
+    content: 'at 宪宪 @全体GLM @sonnet 猫 @codex @sonnet',
+    targets: ['opus', 'gemini', 'codex', 'sonnet'],
+  },
+]) {
+  test(`a matched group mention is one token: ${name}`, async (t) => {
+    const f = await fixture(t, { extraCats: ['sonnet'] });
+    const configs = catRegistry.getAllConfigs();
+    t.mock.method(catRegistry, 'getAllConfigs', () => ({
+      ...configs,
+      gemini: { ...configs.gemini, breedId: 'space-breed', breedDisplayName, defaultModel: 'qwen3-max' },
+      opus: { ...configs.opus, defaultModel: 'glm-5.3' },
+      codex: { ...configs.codex, defaultModel: 'glm-5.3' },
+      sonnet: { ...configs.sonnet, defaultModel: 'claude-sonnet-4-6' },
+    }));
+    if (unavailable) {
+      f.agents.markUnavailable('gemini', { code: 'rejected-account-binding', message: 'unavailable member fixture' });
+    }
+    f.router.refreshFromRegistry(f.agents);
 
-  const preview = (content) =>
-    f.app.inject({
+    const preview = await f.app.inject({
       method: 'POST',
       url: '/api/routing/preview',
       headers: { 'x-cat-cafe-user': 'owner' },
       payload: { scope: 'thread', threadId: f.thread.id, content },
     });
-  const inserted = '@全体GLM @all 猫 你好';
-  const result = await preview(inserted);
-  assert.equal(result.statusCode, 200, result.body);
-  // Only the breed member: the interior @all is consumed by the group token.
-  assert.deepEqual(result.json().targetCats, ['gemini'], inserted);
-
-  const sent = await f.app.inject({
-    method: 'POST',
-    url: '/api/messages',
-    headers: { 'x-cat-cafe-user': 'owner' },
-    payload: { threadId: f.thread.id, content: inserted, idempotencyKey: randomUUID() },
+    assert.equal(preview.statusCode, 200, preview.body);
+    const sent = await f.app.inject({
+      method: 'POST',
+      url: '/api/messages',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { threadId: f.thread.id, content, idempotencyKey: randomUUID() },
+    });
+    assert.equal(sent.statusCode, 202, sent.body);
+    assert.deepEqual(
+      {
+        preview: preview.json().targetCats,
+        mentions: f.messages.getById(sent.json().userMessageId).mentions,
+        queue: f.queue.list(f.thread.id, 'owner')[0].targets,
+      },
+      { preview: targets, mentions: targets, queue: targets },
+    );
   });
-  assert.equal(sent.statusCode, 202, sent.body);
-  assert.deepEqual(f.queue.list(f.thread.id, 'owner')[0].targets, ['gemini']);
-});
+}
 
 for (const { name, content, unavailable, targets, reason } of [
   {
