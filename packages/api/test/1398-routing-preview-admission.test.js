@@ -456,6 +456,44 @@ test('a group mention with a case-folding prefix keeps its embedded speech alias
   );
 });
 
+for (const content of ['at İpek @codex', '艾特 İpek @codex']) {
+  test(`a speech mention with a Unicode custom alias keeps its member and the outside mention: ${content}`, async (t) => {
+    const f = await fixture(t, { extraCats: ['sonnet'] });
+    const configs = catRegistry.getAllConfigs();
+    t.mock.method(catRegistry, 'getAllConfigs', () => ({
+      ...configs,
+      sonnet: { ...configs.sonnet, defaultModel: 'claude-sonnet-4-6', mentionPatterns: ['@sonnet', '@İpek'] },
+    }));
+    f.router.refreshFromRegistry(f.agents);
+
+    // The speech alias table must be folded the same way as the lowercased scan
+    // text: İ becomes two UTF-16 code units, so an unfolded alias cannot match.
+    const preview = await f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+    assert.equal(preview.statusCode, 200, preview.body);
+    const sent = await f.app.inject({
+      method: 'POST',
+      url: '/api/messages',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { threadId: f.thread.id, content, idempotencyKey: randomUUID() },
+    });
+    assert.equal(sent.statusCode, 202, sent.body);
+    const expected = ['sonnet', 'codex'];
+    assert.deepEqual(
+      {
+        preview: preview.json().targetCats,
+        mentions: f.messages.getById(sent.json().userMessageId).mentions,
+        queue: f.queue.list(f.thread.id, 'owner')[0].targets,
+      },
+      { preview: expected, mentions: expected, queue: expected },
+    );
+  });
+}
+
 for (const { name, content, unavailable, targets, reason } of [
   {
     name: 'a family with no routable member uses the ordinary fallback and never broadcasts',

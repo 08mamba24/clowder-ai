@@ -435,10 +435,14 @@ function recordResolvedMention(catId: CatId, position: number, seenCats: Set<str
  * Must be called after catRegistry is populated (not at module load time).
  */
 function buildMentionData(configs: Record<string, import('@cat-cafe/shared').CatConfig>) {
+  // Fold speech aliases identically to the lowercased scan text BEFORE dedupe
+  // and longest-first sorting: Unicode case folding can change UTF-16 length
+  // (e.g. "İ" → two code units), so an unfolded alias would neither match the
+  // scan text nor sort by its actual matched length.
   const mentionAliases = Array.from(
     new Set(
       Object.values(configs).flatMap((config) =>
-        (config.mentionPatterns ?? []).map((pattern) => pattern.replace(/^@/, '')),
+        (config.mentionPatterns ?? []).map((pattern) => pattern.replace(/^@/, '').toLowerCase()),
       ),
     ),
   ).sort((a, b) => b.length - a.length);
