@@ -1051,7 +1051,7 @@ export class AgentRouter {
     message: string,
     threadId: string,
     options?: { allowFallback?: boolean },
-  ): Promise<Array<{ matchPosition: number; cats: CatId[] }>> {
+  ): Promise<Array<{ matchPosition: number; matchEnd: number; cats: CatId[] }>> {
     const lowerMessage = this.normalizeSpeechMentions(message).toLowerCase();
 
     interface GroupPattern {
@@ -1130,26 +1130,41 @@ export class AgentRouter {
     });
 
     // Longest-first resolves prefix ambiguity WITHIN one mention position;
-    // every position contributes its own expansion.
-    const matches: Array<{ matchPosition: number; resolve: () => Promise<CatId[] | null> }> = [];
+    // every position contributes its own expansion. The matched span is one
+    // token: candidates inside it (e.g. an `@all` embedded in a spaced breed
+    // display name) never open a second mention.
+    const matches: Array<{
+      matchPosition: number;
+      matchEnd: number;
+      resolve: () => Promise<CatId[] | null>;
+    }> = [];
+    let consumedUntil = -1;
     forEachUserMentionCandidate(lowerMessage, (candidate) => {
+      if (candidate < consumedUntil) return; // inside a matched group token
       let best: GroupPattern | null = null;
+      let bestEnd = -1;
       for (const entry of patterns) {
         const end = matchMentionPatternEnd(lowerMessage, candidate, entry.pattern.toLowerCase());
         if (end === null) continue;
         if (!isMentionEndBoundary(lowerMessage, end)) continue;
         if (GROUP_MENTION_CONTINUATION_RE.test(lowerMessage.slice(end))) continue;
-        if (best === null || entry.pattern.length > best.pattern.length) best = entry;
+        if (best === null || entry.pattern.length > best.pattern.length) {
+          best = entry;
+          bestEnd = end;
+        }
       }
-      if (best) matches.push({ matchPosition: candidate, resolve: best.resolve });
+      if (best) {
+        matches.push({ matchPosition: candidate, matchEnd: bestEnd, resolve: best.resolve });
+        consumedUntil = bestEnd;
+      }
     });
 
-    const expansions: Array<{ matchPosition: number; cats: CatId[] }> = [];
-    for (const { matchPosition, resolve } of matches) {
+    const expansions: Array<{ matchPosition: number; matchEnd: number; cats: CatId[] }> = [];
+    for (const { matchPosition, matchEnd, resolve } of matches) {
       const cats = await resolve();
       // An expansion with no routable member contributes nothing; the mention
       // still counts as "matched" for callers via the remaining expansions.
-      if (cats && cats.length > 0) expansions.push({ matchPosition, cats });
+      if (cats && cats.length > 0) expansions.push({ matchPosition, matchEnd, cats });
     }
     return expansions;
   }
@@ -1169,7 +1184,11 @@ export class AgentRouter {
    * expansion now contributes: group expansions and individual mentions are
    * merged by their position in the original message, deduplicated by first
    * occurrence. "@全体glm @全体gemini猫" routes both groups; "@gemini @thread"
-   * routes gemini first, then thread participants.
+   * routes gemini first, then thread participants. A matched group mention is
+   * one token — an individual or group mention starting INSIDE its span (e.g.
+   * an `@all` embedded in a spaced breed display name) is consumed by it and
+   * never opens a second delivery; adjacent mentions outside the span merge as
+   * usual.
    */
   private async parseAllMentions(
     message: string,
@@ -1183,12 +1202,18 @@ export class AgentRouter {
       }),
       this.parseMentionsRaw(message, plugins),
     ];
+    const individualMentions = individual.mentions.filter(
+      (mention) =>
+        !expansions.some(
+          (expansion) => mention.position >= expansion.matchPosition && mention.position < expansion.matchEnd,
+        ),
+    );
 
     // Position-ordered union: one entry per group expansion plus one per
     // individual mention, sorted by where they appear in the message.
     const positioned = [
       ...expansions.map((expansion) => ({ position: expansion.matchPosition, catIds: expansion.cats })),
-      ...individual.mentions.map((mention) => ({ position: mention.position, catIds: [mention.catId] })),
+      ...individualMentions.map((mention) => ({ position: mention.position, catIds: [mention.catId] })),
     ].sort((a, b) => a.position - b.position);
     const seen = new Set<string>();
     const mentions: CatId[] = [];

@@ -79,14 +79,16 @@ export function collectBreedMentionGroups<T extends BreedMentionMember>(cats: re
 
 interface ModelFamilyMentionMember {
   readonly defaultModel?: string;
+  /** Individual mention aliases; an alias owning a family form wins that string. */
+  readonly mentionPatterns?: readonly string[];
 }
 
 interface ModelFamilyMentionGroup<T> {
   readonly members: T[];
   /**
-   * Mention forms the family keeps after breed groups claim their strings
-   * (`@全体{breedDisplayName}` / `@all-{breedId}`). Empty = every form is
-   * breed-owned and the family has no group mention of its own.
+   * Mention forms the family keeps after breed groups and individual aliases
+   * claim their strings. The 家族-suffixed fallback keeps a family reachable
+   * even when every primary form is owned; empty only when even that is owned.
    */
   readonly forms: string[];
 }
@@ -124,29 +126,37 @@ export function collectModelFamilyMentionGroups<T extends ModelFamilyMentionMemb
   return byFamily;
 }
 
-/** The three mention forms a model family offers, in canonical order. */
-export function modelFamilyMentionForms(family: string): [string, string, string] {
-  return [`@全体${family}猫`, `@全体${family}`, `@all-${family}`];
+/** The four mention forms a model family offers, in canonical order. */
+export function modelFamilyMentionForms(family: string): [string, string, string, string] {
+  return [`@全体${family}猫`, `@全体${family}`, `@all-${family}`, `@全体${family}家族`];
 }
 
+/** Compare mention strings shape-independently: with or without the leading @. */
+const mentionKey = (pattern: string) => pattern.replace(/^@/, '').toLowerCase();
+
 /**
- * Family groups with their breed-collision-free mention forms. One insert
- * string must never route to two groups: when a family form equals a breed
- * group's string (case-insensitive), the breed keeps it and the family drops
- * that form, falling back to its remaining forms. Both API and Web compute
- * this from the same full cat list so the composer insert and the router
- * pattern always agree.
+ * Family groups with their collision-free mention forms. One mention string
+ * must never route to two recipients: when a family form equals a breed
+ * group's string (`@全体{breedDisplayName}` / `@all-{breedId}`) or an
+ * individual member's alias (case-insensitive, leading @ optional), that
+ * owner keeps the string and the family drops the form. The 家族-suffixed
+ * fallback form keeps every family reachable unless someone owns it too.
+ * Both API and Web compute this from the same full cat list so the composer
+ * insert and the router pattern always agree.
  */
 export function collectModelFamilyMentionForms<T extends BreedMentionMember & ModelFamilyMentionMember>(
   cats: readonly T[],
 ): Map<string, ModelFamilyMentionGroup<T>> {
   const { byBreedId, byDisplayName } = collectBreedMentionGroups(cats);
-  const breedOwned = new Set<string>();
-  for (const displayName of byDisplayName.keys()) breedOwned.add(`@全体${displayName}`.toLowerCase());
-  for (const breedId of byBreedId.keys()) breedOwned.add(`@all-${breedId}`.toLowerCase());
+  const owned = new Set<string>();
+  for (const displayName of byDisplayName.keys()) owned.add(mentionKey(`@全体${displayName}`));
+  for (const breedId of byBreedId.keys()) owned.add(mentionKey(`@all-${breedId}`));
+  for (const cat of cats) {
+    for (const pattern of cat.mentionPatterns ?? []) owned.add(mentionKey(pattern));
+  }
   const groups = new Map<string, ModelFamilyMentionGroup<T>>();
   for (const [family, members] of collectModelFamilyMentionGroups(cats)) {
-    const forms = modelFamilyMentionForms(family).filter((form) => !breedOwned.has(form.toLowerCase()));
+    const forms = modelFamilyMentionForms(family).filter((form) => !owned.has(mentionKey(form)));
     groups.set(family, { members, forms });
   }
   return groups;

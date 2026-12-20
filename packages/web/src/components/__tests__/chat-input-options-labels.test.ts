@@ -203,4 +203,106 @@ describe('model family group mention options', () => {
       insert: '@全体glm ',
     });
   });
+
+  it('inserts the 家族 fallback form when breeds own every primary family form', () => {
+    const fullyOwned: CatData[] = [
+      ...FAMILY_CATS,
+      // GLM猫 breed (breedId glm) owns @全体GLM猫 and @all-glm...
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-a',
+        breedId: 'glm',
+        breedDisplayName: 'GLM猫',
+        displayName: 'GLM猫',
+        defaultModel: 'qwen3-max',
+      },
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-b',
+        breedId: 'glm',
+        breedDisplayName: 'GLM猫',
+        displayName: 'GLM猫',
+        defaultModel: 'qwen3-max',
+      },
+      // ...and a breed named glm owns the bare @全体glm.
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-c',
+        breedId: 'glm-bare',
+        breedDisplayName: 'glm',
+        displayName: 'glm',
+        defaultModel: 'qwen3-max',
+      },
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-d',
+        breedId: 'glm-bare',
+        breedDisplayName: 'glm',
+        displayName: 'glm',
+        defaultModel: 'qwen3-max',
+      },
+    ];
+    const options = buildCatOptions(fullyOwned);
+    // The family stays reachable through its fallback insert, consistent with
+    // the router's 家族-suffixed pattern.
+    expect(options.find((opt) => opt.id === 'family:glm')).toMatchObject({
+      label: '@全体glm家族',
+      insert: '@全体glm家族 ',
+    });
+  });
+
+  it('hides the family option when even the 家族 fallback form is owned', () => {
+    const impossible: CatData[] = [
+      ...FAMILY_CATS,
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-a',
+        breedId: 'glm',
+        breedDisplayName: 'GLM猫',
+        displayName: 'GLM猫',
+        defaultModel: 'qwen3-max',
+      },
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-b',
+        breedId: 'glm',
+        breedDisplayName: 'GLM猫',
+        displayName: 'GLM猫',
+        defaultModel: 'qwen3-max',
+      },
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-c',
+        breedId: 'glm-bare',
+        breedDisplayName: 'glm',
+        displayName: 'glm',
+        defaultModel: 'qwen3-max',
+      },
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-d',
+        breedId: 'glm-bare',
+        breedDisplayName: 'glm',
+        displayName: 'glm',
+        defaultModel: 'qwen3-max',
+      },
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-e',
+        breedId: 'glm-family',
+        breedDisplayName: 'glm家族',
+        displayName: 'glm家族',
+        defaultModel: 'qwen3-max',
+      },
+      {
+        ...FAKE_CATS[0],
+        id: 'breed-f',
+        breedId: 'glm-family',
+        breedDisplayName: 'glm家族',
+        displayName: 'glm家族',
+        defaultModel: 'qwen3-max',
+      },
+    ];
+    expect(buildCatOptions(impossible).find((opt) => opt.id === 'family:glm')).toBeUndefined();
+  });
 });

@@ -114,10 +114,10 @@ describe('collectModelFamilyMentionForms', () => {
     { id: 'mcode-ds', breedId: 'dsh', displayName: '奶牛猫', defaultModel: 'deepseek-v4.1-flash' },
   ];
 
-  it('keeps all three forms when no breed owns them', () => {
+  it('keeps all four forms when no breed or individual alias owns them', () => {
     const glm = collectModelFamilyMentionForms(cats).get('glm');
     expect(glm?.members.map((cat) => cat.id)).toEqual(['zcode-glm53', 'mcode-glm53']);
-    expect(glm?.forms).toEqual(['@全体glm猫', '@全体glm', '@all-glm']);
+    expect(glm?.forms).toEqual(['@全体glm猫', '@全体glm', '@all-glm', '@全体glm家族']);
   });
 
   it('drops exactly the forms a breed group owns, so one string never routes to two groups', () => {
@@ -128,21 +128,51 @@ describe('collectModelFamilyMentionForms', () => {
       { id: 'breed-b', breedId: 'glm', displayName: 'GLM猫', defaultModel: 'qwen3-max' },
     ];
     const glm = collectModelFamilyMentionForms(conflicted).get('glm');
-    expect(glm?.forms).toEqual(['@全体glm']);
+    expect(glm?.forms).toEqual(['@全体glm', '@全体glm家族']);
     // The qwen family keeps its own forms untouched.
     expect(collectModelFamilyMentionForms(conflicted).get('qwen')?.forms).toEqual([
       '@全体qwen猫',
       '@全体qwen',
       '@all-qwen',
+      '@全体qwen家族',
     ]);
   });
 
-  it('reports an empty form list when breeds own every family form', () => {
+  it('drops a form owned by an individual alias, keeping that member sole owner of the string', () => {
+    const withAlias = [
+      ...cats,
+      {
+        id: 'sonnet-alias',
+        breedId: 'blue',
+        displayName: '俄罗斯蓝猫',
+        defaultModel: 'claude-sonnet-4-6',
+        mentionPatterns: ['@all-glm'],
+      },
+    ];
+    // The alias wins @all-glm with or without the leading @.
+    expect(collectModelFamilyMentionForms(withAlias).get('glm')?.forms).toEqual([
+      '@全体glm猫',
+      '@全体glm',
+      '@全体glm家族',
+    ]);
+  });
+
+  it('falls back to the 家族-suffixed form when every primary form is owned', () => {
     const fullyOwned = [
       ...cats,
       { id: 'breed-a', breedId: 'glm', displayName: 'GLM猫', defaultModel: 'qwen3-max' },
       { id: 'breed-b', breedId: 'glm猫', displayName: 'glm', defaultModel: 'qwen3-max' },
     ];
-    expect(collectModelFamilyMentionForms(fullyOwned).get('glm')?.forms).toEqual([]);
+    expect(collectModelFamilyMentionForms(fullyOwned).get('glm')?.forms).toEqual(['@全体glm家族']);
+  });
+
+  it('reports an empty form list when even the 家族 fallback is owned', () => {
+    const impossible = [
+      ...cats,
+      { id: 'breed-a', breedId: 'glm', displayName: 'GLM猫', defaultModel: 'qwen3-max' },
+      { id: 'breed-b', breedId: 'glm猫', displayName: 'glm', defaultModel: 'qwen3-max' },
+      { id: 'breed-c', breedId: 'glm家族', displayName: 'glm家族', defaultModel: 'qwen3-max' },
+    ];
+    expect(collectModelFamilyMentionForms(impossible).get('glm')?.forms).toEqual([]);
   });
 });
