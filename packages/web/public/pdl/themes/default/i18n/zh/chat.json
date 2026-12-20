@@ -341,7 +341,8 @@
     "mentionSub": {
       "thread": "本对话全体参与猫猫",
       "all": "全体猫猫",
-      "breed": "{0} 只{1}"
+      "breed": "{0} 只{1}",
+      "family": "{1} 模型家族（{0} 只已启用）"
     },
     "whisperWhy": {
       "true": "正在回复"

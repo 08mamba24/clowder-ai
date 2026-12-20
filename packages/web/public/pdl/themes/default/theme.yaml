@@ -16927,6 +16927,7 @@ pdl:
                                   args:
                                     - "@name"
                                     - "@breed"
+                                family: "@ins"
                                 _: "@kind"
                             handle: "@handle"
                             tag: "@carrier"
@@ -16951,6 +16952,11 @@ pdl:
                                     - "@count"
                                     - "@breed"
                                     - "@model"
+                                family:
+                                  t: chat.mentionSub.family
+                                  args:
+                                    - "@count"
+                                    - "@family"
                                 member:
                                   of: "@meta"
                                   sep: " · "
@@ -16970,6 +16976,7 @@ pdl:
                                     args:
                                       - "@ins"
                                       - "@breed"
+                                  family: "@ins"
                                   _: "@kind"
                             when:
                               of: $.kind

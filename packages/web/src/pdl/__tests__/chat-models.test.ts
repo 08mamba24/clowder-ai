@@ -625,6 +625,67 @@ it('projects proven final text and ordered commentary/tools, and ignores it afte
   expect(JSON.stringify(item)).not.toContain('answer');
 });
 
+it('offers one model-family mention group across breeds and tools and uses its collision-free form', () => {
+  const data = fixtureData(),
+    ui = fixtureUi(),
+    base = data.cats[0],
+    roster = { family: 'test', roles: [], lead: false, available: true, evaluation: '' };
+  data.cats = [
+    {
+      ...base,
+      id: 'mcode-ds-bailian',
+      displayName: '奶牛猫',
+      nickname: '墨玳',
+      mentionPatterns: ['@墨玳'],
+      breedId: 'mcode-ds-flash',
+      breedDisplayName: '奶牛猫',
+      defaultModel: 'custom_provider:provider-bf746e/deepseek-v4.1-flash-1214',
+      roster,
+    },
+    {
+      ...base,
+      id: 'mcode-ds-volc',
+      displayName: '奶牛猫',
+      nickname: '雪玳',
+      mentionPatterns: ['@雪玳'],
+      breedId: 'mcode-ds-flash',
+      breedDisplayName: '奶牛猫',
+      defaultModel: 'custom_provider:volcengine-ark/deepseek-v4-1-flash-261214',
+      roster,
+    },
+    {
+      ...base,
+      id: 'disabled-ds',
+      displayName: 'Disabled',
+      nickname: '关闭',
+      mentionPatterns: ['@disabled-ds'],
+      breedId: 'mcode-ds-flash',
+      breedDisplayName: '奶牛猫',
+      defaultModel: 'custom_provider:provider-bf746e/deepseek-v4.1-flash-1214',
+      roster: { ...roster, available: false },
+    },
+  ];
+  const familyMentions = () => {
+    const popup = chatModels(data, ui).chatPop;
+    return 'mentions' in popup ? popup.mentions.filter((mention) => mention.kind === 'family') : [];
+  };
+  ui.pop = { kind: 'mention', q: 'deepseek' };
+  expect(familyMentions()).toMatchObject([
+    {
+      kind: 'family',
+      family: 'deepseek',
+      name: '@全体deepseek猫',
+      ins: '@全体deepseek猫',
+      count: 2,
+    },
+  ]);
+
+  data.cats[0] = { ...data.cats[0], mentionPatterns: ['@墨玳', '@全体deepseek猫'] };
+  expect(familyMentions()).toMatchObject([{ kind: 'family', family: 'deepseek', ins: '@全体deepseek', count: 2 }]);
+
+  data.cats[1] = { ...data.cats[1], roster: { ...roster, available: false } };
+  expect(familyMentions()).toEqual([]);
+});
 it('matches each mention alias and the nickname without changing the inserted handle', () => {
   const data = fixtureData(),
     ui = fixtureUi();
