@@ -76,3 +76,88 @@ export function collectBreedMentionGroups<T extends BreedMentionMember>(cats: re
 
   return { byBreedId, byDisplayName };
 }
+
+interface ModelFamilyMentionMember {
+  readonly defaultModel?: string;
+  /** Individual mention aliases; an alias owning a family form wins that string. */
+  readonly mentionPatterns?: readonly string[];
+}
+
+interface ModelFamilyMentionGroup<T> {
+  readonly members: T[];
+  /**
+   * Mention forms the family keeps after breed groups and individual aliases
+   * claim their strings. The 家族-suffixed fallback keeps a family reachable
+   * even when every primary form is owned; empty only when even that is owned.
+   */
+  readonly forms: string[];
+}
+
+/**
+ * Model family key (vendor prefix) of a member's defaultModel — the leading
+ * alphabetic run of the segment after the last `/`, lowercased. Covers bare
+ * names (glm-5.3), scoped carriers (custom_provider:zhipu-ai-coding-plan/glm-5.3),
+ * vendor-prefixed routes (minimax/DeepSeek-Flash → deepseek) and human-readable
+ * labels (Gemini 3.1 Pro (High) → gemini). Same family can span breeds and
+ * tools; a family grouping must never depend on the serving carrier.
+ */
+export function extractModelFamily(model: string | undefined | null): string | undefined {
+  if (!model) return undefined;
+  const segment = model
+    .slice(model.lastIndexOf('/') + 1)
+    .trim()
+    .toLowerCase();
+  const match = /^([a-z]{2,})/.exec(segment);
+  return match ? match[1] : undefined;
+}
+
+/** Group members by model family for @全体{family}猫 group mentions. */
+export function collectModelFamilyMentionGroups<T extends ModelFamilyMentionMember>(
+  cats: readonly T[],
+): Map<string, T[]> {
+  const byFamily = new Map<string, T[]>();
+  for (const cat of cats) {
+    const family = extractModelFamily(cat.defaultModel);
+    if (!family) continue;
+    const members = byFamily.get(family);
+    if (members) members.push(cat);
+    else byFamily.set(family, [cat]);
+  }
+  return byFamily;
+}
+
+/** The four mention forms a model family offers, in canonical order. */
+export function modelFamilyMentionForms(family: string): [string, string, string, string] {
+  return [`@全体${family}猫`, `@全体${family}`, `@all-${family}`, `@全体${family}家族`];
+}
+
+/** Compare mention strings shape-independently: with or without the leading @. */
+const mentionKey = (pattern: string) => pattern.replace(/^@/, '').toLowerCase();
+
+/**
+ * Family groups with their collision-free mention forms. One mention string
+ * must never route to two recipients: when a family form equals a breed
+ * group's string (`@全体{breedDisplayName}` / `@all-{breedId}`) or an
+ * individual member's alias (case-insensitive, leading @ optional), that
+ * owner keeps the string and the family drops the form. The 家族-suffixed
+ * fallback form keeps every family reachable unless someone owns it too.
+ * Both API and Web compute this from the same full cat list so the composer
+ * insert and the router pattern always agree.
+ */
+export function collectModelFamilyMentionForms<T extends BreedMentionMember & ModelFamilyMentionMember>(
+  cats: readonly T[],
+): Map<string, ModelFamilyMentionGroup<T>> {
+  const { byBreedId, byDisplayName } = collectBreedMentionGroups(cats);
+  const owned = new Set<string>();
+  for (const displayName of byDisplayName.keys()) owned.add(mentionKey(`@全体${displayName}`));
+  for (const breedId of byBreedId.keys()) owned.add(mentionKey(`@all-${breedId}`));
+  for (const cat of cats) {
+    for (const pattern of cat.mentionPatterns ?? []) owned.add(mentionKey(pattern));
+  }
+  const groups = new Map<string, ModelFamilyMentionGroup<T>>();
+  for (const [family, members] of collectModelFamilyMentionGroups(cats)) {
+    const forms = modelFamilyMentionForms(family).filter((form) => !owned.has(mentionKey(form)));
+    groups.set(family, { members, forms });
+  }
+  return groups;
+}

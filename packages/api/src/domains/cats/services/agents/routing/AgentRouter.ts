@@ -22,6 +22,7 @@ import type { CatId, CatRoutingError, MessageContent } from '@cat-cafe/shared';
 import {
   catRegistry,
   collectBreedMentionGroups,
+  collectModelFamilyMentionForms,
   deploymentDefaults,
   escapeRegExp,
   isMentionPathSuffix,
@@ -117,6 +118,12 @@ const ROUTE_CONTROL_TAG_RE = new RegExp(
 interface ParsedMention {
   catId: CatId;
   position: number;
+}
+
+/** Half-open span in the shared lowercased scan text (UTF-16 indices). */
+interface MentionSpan {
+  start: number;
+  end: number;
 }
 
 type MentionPattern = MentionHandle<CatId>;
@@ -390,16 +397,22 @@ function recordRouteLineMentions(
   patterns: readonly MentionPattern[],
   seenCats: Set<string>,
   mentions: ParsedMention[],
+  options?: {
+    mapPosition?: (position: number) => number;
+    isExcluded?: (position: number) => boolean;
+  },
 ): void {
   const excluded = buildMentionExclusionSpans(message);
   forEachRouteLineMentionCandidate(message, (_line, lineOffset, candidate) => {
     const position = lineOffset + candidate;
     if (isInsideSpan(position, excluded)) return;
+    const originalPosition = options?.mapPosition ? options.mapPosition(position) : position;
+    if (options?.isExcluded?.(originalPosition)) return;
     const openingMarkers = getOpeningRouteMarkdownMarkers(message, position);
     const matched = findMentionPatternAt(message, position, patterns, (end) =>
       skipClosingRouteMarkdownMarkers(message, end, openingMarkers),
     );
-    if (matched) recordResolvedMention(matched.catId, position, seenCats, mentions);
+    if (matched) recordResolvedMention(matched.catId, originalPosition, seenCats, mentions);
   });
 }
 
@@ -422,10 +435,14 @@ function recordResolvedMention(catId: CatId, position: number, seenCats: Set<str
  * Must be called after catRegistry is populated (not at module load time).
  */
 function buildMentionData(configs: Record<string, import('@cat-cafe/shared').CatConfig>) {
+  // Fold speech aliases identically to the lowercased scan text BEFORE dedupe
+  // and longest-first sorting: Unicode case folding can change UTF-16 length
+  // (e.g. "İ" → two code units), so an unfolded alias would neither match the
+  // scan text nor sort by its actual matched length.
   const mentionAliases = Array.from(
     new Set(
       Object.values(configs).flatMap((config) =>
-        (config.mentionPatterns ?? []).map((pattern) => pattern.replace(/^@/, '')),
+        (config.mentionPatterns ?? []).map((pattern) => pattern.replace(/^@/, '').toLowerCase()),
       ),
     ),
   ).sort((a, b) => b.length - a.length);
@@ -965,9 +982,70 @@ export class AgentRouter {
     return fallback ? [fallback] : [];
   }
 
-  /** Normalize speech patterns like "at 布偶" → "@布偶" */
-  private normalizeSpeechMentions(message: string): string {
-    return message.replace(this.speechMentionRe, (_match, prefix: string, mention: string) => `${prefix}@${mention}`);
+  /**
+   * Normalize speech patterns like "at 布偶" → "@布偶" over the ALREADY
+   * lowercased scan text while keeping an EXACT position map back to that same
+   * text. Callers pass message.toLowerCase(): Unicode case folding can change
+   * UTF-16 length (e.g. "İ" expands to two code units), so building the map
+   * before lowercasing would misalign it with the lowercased group spans and
+   * explicit scans.
+   *
+   * Replacements shorten the text (the trigger "at"/"艾特"/"@。" + optional
+   * spaces collapses into "@"), so normalized offsets cannot be compared with
+   * scan-text offsets directly. Mapping is piecewise exact (no interpolation):
+   * the preserved prefix maps 1:1, the synthetic "@" maps to the start of the
+   * trigger, and the captured alias characters map 1:1 to the alias at the end
+   * of the match (the regex consumes exactly the captured alias there).
+   */
+  private buildSpeechNormalization(lowerMessage: string): {
+    normalized: string;
+    toOriginal: (position: number) => number;
+  } {
+    const replacements: Array<{
+      normStart: number;
+      normEnd: number;
+      origStart: number;
+      origEnd: number;
+      prefixLength: number;
+    }> = [];
+    let normalized = '';
+    let cursor = 0;
+    for (const match of lowerMessage.matchAll(this.speechMentionRe)) {
+      const origStart = match.index ?? 0;
+      const origEnd = origStart + match[0].length;
+      const prefix = match[1] ?? '';
+      const mention = match[2] ?? '';
+      const replacement = `${prefix}@${mention}`;
+      normalized += lowerMessage.slice(cursor, origStart) + replacement;
+      replacements.push({
+        normStart: normalized.length - replacement.length,
+        normEnd: normalized.length,
+        origStart,
+        origEnd,
+        prefixLength: prefix.length,
+      });
+      cursor = origEnd;
+    }
+    normalized += lowerMessage.slice(cursor);
+    return {
+      normalized,
+      toOriginal: (position: number): number => {
+        let shift = 0;
+        for (const replacement of replacements) {
+          if (position < replacement.normStart) return position + shift;
+          if (position === replacement.normStart) return replacement.origStart;
+          const atPosition = replacement.normStart + replacement.prefixLength;
+          if (position <= atPosition) {
+            return replacement.origStart + (position - replacement.normStart);
+          }
+          if (position <= replacement.normEnd) {
+            return position + (replacement.origEnd - replacement.normEnd);
+          }
+          shift = replacement.origEnd - replacement.normEnd;
+        }
+        return position + shift;
+      },
+    };
   }
 
   /**
@@ -978,9 +1056,15 @@ export class AgentRouter {
   private parseMentionsRaw(
     message: string,
     plugins: readonly { id: string; alias: string }[] = [],
+    excludedSpans: readonly MentionSpan[] = [],
   ): { mentions: ParsedMention[]; routing_warnings: CatRoutingError[] } {
     const lowerMessage = message.toLowerCase();
-    const speechRouteMessage = this.normalizeSpeechMentions(message).toLowerCase();
+    // Build the speech position map on the same lowercased text that group spans
+    // and explicit scans use, so Unicode case-folding length changes stay aligned.
+    const speech = this.buildSpeechNormalization(lowerMessage);
+    const speechRouteMessage = speech.normalized;
+    const isExcluded = (position: number) =>
+      excludedSpans.some((span) => position >= span.start && position < span.end);
 
     const allPatterns = getCatRoutingHandles(plugins).sort((a, b) => b.pattern.length - a.pattern.length);
 
@@ -990,10 +1074,13 @@ export class AgentRouter {
     const seenCats = new Set<string>();
     const routing_warnings: CatRoutingError[] = [];
     // Route-line grammar handles markdown/list wrappers before the broader inline scan.
-    recordRouteLineMentions(lowerMessage, allPatterns, seenCats, mentions);
+    recordRouteLineMentions(lowerMessage, allPatterns, seenCats, mentions, { isExcluded });
 
     // Explicit @mentions are user-authored route tokens and may appear anywhere in prose.
+    // Positions inside a matched group-token span are excluded BEFORE recording, so an
+    // embedded alias cannot claim a member's dedup slot ahead of a mention outside the span.
     forEachUserMentionCandidate(lowerMessage, (pos) => {
+      if (isExcluded(pos)) return;
       const matched = findMentionPatternAt(lowerMessage, pos, allPatterns);
       if (matched) {
         recordResolvedMention(matched.catId, pos, seenCats, mentions);
@@ -1002,9 +1089,14 @@ export class AgentRouter {
     });
 
     // Speech aliases like "at 砚砚" stay limited to route-line syntax; otherwise ordinary
-    // prose such as "look at codex docs" would become an implicit route.
+    // prose such as "look at codex docs" would become an implicit route. Map scanned
+    // positions back to the lowercased scan text so spans, ordering and dedup share
+    // one coordinate system.
     if (speechRouteMessage !== lowerMessage) {
-      recordRouteLineMentions(speechRouteMessage, allPatterns, seenCats, mentions);
+      recordRouteLineMentions(speechRouteMessage, allPatterns, seenCats, mentions, {
+        mapPosition: speech.toOriginal,
+        isExcluded,
+      });
     }
 
     mentions.sort((a, b) => a.position - b.position);
@@ -1033,9 +1125,13 @@ export class AgentRouter {
   }
 
   /**
-   * F078: Parse group mentions (@all, @全体, @全体{breed}, @all-{breed}, @thread, @本帖, @全体参与者).
-   * Returns matched CatIds or null if no group mention found.
-   * Called BEFORE individual parseMentions — group patterns are longer and take priority.
+   * F078: Parse group mentions (@all, @全体, @全体{breed}, @all-{breed}, @thread, @本帖, @全体参与者,
+   * plus model-family forms @全体{family}猫 / @全体{family} / @all-{family}).
+   * Returns one expansion per boundary-valid mention position — empty array when no
+   * group mention matches. Called BEFORE individual parseMentions: at one position
+   * the longest group pattern wins (prefix ambiguity only), while different
+   * positions each contribute their own expansion, so "@全体glm @全体gemini猫"
+   * reaches both groups instead of only the longer-pattern one.
    *
    * Group aliases must end before any word continuation, including Chinese text.
    * This keeps an unknown family or a longer word from matching @全体 or a shorter family.
@@ -1046,28 +1142,14 @@ export class AgentRouter {
     message: string,
     threadId: string,
     options?: { allowFallback?: boolean },
-  ): Promise<{ cats: CatId[]; matchPosition: number } | null> {
-    const lowerMessage = this.normalizeSpeechMentions(message).toLowerCase();
+  ): Promise<Array<MentionSpan & { cats: CatId[] }>> {
+    // Group patterns are authored literally (display names may themselves contain
+    // "at <alias>" or "@all"), so match them against the lowercased scan text.
+    // Speech normalization would rewrite part of a literal group name and shift
+    // offsets; spans returned here use the same lowercased scan-text coordinates
+    // as every individual/speech scan.
+    const lowerMessage = message.toLowerCase();
 
-    /** Find first boundary-valid match position, or -1 if not found */
-    const findMatchPosition = (pattern: string): number => {
-      const lowerPattern = pattern.toLowerCase();
-      let found = -1;
-      forEachUserMentionCandidate(lowerMessage, (candidate) => {
-        if (found >= 0) return;
-        const end = matchMentionPatternEnd(lowerMessage, candidate, lowerPattern);
-        if (
-          end !== null &&
-          isMentionEndBoundary(lowerMessage, end) &&
-          !GROUP_MENTION_CONTINUATION_RE.test(lowerMessage.slice(end))
-        ) {
-          found = candidate;
-        }
-      });
-      return found;
-    };
-
-    // Build all group patterns sorted longest-first for correct priority
     interface GroupPattern {
       pattern: string;
       resolve: () => Promise<CatId[] | null>;
@@ -1106,7 +1188,22 @@ export class AgentRouter {
       });
     }
 
-    // Global @all / @全体 (shortest — must be last)
+    // Model-family groups: same model vendor across breeds and tools (e.g. a
+    // zcode glm-5.3 member and an mcode zhipu-plan glm-5.3 member). Forms a breed
+    // group already owns are dropped up front (collectModelFamilyMentionForms),
+    // so one string never routes to two groups; the family falls back to its
+    // remaining forms and matches even when no member can run.
+    const byFamily = collectModelFamilyMentionForms(Object.values(catRegistry.getAllConfigs()));
+    for (const { members, forms } of byFamily.values()) {
+      for (const pattern of forms) {
+        patterns.push({
+          pattern,
+          resolve: async () => this.filterRoutableCats(members.map((cat) => cat.id)),
+        });
+      }
+    }
+
+    // Global @all / @全体
     patterns.push({
       pattern: '@全体',
       resolve: async () => {
@@ -1128,18 +1225,45 @@ export class AgentRouter {
       },
     });
 
-    // Sort longest-first to avoid prefix collisions (@全体布偶猫 before @全体)
-    patterns.sort((a, b) => b.pattern.length - a.pattern.length);
-
-    for (const { pattern, resolve } of patterns) {
-      const pos = findMatchPosition(pattern);
-      if (pos >= 0) {
-        const cats = await resolve();
-        return cats ? { cats, matchPosition: pos } : null;
+    // Longest-first resolves prefix ambiguity WITHIN one mention position;
+    // every position contributes its own expansion. The matched span is one
+    // token: candidates inside it (e.g. an `@all` embedded in a spaced breed
+    // display name) never open a second mention.
+    const matches: Array<{
+      matchPosition: number;
+      matchEnd: number;
+      resolve: () => Promise<CatId[] | null>;
+    }> = [];
+    let consumedUntil = -1;
+    forEachUserMentionCandidate(lowerMessage, (candidate) => {
+      if (candidate < consumedUntil) return; // inside a matched group token
+      let best: GroupPattern | null = null;
+      let bestEnd = -1;
+      for (const entry of patterns) {
+        const end = matchMentionPatternEnd(lowerMessage, candidate, entry.pattern.toLowerCase());
+        if (end === null) continue;
+        if (!isMentionEndBoundary(lowerMessage, end)) continue;
+        if (GROUP_MENTION_CONTINUATION_RE.test(lowerMessage.slice(end))) continue;
+        if (best === null || entry.pattern.length > best.pattern.length) {
+          best = entry;
+          bestEnd = end;
+        }
       }
-    }
+      if (best) {
+        matches.push({ matchPosition: candidate, matchEnd: bestEnd, resolve: best.resolve });
+        consumedUntil = bestEnd;
+      }
+    });
 
-    return null;
+    const expansions: Array<MentionSpan & { cats: CatId[] }> = [];
+    for (const { matchPosition, matchEnd, resolve } of matches) {
+      const cats = await resolve();
+      // Every matched group token keeps its full span even when it has no
+      // routable member (cats: []): the token still owns its range for
+      // exclusion, while contributing no delivery targets.
+      expansions.push({ start: matchPosition, end: matchEnd, cats: cats ?? [] });
+    }
+    return expansions;
   }
 
   /**
@@ -1151,9 +1275,17 @@ export class AgentRouter {
    * the explicit @gemini. Now we union both: group-expanded cats + any
    * explicit individual mentions not already in the group set.
    *
-   * Order: respects mention position in original message. "@gemini @thread"
-   * routes gemini first, then thread participants. "@thread @gemini" routes
-   * thread participants first, then gemini.
+   * Bug fix (model-family round): multiple group mentions in one message used
+   * to collapse onto whichever group owned the globally longest pattern, so
+   * "@全体glm @全体gemini猫" silently dropped the glm group. Every group
+   * expansion now contributes: group expansions and individual mentions are
+   * merged by their position in the original message, deduplicated by first
+   * occurrence. "@全体glm @全体gemini猫" routes both groups; "@gemini @thread"
+   * routes gemini first, then thread participants. A matched group mention is
+   * one token — an individual or group mention starting INSIDE its span (e.g.
+   * an `@all` embedded in a spaced breed display name) is consumed by it and
+   * never opens a second delivery; adjacent mentions outside the span merge as
+   * usual.
    */
   private async parseAllMentions(
     message: string,
@@ -1161,36 +1293,33 @@ export class AgentRouter {
     options?: { allowGroupFallback?: boolean },
   ): Promise<{ mentions: CatId[]; routing_warnings: CatRoutingError[] }> {
     const plugins = (await this.addressedPlugins?.list(true)) ?? [];
-    const groupResult = await this.parseGroupMentions(message, threadId, {
+    // Group tokens are identified first and own their complete spans (including
+    // empty groups); the individual scan excludes candidates inside those spans
+    // before dedup, all in the shared lowercased scan-text coordinates.
+    const expansions = await this.parseGroupMentions(message, threadId, {
       allowFallback: options?.allowGroupFallback,
     });
-    if (groupResult !== null) {
-      // Position-aware union: merge individual mentions around group based on message position
-      const individual = this.parseMentionsRaw(message, plugins);
-      const groupPos = groupResult.matchPosition;
-      const groupSet = new Set<string>(groupResult.cats.map(String));
+    const individual = this.parseMentionsRaw(message, plugins, expansions);
 
-      const before: CatId[] = [];
-      const after: CatId[] = [];
-      for (const m of individual.mentions) {
-        if (groupSet.has(String(m.catId))) continue; // dedup: already in group expansion
-        if (m.position < groupPos) {
-          before.push(m.catId);
-        } else {
-          after.push(m.catId);
-        }
+    // Position-ordered union: one entry per group expansion with routable
+    // members plus one per individual mention, sorted by where they appear.
+    const positioned = [
+      ...expansions
+        .filter((expansion) => expansion.cats.length > 0)
+        .map((expansion) => ({ position: expansion.start, catIds: expansion.cats })),
+      ...individual.mentions.map((mention) => ({ position: mention.position, catIds: [mention.catId] })),
+    ].sort((a, b) => a.position - b.position);
+    const seen = new Set<string>();
+    const mentions: CatId[] = [];
+    for (const { catIds } of positioned) {
+      for (const catId of catIds) {
+        if (seen.has(String(catId))) continue;
+        seen.add(String(catId));
+        mentions.push(catId);
       }
-
-      return {
-        mentions: [...before, ...groupResult.cats, ...after],
-        routing_warnings: individual.routing_warnings,
-      };
     }
-    const individual = this.parseMentionsRaw(message, plugins);
-    return {
-      mentions: individual.mentions.map((mention) => mention.catId),
-      routing_warnings: individual.routing_warnings,
-    };
+
+    return { mentions, routing_warnings: individual.routing_warnings };
   }
 
   private applyRoutingPolicyForPreview(

@@ -118,6 +118,438 @@ test('visible breed mention previews and admits all available members across bre
   assert.deepEqual(f.queue.list(f.thread.id, 'owner')[0].targets, ['opus', 'codex']);
 });
 
+test('model family mention previews and admits members across breeds and carriers', async (t) => {
+  const f = await fixture(t, { extraCats: ['sonnet'] });
+  const configs = catRegistry.getAllConfigs();
+  // One glm family across two breeds and two model-string shapes: a zcode-style
+  // bare string and an mcode-style scoped carrier. Breed grouping cannot express
+  // this span; the family grouping must.
+  t.mock.method(catRegistry, 'getAllConfigs', () => ({
+    ...configs,
+    opus: { ...configs.opus, breedId: 'ragdoll-blue', breedDisplayName: '布偶猫', defaultModel: 'glm-5.3' },
+    codex: {
+      ...configs.codex,
+      breedId: 'san-hua-blue',
+      breedDisplayName: '三花猫',
+      defaultModel: 'custom_provider:zhipu-ai-coding-plan/glm-5.3',
+    },
+    gemini: {
+      ...configs.gemini,
+      breedId: 'blue-unavailable',
+      breedDisplayName: '俄罗斯蓝猫',
+      defaultModel: 'glm-5.3-flash',
+    },
+    sonnet: {
+      ...configs.sonnet,
+      breedId: 'blue-pro',
+      breedDisplayName: '俄罗斯蓝猫 Pro',
+      defaultModel: 'Gemini 3.1 Pro (High)',
+    },
+  }));
+  f.agents.markUnavailable('gemini', { code: 'rejected-account-binding', message: 'unavailable member fixture' });
+  f.router.refreshFromRegistry(f.agents);
+
+  const preview = (content) =>
+    f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+  for (const [text, expected] of [
+    ['@全体glm猫 你好', ['opus', 'codex']],
+    ['@全体GLM猫 你好', ['opus', 'codex']], // matching is case-insensitive
+    ['@全体glm 你好', ['opus', 'codex']], // bare alias without the 猫 suffix
+    ['@all-glm 你好', ['opus', 'codex']], // latin alias, like @all-{breedId}
+    ['@全体glm猫 @sonnet 你好', ['opus', 'codex', 'sonnet']], // union with an individual mention
+    ['@全体gemini猫 你好', ['sonnet']], // human-readable model string resolves to its family
+    ['@全体布偶猫 你好', ['opus']], // breed grouping stays independent of families
+  ]) {
+    const result = await preview(text);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.deepEqual(result.json().targetCats, expected, text);
+  }
+
+  const sent = await f.app.inject({
+    method: 'POST',
+    url: '/api/messages',
+    headers: { 'x-cat-cafe-user': 'owner' },
+    payload: {
+      threadId: f.thread.id,
+      content: '@全体glm猫 你好',
+      idempotencyKey: randomUUID(),
+    },
+  });
+  assert.equal(sent.statusCode, 202, sent.body);
+  assert.deepEqual(f.queue.list(f.thread.id, 'owner')[0].targets, ['opus', 'codex']);
+});
+
+test('multiple group mentions in one message all expand, merged by position', async (t) => {
+  const f = await fixture(t, { extraCats: ['sonnet'] });
+  const configs = catRegistry.getAllConfigs();
+  t.mock.method(catRegistry, 'getAllConfigs', () => ({
+    ...configs,
+    opus: { ...configs.opus, breedId: 'ragdoll-blue', breedDisplayName: '布偶猫', defaultModel: 'glm-5.3' },
+    codex: {
+      ...configs.codex,
+      breedId: 'san-hua-blue',
+      breedDisplayName: '三花猫',
+      defaultModel: 'custom_provider:zhipu-ai-coding-plan/glm-5.3',
+    },
+    gemini: {
+      ...configs.gemini,
+      breedId: 'blue-unavailable',
+      breedDisplayName: '俄罗斯蓝猫',
+      defaultModel: 'glm-5.3-flash',
+    },
+    sonnet: {
+      ...configs.sonnet,
+      breedId: 'blue-pro',
+      breedDisplayName: '俄罗斯蓝猫 Pro',
+      defaultModel: 'Gemini 3.1 Pro (High)',
+    },
+  }));
+  f.agents.markUnavailable('gemini', { code: 'rejected-account-binding', message: 'unavailable member fixture' });
+  f.router.refreshFromRegistry(f.agents);
+
+  const preview = (content) =>
+    f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+  // Two group mentions used to collapse onto whichever group owned the globally
+  // longest pattern; every position must now contribute its own expansion.
+  for (const [text, expected] of [
+    ['@全体glm @全体gemini猫 你好', ['opus', 'codex', 'sonnet']],
+    ['@全体gemini猫 @全体glm 你好', ['sonnet', 'opus', 'codex']], // position order decides
+    ['@all @全体glm 你好', ['opus', 'codex', 'sonnet']], // global group absorbs the family set
+    // Overlapping members across a breed group and a family group dedup by
+    // first occurrence while both groups contribute.
+    ['@全体布偶猫 @全体glm猫 你好', ['opus', 'codex']],
+    ['@全体glm猫 @全体布偶猫 你好', ['opus', 'codex']],
+  ]) {
+    const result = await preview(text);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.deepEqual(result.json().targetCats, expected, text);
+  }
+
+  const sent = await f.app.inject({
+    method: 'POST',
+    url: '/api/messages',
+    headers: { 'x-cat-cafe-user': 'owner' },
+    payload: {
+      threadId: f.thread.id,
+      content: '@全体glm @全体gemini猫 你好',
+      idempotencyKey: randomUUID(),
+    },
+  });
+  assert.equal(sent.statusCode, 202, sent.body);
+  assert.deepEqual(f.queue.list(f.thread.id, 'owner')[0].targets, ['opus', 'codex', 'sonnet']);
+});
+
+test('a breed-owned family alias keeps breed routing and falls the family back to its free form', async (t) => {
+  const f = await fixture(t, { extraCats: ['sonnet'] });
+  const configs = catRegistry.getAllConfigs();
+  // A custom breed with breedId=glm and displayName=GLM猫 owns @all-glm and
+  // @全体glm猫 on the router side; its two qwen members are not glm-family cats,
+  // while codex alone keeps the glm family here (gemini unavailable).
+  t.mock.method(catRegistry, 'getAllConfigs', () => ({
+    ...configs,
+    opus: { ...configs.opus, breedId: 'glm', breedDisplayName: 'GLM猫', defaultModel: 'qwen3-max' },
+    sonnet: { ...configs.sonnet, breedId: 'glm', breedDisplayName: 'GLM猫', defaultModel: 'qwen3-max' },
+    gemini: { ...configs.gemini, defaultModel: 'glm-5.3' },
+    codex: { ...configs.codex, defaultModel: 'glm-5.3' },
+  }));
+  f.agents.markUnavailable('gemini', { code: 'rejected-account-binding', message: 'unavailable member fixture' });
+  f.router.refreshFromRegistry(f.agents);
+
+  const preview = (content) =>
+    f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+  for (const [text, expected] of [
+    // The breed keeps both of its owned strings — no family hijack.
+    ['@全体glm猫 你好', ['opus', 'sonnet']],
+    ['@全体GLM猫 你好', ['opus', 'sonnet']], // case-insensitive breed ownership
+    ['@all-glm 你好', ['opus', 'sonnet']],
+    // The family falls back to its remaining free form.
+    ['@全体glm 你好', ['codex']],
+  ]) {
+    const result = await preview(text);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.deepEqual(result.json().targetCats, expected, text);
+  }
+});
+
+test('an individual-owned family alias keeps the individual as sole recipient', async (t) => {
+  const f = await fixture(t, { extraCats: ['sonnet'] });
+  const configs = catRegistry.getAllConfigs();
+  // sonnet carries an individual alias equal to the family's @all- form; that
+  // member owns the string and the family must drop the form instead of
+  // expanding alongside the individual.
+  t.mock.method(catRegistry, 'getAllConfigs', () => ({
+    ...configs,
+    opus: { ...configs.opus, defaultModel: 'glm-5.3' },
+    codex: { ...configs.codex, defaultModel: 'glm-5.3' },
+    sonnet: { ...configs.sonnet, defaultModel: 'claude-sonnet-4-6', mentionPatterns: ['@sonnet', '@all-glm'] },
+  }));
+  f.router.refreshFromRegistry(f.agents);
+
+  const preview = (content) =>
+    f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+  for (const [text, expected] of [
+    ['@all-glm 你好', ['sonnet']], // the individual alias wins its string alone
+    ['@全体glm猫 你好', ['opus', 'codex']], // other family forms stay untouched
+  ]) {
+    const result = await preview(text);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.deepEqual(result.json().targetCats, expected, text);
+  }
+});
+
+test('a family whose primary forms are all owned stays reachable via the 家族 fallback form', async (t) => {
+  const f = await fixture(t, { extraCats: ['sonnet'] });
+  const configs = catRegistry.getAllConfigs();
+  // Breeds claim @全体glm猫 (displayName GLM猫), @all-glm (breedId glm) and
+  // @全体glm (displayName glm); the family must remain addressable as @全体glm家族.
+  t.mock.method(catRegistry, 'getAllConfigs', () => ({
+    ...configs,
+    opus: { ...configs.opus, defaultModel: 'glm-5.3' },
+    codex: { ...configs.codex, defaultModel: 'glm-5.3' },
+    gemini: { ...configs.gemini, breedId: 'glm', breedDisplayName: 'GLM猫', defaultModel: 'qwen3-max' },
+    sonnet: { ...configs.sonnet, breedId: 'glm猫', breedDisplayName: 'glm', defaultModel: 'qwen3-max' },
+  }));
+  f.router.refreshFromRegistry(f.agents);
+
+  const preview = (content) =>
+    f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+  for (const [text, expected] of [
+    ['@全体glm猫 你好', ['gemini']], // breed-owned by displayName GLM猫
+    ['@全体glm 你好', ['sonnet']], // breed-owned by displayName glm
+    ['@all-glm 你好', ['gemini']], // breed-owned by breedId glm
+    ['@全体glm家族 你好', ['opus', 'codex']], // the family fallback form
+  ]) {
+    const result = await preview(text);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.deepEqual(result.json().targetCats, expected, text);
+  }
+});
+
+for (const { name, breedDisplayName = 'GLM @sonnet 猫', content, unavailable, targets } of [
+  { name: 'nested broadcast', breedDisplayName: 'GLM @all 猫', content: '@全体GLM @all 猫 你好', targets: ['gemini'] },
+  { name: 'repeated alias outside the name', content: '@全体GLM @sonnet 猫 @sonnet', targets: ['gemini', 'sonnet'] },
+  { name: 'no routable member', content: '@全体GLM @sonnet 猫 @codex', unavailable: true, targets: ['codex'] },
+  {
+    name: 'literal speech alias in the display name',
+    breedDisplayName: 'GLM at sonnet 猫',
+    content: '@全体GLM at sonnet 猫 @codex',
+    targets: ['gemini', 'codex'],
+  },
+  {
+    name: 'speech-like prose before the group',
+    content: `${'请看 at 宪宪 的名字。'.repeat(12)}@全体GLM @sonnet 猫`,
+    targets: ['gemini'],
+  },
+  {
+    name: 'speech route line with an explicit alias after the group',
+    content: 'at 宪宪 @全体GLM @sonnet 猫 @codex @sonnet',
+    targets: ['opus', 'gemini', 'codex', 'sonnet'],
+  },
+]) {
+  test(`a matched group mention is one token: ${name}`, async (t) => {
+    const f = await fixture(t, { extraCats: ['sonnet'] });
+    const configs = catRegistry.getAllConfigs();
+    t.mock.method(catRegistry, 'getAllConfigs', () => ({
+      ...configs,
+      gemini: { ...configs.gemini, breedId: 'space-breed', breedDisplayName, defaultModel: 'qwen3-max' },
+      opus: { ...configs.opus, defaultModel: 'glm-5.3' },
+      codex: { ...configs.codex, defaultModel: 'glm-5.3' },
+      sonnet: { ...configs.sonnet, defaultModel: 'claude-sonnet-4-6' },
+    }));
+    if (unavailable) {
+      f.agents.markUnavailable('gemini', { code: 'rejected-account-binding', message: 'unavailable member fixture' });
+    }
+    f.router.refreshFromRegistry(f.agents);
+
+    const preview = await f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+    assert.equal(preview.statusCode, 200, preview.body);
+    const sent = await f.app.inject({
+      method: 'POST',
+      url: '/api/messages',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { threadId: f.thread.id, content, idempotencyKey: randomUUID() },
+    });
+    assert.equal(sent.statusCode, 202, sent.body);
+    assert.deepEqual(
+      {
+        preview: preview.json().targetCats,
+        mentions: f.messages.getById(sent.json().userMessageId).mentions,
+        queue: f.queue.list(f.thread.id, 'owner')[0].targets,
+      },
+      { preview: targets, mentions: targets, queue: targets },
+    );
+  });
+}
+
+test('a group mention with a case-folding prefix keeps its embedded speech alias inside the span', async (t) => {
+  const f = await fixture(t, { extraCats: ['sonnet'] });
+  const configs = catRegistry.getAllConfigs();
+  t.mock.method(catRegistry, 'getAllConfigs', () => ({
+    ...configs,
+    gemini: {
+      ...configs.gemini,
+      breedId: 'space-breed',
+      breedDisplayName: 'GLM at sonnet 猫',
+      defaultModel: 'qwen3-max',
+    },
+    opus: { ...configs.opus, defaultModel: 'glm-5.3' },
+    codex: { ...configs.codex, defaultModel: 'glm-5.3' },
+    sonnet: { ...configs.sonnet, defaultModel: 'claude-sonnet-4-6' },
+  }));
+  f.router.refreshFromRegistry(f.agents);
+
+  // İ lowercases to two UTF-16 code units; the speech-normalized scan and the
+  // group span must share one lowercased coordinate system or the embedded
+  // "at sonnet" alias leaks out of the group token and routes to Sonnet.
+  const content = `${'İstanbul '.repeat(16)}\n@全体GLM at sonnet 猫\n正文 at                    codex`;
+  const preview = await f.app.inject({
+    method: 'POST',
+    url: '/api/routing/preview',
+    headers: { 'x-cat-cafe-user': 'owner' },
+    payload: { scope: 'thread', threadId: f.thread.id, content },
+  });
+  assert.equal(preview.statusCode, 200, preview.body);
+  const sent = await f.app.inject({
+    method: 'POST',
+    url: '/api/messages',
+    headers: { 'x-cat-cafe-user': 'owner' },
+    payload: { threadId: f.thread.id, content, idempotencyKey: randomUUID() },
+  });
+  assert.equal(sent.statusCode, 202, sent.body);
+  assert.deepEqual(
+    {
+      preview: preview.json().targetCats,
+      mentions: f.messages.getById(sent.json().userMessageId).mentions,
+      queue: f.queue.list(f.thread.id, 'owner')[0].targets,
+    },
+    { preview: ['gemini'], mentions: ['gemini'], queue: ['gemini'] },
+  );
+});
+
+for (const content of ['at İpek @codex', '艾特 İpek @codex']) {
+  test(`a speech mention with a Unicode custom alias keeps its member and the outside mention: ${content}`, async (t) => {
+    const f = await fixture(t, { extraCats: ['sonnet'] });
+    const configs = catRegistry.getAllConfigs();
+    t.mock.method(catRegistry, 'getAllConfigs', () => ({
+      ...configs,
+      sonnet: { ...configs.sonnet, defaultModel: 'claude-sonnet-4-6', mentionPatterns: ['@sonnet', '@İpek'] },
+    }));
+    f.router.refreshFromRegistry(f.agents);
+
+    // The speech alias table must be folded the same way as the lowercased scan
+    // text: İ becomes two UTF-16 code units, so an unfolded alias cannot match.
+    const preview = await f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+    assert.equal(preview.statusCode, 200, preview.body);
+    const sent = await f.app.inject({
+      method: 'POST',
+      url: '/api/messages',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { threadId: f.thread.id, content, idempotencyKey: randomUUID() },
+    });
+    assert.equal(sent.statusCode, 202, sent.body);
+    const expected = ['sonnet', 'codex'];
+    assert.deepEqual(
+      {
+        preview: preview.json().targetCats,
+        mentions: f.messages.getById(sent.json().userMessageId).mentions,
+        queue: f.queue.list(f.thread.id, 'owner')[0].targets,
+      },
+      { preview: expected, mentions: expected, queue: expected },
+    );
+  });
+}
+
+for (const { name, content, unavailable, targets, reason } of [
+  {
+    name: 'a family with no routable member uses the ordinary fallback and never broadcasts',
+    content: '@全体qwen猫 你好', // qwen family exists in the registry (qoder) but is not routable here
+    unavailable: [],
+    targets: ['gemini'],
+    reason: 'recent_replier',
+  },
+  {
+    name: 'extra Chinese text after a family mention does not match a group mention',
+    content: '@全体glm猫们 你好',
+    unavailable: [],
+    targets: ['gemini'],
+    reason: 'recent_replier',
+  },
+  {
+    name: 'a partly available family only queues its available members',
+    content: '@全体glm猫，你好',
+    unavailable: ['opus'],
+    targets: ['codex'],
+    reason: 'current_message_mentions',
+  },
+]) {
+  test(name, async (t) => {
+    const f = await fixture(t, { extraCats: ['sonnet'] });
+    const configs = catRegistry.getAllConfigs();
+    // gemini keeps its template model (gemini family) so it stays the fallback
+    // replier outside the glm family under test.
+    t.mock.method(catRegistry, 'getAllConfigs', () => ({
+      ...configs,
+      opus: { ...configs.opus, breedId: 'ragdoll-blue', breedDisplayName: '布偶猫', defaultModel: 'glm-5.3' },
+      codex: {
+        ...configs.codex,
+        breedId: 'san-hua-blue',
+        breedDisplayName: '三花猫',
+        defaultModel: 'custom_provider:zhipu-ai-coding-plan/glm-5.3',
+      },
+    }));
+    for (const catId of unavailable) {
+      f.agents.markUnavailable(catId, { code: 'rejected-account-binding', message: 'unavailable member fixture' });
+    }
+    f.router.refreshFromRegistry(f.agents);
+    f.reply('gemini');
+
+    const preview = await f.app.inject({
+      method: 'POST',
+      url: '/api/routing/preview',
+      headers: { 'x-cat-cafe-user': 'owner' },
+      payload: { scope: 'thread', threadId: f.thread.id, content },
+    });
+    assert.equal(preview.statusCode, 200, preview.body);
+    assert.deepEqual(preview.json().targetCats, targets);
+    assert.equal(preview.json().reason.kind, reason);
+  });
+}
+
 for (const { name, content, unavailable, targets, reason } of [
   {
     name: 'an unavailable family uses the ordinary fallback and never broadcasts',
