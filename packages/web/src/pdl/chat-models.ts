@@ -3,6 +3,7 @@ import {
   type CapabilityTip,
   CORE_COMMANDS,
   type ContextAttachment,
+  collectModelFamilyMentionForms,
   type LifecycleActiveRun,
   type MessageSearchResponse,
   projectThreadWorks,
@@ -1190,6 +1191,21 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
     const catalog = memberCatalog().filter((member, i) => data.cats[i].roster?.available !== false && !!member.handle),
       breeds = new Map<string, number>();
     for (const member of catalog) if (member.breed) breeds.set(member.breed, (breeds.get(member.breed) ?? 0) + 1);
+    const families = [...collectModelFamilyMentionForms(data.cats)].flatMap(([family, group]) => {
+      const available = group.members.filter((cat) => cat.roster?.available !== false).length;
+      const insert = group.forms[0];
+      if (available < 2 || !insert) return [];
+      return [
+        {
+          kind: 'family',
+          family,
+          name: insert,
+          ins: insert,
+          count: available,
+          key: `${insert} ${family} 模型家族`.toLowerCase(),
+        },
+      ];
+    });
     return [
       ...catalog.map((member) => ({
         ...member,
@@ -1223,6 +1239,7 @@ export function chatModels(data: ChatData, ui: ChatUiState, input?: ChatProjecti
           count,
           key: breed.toLowerCase(),
         })),
+      ...families,
     ]
       .filter((row) => row.key.includes((pop()?.q ?? '').toLowerCase()))
       .map((row, index) => ({ ...row, index, selected: index === pop()?.i }));

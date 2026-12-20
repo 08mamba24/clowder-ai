@@ -5054,6 +5054,60 @@ describe('unmodified runtime and project chat bindings', () => {
       dom.window.close();
     }
   });
+  it('offers model-family group mentions and inserts the router-compatible form from the composer', async () => {
+    const { dom, w, data, ui, action, errors } = await boot(undefined, (data) => {
+      const member = data.cats[0];
+      const roster = { family: 'test', roles: [], lead: false, available: true, evaluation: '' };
+      data.cats = [
+        {
+          ...member,
+          id: 'mcode-ds-bailian',
+          displayName: '奶牛猫',
+          nickname: '墨玳',
+          mentionPatterns: ['@墨玳'],
+          breedId: 'mcode-ds-flash',
+          breedDisplayName: '奶牛猫',
+          defaultModel: 'custom_provider:provider-bf746e/deepseek-v4.1-flash-1214',
+          roster,
+        },
+        {
+          ...member,
+          id: 'mcode-ds-volc',
+          displayName: '奶牛猫',
+          nickname: '雪玳',
+          mentionPatterns: ['@雪玳'],
+          breedId: 'mcode-ds-flash',
+          breedDisplayName: '奶牛猫',
+          defaultModel: 'custom_provider:volcengine-ark/deepseek-v4-1-flash-261214',
+          roster,
+        },
+      ];
+    });
+    action.mockImplementation(async (name, args) => {
+      if (name === 'compose') {
+        data.input = args.v;
+        ui.pop = composerTrigger(args.v, Number(args.pos));
+      }
+    });
+    try {
+      const input = w.document.getElementById('chat-input');
+      input.focus();
+      input.value = '@全体deepseek';
+      input.setSelectionRange(input.value.length, input.value.length);
+      input.dispatchEvent(new w.Event('input', { bubbles: true }));
+      await w.__settled();
+      const popup = w.document.querySelector('[data-pop="chat.pop"]');
+      expect(popup?.textContent).toContain('@全体deepseek猫');
+      expect(popup?.textContent).toContain('deepseek 模型家族（2 只已启用）');
+      input.dispatchEvent(new w.KeyboardEvent('keydown', { bubbles: true, key: 'Enter' }));
+      await w.__settled();
+      expect(data.input).toBe('@全体deepseek猫 ');
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      await w.__settled();
+      dom.window.close();
+    }
+  });
   it('loads the real QR src and retains it while the same authorization operation polls', async () => {
     const { dom, w, action, errors } = await boot();
     const field = {
