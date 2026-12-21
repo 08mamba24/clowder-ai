@@ -1,5 +1,6 @@
 import './helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +19,7 @@ async function fixture({
   nativeUsage,
   catId = 'codex',
   projectPath,
+  bootcampState,
   sessionWorkingDirectory,
   compaction,
 } = {}) {
@@ -58,7 +60,14 @@ async function fixture({
   const contextEpochOwner = new epochModule.ContextEpochOwner(new epochStoreModule.InMemoryContextEpochStore());
   const threadStore = {
     get: async (id) =>
-      id === 'thread-1' ? { id, createdBy: 'owner-1', ...(projectPath ? { projectPath } : {}) } : null,
+      id === 'thread-1'
+        ? {
+            id,
+            createdBy: 'owner-1',
+            ...(projectPath ? { projectPath } : {}),
+            ...(bootcampState ? { bootcampState } : {}),
+          }
+        : null,
     list: async () => [],
     create: async () => {},
     update: async () => null,
@@ -389,4 +398,55 @@ test('the mcode compact controller loads the session where its turns ran, not in
   });
   assert.equal(response.statusCode, 200);
   assert.deepEqual(loads, [['native-1', project]]);
+});
+
+/** Points the bootcamp workspace root at `path` for one test and restores it afterwards. */
+function useBootcampRoot(t, path) {
+  const previous = process.env.CAT_CAFE_WORKSPACE_ROOT;
+  process.env.CAT_CAFE_WORKSPACE_ROOT = path;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CAT_CAFE_WORKSPACE_ROOT;
+    else process.env.CAT_CAFE_WORKSPACE_ROOT = previous;
+  });
+}
+
+const compact = {
+  method: 'POST',
+  url: '/api/threads/thread-1/sessions/codex/compact-native',
+  headers: { 'x-cat-cafe-user': 'owner-1' },
+};
+
+test('a session that records its directory compacts even when the thread workspace cannot be resolved', async (t) => {
+  useBootcampRoot(t, join(tmpdir(), `native-compact-unresolved-${randomUUID()}`));
+  const { app, calls } = await fixture({ bootcampState: {}, sessionWorkingDirectory: '/exact/native/dir' });
+  t.after(() => app.close());
+  const response = await app.inject(compact);
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(
+    calls.map((input) => input.workingDirectory),
+    ['/exact/native/dir'],
+  );
+});
+
+test('a session without a directory stops before the provider when the thread workspace cannot be resolved', async (t) => {
+  useBootcampRoot(t, join(tmpdir(), `native-compact-unresolved-${randomUUID()}`));
+  const { app, calls } = await fixture({ bootcampState: {} });
+  t.after(() => app.close());
+  const response = await app.inject(compact);
+  assert.equal(response.statusCode, 409);
+  const body = response.json();
+  assert.equal(body.code, 'NATIVE_SESSION_UNAVAILABLE');
+  assert.match(body.message, /^Bootcamp workspace root is invalid: /);
+  assert.equal(calls.length, 0);
+});
+
+test('a bootcamp session without a recorded directory compacts in the bootcamp workspace', async (t) => {
+  const bootcamp = await realpath(await mkdtemp(join(tmpdir(), 'native-compact-bootcamp-')));
+  t.after(() => rm(bootcamp, { recursive: true, force: true }));
+  useBootcampRoot(t, bootcamp);
+  const { app, calls } = await fixture({ bootcampState: {} });
+  t.after(() => app.close());
+  const response = await app.inject(compact);
+  assert.equal(response.statusCode, 200);
+  assert.equal(calls[0].workingDirectory, bootcamp);
 });

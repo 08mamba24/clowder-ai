@@ -217,13 +217,21 @@ async function resolveNativeCompactionTarget(
   }
   if (request.body?.sessionId && request.body.sessionId !== session.cliSessionId)
     return reply.status(409).send({ error: 'Native session changed', code: 'NATIVE_SESSION_CHANGED' });
-  // An ACP carrier never stores a working directory on its session record: a
-  // turn resolves it from the thread. Resolve it the same way so the compact
-  // loads the session where its turns run instead of in the service root.
-  const workspace = await freezeExecutionWorkspace({ threadStore: options.threadStore, threadId, userId });
+  const { directory, failure } = await resolveCompactionDirectory(options, session, userId);
+  // Nowhere is proven to load the session: stop before the provider instead of
+  // guessing a directory. The client shows a fixed notice for this code, so the
+  // reason is both logged and returned.
+  if (failure) {
+    request.log.warn({ threadId, catId, reason: failure }, 'Native compaction working directory unavailable');
+    return reply.status(409).send({
+      error: 'Native session unavailable',
+      code: 'NATIVE_SESSION_UNAVAILABLE',
+      message: failure,
+    });
+  }
   return {
     recordId: session.id,
-    workingDirectory: session.workingDirectory ?? workspace.workingDirectory,
+    workingDirectory: directory,
     policyRevision: session.appliedPolicy?.revision ?? 'native-control',
     userId,
     threadId,
@@ -233,6 +241,30 @@ async function resolveNativeCompactionTarget(
     scope: nativeControlScope(session, thread.projectPath),
     ...(session.nativeSessionBinding ? { nativeSessionBinding: session.nativeSessionBinding } : {}),
   };
+}
+
+/**
+ * The directory a compact must load the session in. An ACP carrier never
+ * stores one on its session record: a turn resolves it from the thread, so the
+ * compact resolves it the same way instead of using the service root. A
+ * recorded directory is exact and needs no thread lookup.
+ */
+async function resolveCompactionDirectory(
+  options: NativeSessionControlRouteOptions,
+  session: { readonly threadId: string; readonly workingDirectory?: string },
+  userId: string,
+): Promise<{ readonly directory?: string; readonly failure?: string }> {
+  if (session.workingDirectory) return { directory: session.workingDirectory };
+  try {
+    const workspace = await freezeExecutionWorkspace({
+      threadStore: options.threadStore,
+      threadId: session.threadId,
+      userId,
+    });
+    return { directory: workspace.workingDirectory };
+  } catch (error) {
+    return { failure: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 function compactionEnabled(options: NativeSessionControlRouteOptions, catId: string): boolean {
