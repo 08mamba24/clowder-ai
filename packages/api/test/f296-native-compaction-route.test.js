@@ -1,5 +1,8 @@
 import './helpers/setup-cat-registry.js';
 import assert from 'node:assert/strict';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import Fastify from 'fastify';
 
@@ -13,6 +16,10 @@ async function fixture({
   providerWait,
   notNeeded = false,
   nativeUsage,
+  catId = 'codex',
+  projectPath,
+  sessionWorkingDirectory,
+  compaction,
 } = {}) {
   const [{ nativeSessionControlRoutes }, { SessionChainStore }, { AgentRegistry }, epochModule, epochStoreModule] =
     await Promise.all([
@@ -27,29 +34,31 @@ async function fixture({
   const agentRegistry = new AgentRegistry();
   const calls = [];
   let deliveryCursorReads = 0;
-  agentRegistry.register('codex', {
+  const recordCompaction = async (input) => {
+    calls.push(input);
+    await providerWait;
+    if (notNeeded) return { outcome: 'not_needed' };
+    if (providerError) throw providerError;
+    const event = {
+      eventId: 'context-compaction:codex:app_server:native-1:turn-1:item-1',
+      runtimeSessionId: 'native-1',
+      evidenceRef: 'codex_app_server_context_compaction:native-1:turn-1:item-1',
+      ...(nativeUsage ? { contextUsage: nativeUsage } : {}),
+    };
+    if (failAfterObservation) {
+      await input.onObserved(event);
+      throw new Error('late transport failure');
+    }
+    return event;
+  };
+  agentRegistry.register(catId, {
     async *invoke() {},
-    async requestNativeCompaction(input) {
-      calls.push(input);
-      await providerWait;
-      if (notNeeded) return { outcome: 'not_needed' };
-      if (providerError) throw providerError;
-      const event = {
-        eventId: 'context-compaction:codex:app_server:native-1:turn-1:item-1',
-        runtimeSessionId: 'native-1',
-        evidenceRef: 'codex_app_server_context_compaction:native-1:turn-1:item-1',
-        ...(nativeUsage ? { contextUsage: nativeUsage } : {}),
-      };
-      if (failAfterObservation) {
-        await input.onObserved(event);
-        throw new Error('late transport failure');
-      }
-      return event;
-    },
+    requestNativeCompaction: compaction ?? recordCompaction,
   });
   const contextEpochOwner = new epochModule.ContextEpochOwner(new epochStoreModule.InMemoryContextEpochStore());
   const threadStore = {
-    get: async (id) => (id === 'thread-1' ? { id, createdBy: 'owner-1' } : null),
+    get: async (id) =>
+      id === 'thread-1' ? { id, createdBy: 'owner-1', ...(projectPath ? { projectPath } : {}) } : null,
     list: async () => [],
     create: async () => {},
     update: async () => null,
@@ -58,14 +67,15 @@ async function fixture({
   const session = store.create({
     cliSessionId: 'native-1',
     threadId: 'thread-1',
-    catId: 'codex',
+    catId,
     userId: 'owner-1',
     compressionCount: 0,
+    ...(sessionWorkingDirectory ? { workingDirectory: sessionWorkingDirectory } : {}),
   });
   if (nativeSessionBinding) store.update(session.id, { nativeSessionBinding });
   await contextEpochOwner.resolve({
     userId: 'owner-1',
-    catId: 'codex',
+    catId,
     threadId: 'thread-1',
     disposition: {
       state: 'fresh',
@@ -300,4 +310,83 @@ test('native compaction persists its journal and new usage once, including event
   assert.equal(store.get(session.id).contextHealth.usedTokens, 1000);
   assert.equal((await app.inject(input)).json().replayed, true);
   assert.equal(store.get(session.id).compressionCount, 1);
+});
+
+test('native compaction loads the session in the directory its turns run in', async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), 'native-compact-project-')));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  // An ACP carrier never stores a working directory on its session record, so
+  // the thread workspace is the only source; a record that carries one is exact.
+  for (const [sessionWorkingDirectory, expected] of [
+    [undefined, project],
+    ['/exact/native/dir', '/exact/native/dir'],
+  ]) {
+    const { app, calls } = await fixture({ projectPath: project, sessionWorkingDirectory });
+    t.after(() => app.close());
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/threads/thread-1/sessions/codex/compact-native',
+      headers: { 'x-cat-cafe-user': 'owner-1' },
+    });
+    assert.equal(response.statusCode, 200);
+    assert.equal(calls[0].workingDirectory, expected);
+  }
+});
+
+test('a virtual thread project never becomes the compact working directory', async (t) => {
+  // A turn refuses these as a cwd and uses the service root; the compact must agree.
+  for (const projectPath of ['default', 'games/island']) {
+    const { app, calls } = await fixture({ projectPath });
+    t.after(() => app.close());
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/threads/thread-1/sessions/codex/compact-native',
+      headers: { 'x-cat-cafe-user': 'owner-1' },
+    });
+    assert.equal(response.statusCode, 200);
+    assert.equal(calls[0].workingDirectory, undefined);
+  }
+});
+
+test('the mcode compact controller loads the session where its turns ran, not in the service root', async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), 'native-compact-project-')));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const { createMcodeNativeCompaction } = await import(
+    '../dist/domains/cats/services/agents/providers/acp/mcode-native-compaction.js'
+  );
+  const loads = [];
+  const client = {
+    async loadSession(id, cwd) {
+      loads.push([id, cwd]);
+      return { sessionId: id };
+    },
+    async *promptStream(id) {
+      yield {
+        sessionId: id,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Compaction completed.\nMessages: 20 → 4\nTokens: 10,000 → 2,000' },
+        },
+      };
+      return 'end_turn';
+    },
+    async cancelSession() {},
+  };
+  const compaction = createMcodeNativeCompaction({
+    pool: {
+      acquire: async () => ({ client, resumeAvailable: true, remember() {}, release: async () => true }),
+    },
+    lifetime: new AbortController().signal,
+    projectRoot: '/service/root',
+    assertCurrent() {},
+  });
+  const { app } = await fixture({ catId: 'mcode', projectPath: project, compaction });
+  t.after(() => app.close());
+  const response = await app.inject({
+    method: 'POST',
+    url: '/api/threads/thread-1/sessions/mcode/compact-native',
+    headers: { 'x-cat-cafe-user': 'owner-1' },
+  });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(loads, [['native-1', project]]);
 });

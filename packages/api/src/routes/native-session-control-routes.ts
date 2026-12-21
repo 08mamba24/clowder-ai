@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { type CatId, catRegistry, type NativeSessionBinding } from '@cat-cafe/shared';
 import type { FastifyInstance, FastifyPluginOptions, FastifyReply, FastifyRequest } from 'fastify';
+import { freezeExecutionWorkspace } from '../domains/cats/services/agents/invocation/execution-workspace.js';
 import {
   captureInvocationL0Input,
   type OpeningIdentityReader,
@@ -216,9 +217,13 @@ async function resolveNativeCompactionTarget(
   }
   if (request.body?.sessionId && request.body.sessionId !== session.cliSessionId)
     return reply.status(409).send({ error: 'Native session changed', code: 'NATIVE_SESSION_CHANGED' });
+  // An ACP carrier never stores a working directory on its session record: a
+  // turn resolves it from the thread. Resolve it the same way so the compact
+  // loads the session where its turns run instead of in the service root.
+  const workspace = await freezeExecutionWorkspace({ threadStore: options.threadStore, threadId, userId });
   return {
     recordId: session.id,
-    workingDirectory: session.workingDirectory,
+    workingDirectory: session.workingDirectory ?? workspace.workingDirectory,
     policyRevision: session.appliedPolicy?.revision ?? 'native-control',
     userId,
     threadId,
