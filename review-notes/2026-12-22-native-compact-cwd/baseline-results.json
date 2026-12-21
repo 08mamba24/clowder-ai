@@ -1,0 +1,112 @@
+{
+  "model": "minimax/MiniMax-M3.1-Flash",
+  "head": "5dc9d4b0a146e29662eec6f96a7f4ceabb98a82c",
+  "node": "v24.22.3",
+  "startedAt": "2026-12-21T16:14:11.994Z",
+  "stage": "compact",
+  "ok": false,
+  "loads": [
+    {
+      "stage": "first-turn",
+      "new": true,
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-VWvRyf/conversation-project"
+    },
+    {
+      "stage": "filler",
+      "sessionId": "mvs_7e06e9df56dd4165b3ac11f111caa5e6",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-VWvRyf/conversation-project"
+    },
+    {
+      "stage": "filler",
+      "sessionId": "mvs_7e06e9df56dd4165b3ac11f111caa5e6",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-VWvRyf/conversation-project"
+    },
+    {
+      "stage": "filler",
+      "sessionId": "mvs_7e06e9df56dd4165b3ac11f111caa5e6",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-VWvRyf/conversation-project"
+    },
+    {
+      "stage": "compact",
+      "sessionId": "mvs_7e06e9df56dd4165b3ac11f111caa5e6",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-VWvRyf/hub-root"
+    }
+  ],
+  "directories": {
+    "serviceRoot": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-VWvRyf/hub-root",
+    "project": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-VWvRyf/conversation-project"
+  },
+  "capability": {
+    "provider": "acp",
+    "carrier": "acp",
+    "reportsRuntimeWindow": true,
+    "authoritativeUsage": true,
+    "usageTelemetry": "conditional",
+    "nativeWindowControl": false,
+    "nativeCompressionControl": true,
+    "observesCompression": false,
+    "reason": "ACP context usage depends on the configured client."
+  },
+  "firstTurn": {
+    "nativeId": "mvs_7e06e9df56dd4165b3ac11f111caa5e6",
+    "text": "saved",
+    "metrics": {
+      "liveProcessCount": 1,
+      "idleProcessCount": 1,
+      "activeLeaseCount": 0,
+      "coldStartCount": 1,
+      "warmHitCount": 0,
+      "evictionCount": 0,
+      "zombieCleanupCount": 0
+    }
+  },
+  "beforeCompact": {
+    "liveProcessCount": 1,
+    "idleProcessCount": 1,
+    "activeLeaseCount": 0,
+    "coldStartCount": 1,
+    "warmHitCount": 3,
+    "evictionCount": 0,
+    "zombieCleanupCount": 0
+  },
+  "compact": {
+    "status": 502,
+    "body": {
+      "error": "Provider compaction failed",
+      "code": "NATIVE_COMPACTION_FAILED"
+    },
+    "elapsedMs": 25,
+    "loads": [
+      {
+        "stage": "compact",
+        "sessionId": "mvs_7e06e9df56dd4165b3ac11f111caa5e6",
+        "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-VWvRyf/hub-root"
+      }
+    ],
+    "metrics": {
+      "liveProcessCount": 1,
+      "idleProcessCount": 1,
+      "activeLeaseCount": 0,
+      "coldStartCount": 1,
+      "warmHitCount": 4,
+      "evictionCount": 0,
+      "zombieCleanupCount": 0
+    }
+  },
+  "stored": {
+    "compressionCount": 0,
+    "contextHealth": null
+  },
+  "error": "Error: native compaction was not observed: 502 {\"error\":\"Provider compaction failed\",\"code\":\"NATIVE_COMPACTION_FAILED\"}\n    at compactThroughRoute (file:///Users/yuhan/cat-cafe/cat-cafe-native-compact-cwd/review-notes/2026-12-22-native-compact-cwd/live-acceptance.mjs:171:11)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n    at async runLiveAcceptance (file:///Users/yuhan/cat-cafe/cat-cafe-native-compact-cwd/review-notes/2026-12-22-native-compact-cwd/live-acceptance.mjs:314:5)\n    at async file:///Users/yuhan/cat-cafe/cat-cafe-native-compact-cwd/review-notes/2026-12-22-native-compact-cwd/live-acceptance.mjs:348:18",
+  "metricsAfterStop": {
+    "liveProcessCount": 0,
+    "idleProcessCount": 0,
+    "activeLeaseCount": 0,
+    "coldStartCount": 1,
+    "warmHitCount": 4,
+    "evictionCount": 0,
+    "zombieCleanupCount": 0
+  },
+  "privateDataRemoved": true,
+  "finishedAt": "2026-12-21T16:14:26.614Z"
+}

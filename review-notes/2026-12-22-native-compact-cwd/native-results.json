@@ -1,0 +1,134 @@
+{
+  "model": "minimax/MiniMax-M3.1-Flash",
+  "head": "d327326cd23bfc8aa176f22a22791caf4357c3c5",
+  "node": "v24.22.3",
+  "startedAt": "2026-12-21T16:14:27.218Z",
+  "stage": "continuation",
+  "ok": true,
+  "loads": [
+    {
+      "stage": "first-turn",
+      "new": true,
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/conversation-project"
+    },
+    {
+      "stage": "filler",
+      "sessionId": "mvs_af3d588e639e4025b29c8b326c0e6d63",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/conversation-project"
+    },
+    {
+      "stage": "filler",
+      "sessionId": "mvs_af3d588e639e4025b29c8b326c0e6d63",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/conversation-project"
+    },
+    {
+      "stage": "filler",
+      "sessionId": "mvs_af3d588e639e4025b29c8b326c0e6d63",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/conversation-project"
+    },
+    {
+      "stage": "compact",
+      "sessionId": "mvs_af3d588e639e4025b29c8b326c0e6d63",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/conversation-project"
+    },
+    {
+      "stage": "continuation",
+      "sessionId": "mvs_af3d588e639e4025b29c8b326c0e6d63",
+      "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/conversation-project"
+    }
+  ],
+  "directories": {
+    "serviceRoot": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/hub-root",
+    "project": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/conversation-project"
+  },
+  "capability": {
+    "provider": "acp",
+    "carrier": "acp",
+    "reportsRuntimeWindow": true,
+    "authoritativeUsage": true,
+    "usageTelemetry": "conditional",
+    "nativeWindowControl": false,
+    "nativeCompressionControl": true,
+    "observesCompression": false,
+    "reason": "ACP context usage depends on the configured client."
+  },
+  "firstTurn": {
+    "nativeId": "mvs_af3d588e639e4025b29c8b326c0e6d63",
+    "text": "saved",
+    "metrics": {
+      "liveProcessCount": 1,
+      "idleProcessCount": 1,
+      "activeLeaseCount": 0,
+      "coldStartCount": 1,
+      "warmHitCount": 0,
+      "evictionCount": 0,
+      "zombieCleanupCount": 0
+    }
+  },
+  "beforeCompact": {
+    "liveProcessCount": 1,
+    "idleProcessCount": 1,
+    "activeLeaseCount": 0,
+    "coldStartCount": 1,
+    "warmHitCount": 3,
+    "evictionCount": 0,
+    "zombieCleanupCount": 0
+  },
+  "compact": {
+    "status": 200,
+    "body": {
+      "outcome": "observed",
+      "transition": "context_compacted",
+      "replayed": false,
+      "contextEpoch": 2,
+      "contextMode": "cold",
+      "cursorState": "preserved",
+      "contextUsageStatus": "unavailable"
+    },
+    "elapsedMs": 5788,
+    "loads": [
+      {
+        "stage": "compact",
+        "sessionId": "mvs_af3d588e639e4025b29c8b326c0e6d63",
+        "cwd": "/private/var/folders/_v/yv2vvhm50n96kbkz0n_wyn3h0000gn/T/native-compact-acceptance-ID9CY3/conversation-project"
+      }
+    ],
+    "metrics": {
+      "liveProcessCount": 1,
+      "idleProcessCount": 1,
+      "activeLeaseCount": 0,
+      "coldStartCount": 1,
+      "warmHitCount": 4,
+      "evictionCount": 0,
+      "zombieCleanupCount": 0
+    }
+  },
+  "stored": {
+    "compressionCount": 1,
+    "contextHealth": null
+  },
+  "continuation": {
+    "nativeId": "mvs_af3d588e639e4025b29c8b326c0e6d63",
+    "text": "MCodeMemory-fc2295cb",
+    "metrics": {
+      "liveProcessCount": 1,
+      "idleProcessCount": 1,
+      "activeLeaseCount": 0,
+      "coldStartCount": 1,
+      "warmHitCount": 5,
+      "evictionCount": 0,
+      "zombieCleanupCount": 0
+    }
+  },
+  "metricsAfterStop": {
+    "liveProcessCount": 0,
+    "idleProcessCount": 0,
+    "activeLeaseCount": 0,
+    "coldStartCount": 1,
+    "warmHitCount": 5,
+    "evictionCount": 0,
+    "zombieCleanupCount": 0
+  },
+  "privateDataRemoved": true,
+  "finishedAt": "2026-12-21T16:14:49.634Z"
+}
