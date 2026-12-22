@@ -39,8 +39,8 @@ async function createClaudeImageFixture(t, hold = false) {
     [
       ...(windows ? [] : ['#!/usr/bin/env node']),
       "const { createHash } = await import('node:crypto');",
-      "const { readFile, realpath, rename, writeFile } = await import('node:fs/promises');",
-      "const { dirname, isAbsolute, relative } = await import('node:path');",
+      "const { readFile, readdir, realpath, rename, writeFile } = await import('node:fs/promises');",
+      "const { basename, dirname, isAbsolute, relative } = await import('node:path');",
       'const args = process.argv.slice(2);',
       'const value = (flag) => args[args.indexOf(flag) + 1];',
       "const dirs = args.flatMap((arg, index) => arg === '--add-dir' ? [args[index + 1]] : []);",
@@ -56,9 +56,11 @@ async function createClaudeImageFixture(t, hold = false) {
       'const imageHint = match[1];',
       'const image = await realpath(imageHint);',
       "if (dirname(image) !== addDir) throw new Error('image is outside the granted directory');",
+      "const granted = (await readdir(addDir)).sort();",
+      "if (granted.length !== 1 || granted[0] !== basename(image)) throw new Error('the granted directory holds more than the copy');",
       "const digest = createHash('sha256').update(await readFile(image)).digest('hex');",
       `const receipt = ${JSON.stringify(receipt)};`,
-      "await writeFile(receipt + '.tmp', JSON.stringify({ image, imageHint, digest, stdin, addDir, identity, pid: process.pid }), { mode: 0o600 });",
+      "await writeFile(receipt + '.tmp', JSON.stringify({ image, imageHint, digest, stdin, addDir, granted, identity, pid: process.pid }), { mode: 0o600 });",
       "await rename(receipt + '.tmp', receipt);",
       "const send = (event) => process.stdout.write(JSON.stringify(event) + '\\n');",
       "send({ type: 'system', subtype: 'init', session_id: value('--session-id') });",
@@ -137,10 +139,16 @@ async function createClaudeImageFixture(t, hold = false) {
   };
 }
 
+/**
+ * The granted directory holds the turn's verified copy alone, inside the launch home this turn owns. The
+ * home itself, with the helper input and the identity file, is not what the CLI is granted.
+ */
 function imageDirectoryIsTurnOwned(launch, scratch) {
-  assert.equal(dirname(launch.addDir), scratch);
-  assert.ok(basename(launch.addDir).startsWith('agent-launch-'));
-  assert.equal(dirname(launch.identity), launch.addDir);
+  const launchHome = dirname(launch.addDir);
+  assert.equal(dirname(launchHome), scratch);
+  assert.ok(basename(launchHome).startsWith('agent-launch-'));
+  assert.equal(launch.addDir, join(launchHome, 'message-images'));
+  assert.equal(dirname(launch.identity), launchHome);
 }
 
 test('official Claude Print confines uploaded image access to its turn-owned copy', async (t) => {
@@ -157,6 +165,7 @@ test('official Claude Print confines uploaded image access to its turn-owned cop
   assert.equal(launch.digest, createHash('sha256').update(png).digest('hex'));
   imageDirectoryIsTurnOwned(launch, scratch);
   assert.notEqual(launch.addDir, await realpath(uploadDir));
+  assert.deepEqual(launch.granted, [basename(launch.image)]);
   assert.equal(launch.stdin, `${prompt}\n\n[Local image path: ${launch.imageHint}]`);
   assert.deepEqual(requests, [{ body: launch.stdin }]);
   await until(

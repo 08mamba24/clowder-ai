@@ -30,14 +30,17 @@ test('official Codex CLI sends an uploaded image as --image and preserves stdin'
     [
       ...(windows ? [] : ['#!/usr/bin/env node']),
       "const { createHash } = await import('node:crypto');",
-      "const { readFile, realpath, writeFile } = await import('node:fs/promises');",
+      "const { readdir, readFile, realpath, writeFile } = await import('node:fs/promises');",
       "const { basename, dirname } = await import('node:path');",
       'const args = process.argv.slice(2);',
       "const paths = args.flatMap((value, index) => value === '--image' ? [args[index + 1]] : []);",
       "if (paths.length !== 1) throw new Error('expected one image');",
       'const image = await realpath(paths[0]);',
-      `if (dirname(dirname(image)) !== ${JSON.stringify(scratch)} ||
-          !basename(dirname(image)).startsWith('agent-launch-')) throw new Error('unexpected image directory');`,
+      'const imageDirectory = dirname(image);',
+      'const launchHome = dirname(imageDirectory);',
+      `if (dirname(launchHome) !== ${JSON.stringify(scratch)} || !basename(launchHome).startsWith('agent-launch-') ||
+          basename(imageDirectory) !== 'message-images' || (await readdir(imageDirectory)).length !== 1)
+        throw new Error('unexpected image directory');`,
       "const digest = createHash('sha256').update(await readFile(image)).digest('hex');",
       "const stdin = Buffer.concat(await Array.fromAsync(process.stdin)).toString('utf8');",
       `await writeFile(${JSON.stringify(receipt)}, JSON.stringify({ image, digest, stdin, tail: args.slice(-2) }), { mode: 0o600 });`,
