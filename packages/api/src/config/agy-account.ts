@@ -40,6 +40,24 @@ function hasUnsafePosixPermissions(mode: number): boolean {
   return process.platform !== 'win32' && (mode & 0o077) !== 0;
 }
 
+/**
+ * A credential entry that is linked, hard-linked outside its own view aliases, or readable by other users.
+ * A missing entry is not unsafe: that name is simply not in use.
+ */
+function agyOAuthEntryUnsafe(home: string, fileName: AgyOAuthFileName): boolean {
+  const path = agyOAuthFilePath(home, fileName);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return false;
+  return (
+    !stat.isFile() ||
+    stat.isSymbolicLink() ||
+    hasUnsafePosixPermissions(stat.mode) ||
+    (stat.nlink !== 1 &&
+      (process.platform !== 'win32' ||
+        !hasOnlyControlledWin32Hardlinks(path, isControlledAgyOAuthAlias(home, fileName))))
+  );
+}
+
 /** Only new account-owned directories. Never import an existing profile or system keychain. */
 export function prepareAgyAccount(projectRoot: string, accountRef: string): NonNullable<AccountConfig['agy']> {
   if (!/^agy-[a-f0-9-]{36}$/.test(accountRef)) throw new Error('agy_account_ref_invalid');
@@ -77,22 +95,19 @@ export function assertAgyCredentialHome(home: string): void {
   if (!areWin32DirectoriesAclPrivate(dirs)) throw new Error('agy_account_directory_unsafe');
 }
 
-/** Observes the official file only; expiry alone does not invalidate a refreshable login. */
+/**
+ * Observes the official credential files only; expiry alone does not invalidate a refreshable login.
+ * The carrier hands the CLI the preferred file alone and refuses the account while any credential present
+ * is unsafe, so the status refuses on the same condition: an account reported ready here can launch.
+ */
 export function inspectAgyLogin(home: string): AgyLoginStatus {
   try {
     assertAgyCredentialHome(home);
     const canonicalHome = canonicalWin32Path(home);
-    const fileName = agyOAuthFileNames(canonicalHome)[0] ?? AGY_OAUTH_FILE;
-    const path = agyOAuthFilePath(canonicalHome, fileName);
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat) return 'not_logged_in';
-    if (!stat.isFile() || stat.isSymbolicLink() || hasUnsafePosixPermissions(stat.mode)) return 'unreadable';
-    if (
-      stat.nlink !== 1 &&
-      (process.platform !== 'win32' ||
-        !hasOnlyControlledWin32Hardlinks(path, isControlledAgyOAuthAlias(canonicalHome, fileName)))
-    )
-      return 'unreadable';
+    const present = agyOAuthFileNames(canonicalHome);
+    if (!present.length) return 'not_logged_in';
+    if (present.some((fileName) => agyOAuthEntryUnsafe(canonicalHome, fileName))) return 'unreadable';
+    const path = agyOAuthFilePath(canonicalHome, present[0] ?? AGY_OAUTH_FILE);
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
       auth_method?: unknown;
       token?: { access_token?: unknown; refresh_token?: unknown; expiry?: unknown };

@@ -97,3 +97,30 @@ test('a linked, shared or world-readable unified entry is refused even beside a 
   chmodSync(writeToken(home, AGY_OAUTH_FILE_UNIFIED, valid), 0o644);
   assert.equal(inspectAgyLogin(home), 'unreadable');
 });
+
+test('an unsafe entry under the other name refuses the account, as the carrier does', (t) => {
+  const { home, outside } = credentialHome(t);
+  const unified = writeToken(home, AGY_OAUTH_FILE_UNIFIED, valid);
+  const legacy = join(home, '.gemini', 'antigravity-cli', AGY_OAUTH_FILE);
+
+  // Only the entry's shape is judged for the other name; its payload is never read.
+  writeToken(home, AGY_OAUTH_FILE, { ...valid, auth_method: 'enterprise' });
+  assert.equal(inspectAgyLogin(home), 'ready');
+  rmSync(legacy);
+
+  symlinkSync(writeToken(outside, AGY_OAUTH_FILE, valid), legacy);
+  assert.equal(inspectAgyLogin(home), 'unreadable');
+  rmSync(legacy);
+
+  linkSync(unified, legacy);
+  assert.equal(inspectAgyLogin(home), 'unreadable');
+  rmSync(legacy);
+
+  if (process.platform !== 'win32') {
+    chmodSync(writeToken(home, AGY_OAUTH_FILE, valid), 0o644);
+    assert.equal(inspectAgyLogin(home), 'unreadable');
+    rmSync(legacy);
+  }
+
+  assert.equal(inspectAgyLogin(home), 'ready');
+});
