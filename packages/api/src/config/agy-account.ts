@@ -12,11 +12,28 @@ import {
   isControlledAgyOAuthAlias,
 } from './win32-fs-security.js';
 
+/**
+ * `agy` 1.5.30 signs in to `antigravity-oauth-token-unified`; a login made by an older CLI keeps the
+ * legacy file. The CLI reads only the name it wrote, so the two are never renamed into each other.
+ */
 export const AGY_OAUTH_FILE = 'antigravity-oauth-token';
+export const AGY_OAUTH_FILE_UNIFIED = `${AGY_OAUTH_FILE}-unified`;
+export const AGY_OAUTH_FILES = [AGY_OAUTH_FILE_UNIFIED, AGY_OAUTH_FILE] as const;
+export type AgyOAuthFileName = (typeof AGY_OAUTH_FILES)[number];
 export type AgyLoginStatus = 'ready' | 'refreshable' | 'not_logged_in' | 'unreadable';
 
+export function agyOAuthFilePath(home: string, fileName: AgyOAuthFileName): string {
+  return join(home, '.gemini', 'antigravity-cli', fileName);
+}
+
+/** Existing credential entries, preferred first. A symlink entry still counts so its checks fail closed. */
+export function agyOAuthFileNames(home: string): AgyOAuthFileName[] {
+  return AGY_OAUTH_FILES.filter((fileName) => lstatSync(agyOAuthFilePath(home, fileName), { throwIfNoEntry: false }));
+}
+
+/** The credential the CLI currently uses: the unified file once it exists, otherwise the legacy one. */
 export function agyOAuthFile(home: string): string {
-  return join(home, '.gemini', 'antigravity-cli', AGY_OAUTH_FILE);
+  return agyOAuthFilePath(home, agyOAuthFileNames(home)[0] ?? AGY_OAUTH_FILE);
 }
 
 function hasUnsafePosixPermissions(mode: number): boolean {
@@ -65,14 +82,15 @@ export function inspectAgyLogin(home: string): AgyLoginStatus {
   try {
     assertAgyCredentialHome(home);
     const canonicalHome = canonicalWin32Path(home);
-    const path = agyOAuthFile(canonicalHome);
+    const fileName = agyOAuthFileNames(canonicalHome)[0] ?? AGY_OAUTH_FILE;
+    const path = agyOAuthFilePath(canonicalHome, fileName);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) return 'not_logged_in';
     if (!stat.isFile() || stat.isSymbolicLink() || hasUnsafePosixPermissions(stat.mode)) return 'unreadable';
     if (
       stat.nlink !== 1 &&
       (process.platform !== 'win32' ||
-        !hasOnlyControlledWin32Hardlinks(path, isControlledAgyOAuthAlias(canonicalHome, AGY_OAUTH_FILE)))
+        !hasOnlyControlledWin32Hardlinks(path, isControlledAgyOAuthAlias(canonicalHome, fileName)))
     )
       return 'unreadable';
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
