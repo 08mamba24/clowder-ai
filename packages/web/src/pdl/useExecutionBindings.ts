@@ -37,11 +37,14 @@ const NATIVE_COMPACTION_FAILURES: Readonly<Record<string, string>> = {
   NATIVE_COMPACTION_CURSOR_CHANGED: '压缩期间读取位置已变化，请刷新后重试。',
   NATIVE_COMPACTION_FAILED: '原生压缩失败',
 };
-// The route gives the native side 120 s. A real session took 28–75 s to compact,
-// so the 30 s default transport deadline gave up first while the server went on
-// and finished a compaction the client had already reported as failed. The
-// same-origin rewrite proxy keeps a request open for 190 s.
-const NATIVE_COMPACTION_TIMEOUT_MS = 150_000;
+// Two server budgets run in sequence. Carrier admission and initialize take up
+// to 30 s (acp-stdio-leases.ts); only then does the native compact start its own
+// 120 s, the route's timeoutMs. A real session took 28–75 s, so the 30 s default
+// transport deadline gave up first while the server went on and finished a
+// compaction the client had already reported as failed. 170 s outwaits the 150 s
+// of server budgets with room for the route's writes and the response, and stays
+// under the 190 s of the same-origin rewrite proxy.
+const NATIVE_COMPACTION_TIMEOUT_MS = 170_000;
 export interface NativeCompactionResult {
   catId: string;
   sessionId: string;

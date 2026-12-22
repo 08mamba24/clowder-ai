@@ -276,13 +276,14 @@ it('native compaction waits past the route native deadline instead of the defaul
   const { result, member } = await compactionWorkbench();
   await waitFor(() => expect(member('mcode-m4').nativeCompact).toBe(true));
   await act(() => result.current.action('stCompress', { k: 'mcode-m4' }));
-  // The route gives the native side 120 s. A real session took 28–75 s, so the
-  // default 30 s gave up first and the server finished a compaction the client
-  // had already reported as failed.
+  // Admission and initialize may take 30 s before the native compact starts its
+  // own 120 s, so the client has to outwait 150 s of server budgets. A real
+  // session took 28–75 s, so the default 30 s gave up first and the server
+  // finished a compaction the client had already reported as failed.
   expect(compactionDeadlines).toHaveLength(1);
-  expect(compactionDeadlines[0]).toBeGreaterThan(120_000);
-  // The same-origin rewrite proxy closes the request after 190 s.
-  expect(compactionDeadlines[0]).toBeLessThanOrEqual(190_000);
+  expect(compactionDeadlines[0]).toBeGreaterThan(150_000);
+  // The same-origin rewrite proxy closes the request at 190 s.
+  expect(compactionDeadlines[0]).toBeLessThan(190_000);
 });
 it('an unconfirmed capability leaves native compaction unavailable and never writes', async () => {
   const posts = compactionApi(
