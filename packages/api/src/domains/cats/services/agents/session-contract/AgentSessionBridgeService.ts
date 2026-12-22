@@ -467,6 +467,9 @@ export class AgentSessionBridgeService implements Service.AgentService {
   }
   private failure(error: unknown): SessionFailure {
     if (error instanceof SessionFailure) return error;
+    // A refused native launch names its own stable cause; its message is already the user-facing text.
+    if (error instanceof HostProviderLaunchRejected && error.reason)
+      return new SessionFailure(error.reason, error.message);
     return new SessionFailure('session_contract_failed', error instanceof Error ? error.message : String(error));
   }
   private async *run(prompt: Contract.PromptSource, options?: InvokeOptions): AsyncIterable<AgentMessage> {

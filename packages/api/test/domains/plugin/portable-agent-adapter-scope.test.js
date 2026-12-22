@@ -71,10 +71,10 @@ test('a carrier that cannot take attachments is refused with its own reason inst
 
   const onlyImage = refusal(role, { nativeLaunch: launch([image]) }, native);
   assert.equal(onlyImage.reason, 'attachments_unsupported');
-  assert.match(onlyImage.message, /不支持图片附件/);
+  assert.match(onlyImage.message, /未获准为当前成员的载体传入图片附件/);
   const imageAndFile = refusal(role, { nativeLaunch: launch([image, file]) }, native);
   assert.equal(imageAndFile.reason, 'attachments_unsupported');
-  assert.match(imageAndFile.message, /不支持图片、文件附件/);
+  assert.match(imageAndFile.message, /未获准为当前成员的载体传入图片、文件附件/);
   const bare = refusal(role, { nativeLaunch: { unsupportedFeatures: true } }, native);
   assert.equal(bare.reason, 'launch_features_unsupported');
   assert.match(bare.message, /启动特性/);
@@ -104,6 +104,28 @@ test('each other launch refusal names one cause and keeps its reviewable wording
   const account = refusal(explicitRole, { executionAccount: { id: 'fixture-account' } }, undefined);
   assert.equal(account.reason, 'account_context_not_admitted');
   assert.match(account.message, /未获准使用成员的账号上下文/);
+});
+
+test('every refusal keeps the wording that existing callers match on', () => {
+  const refused = [
+    refusal('fixture-unbound-member', { nativeLaunch: { unsupportedFeatures: false } }, native),
+    refusal(explicitRole, { nativeLaunch: {} }, undefined),
+    refusal(
+      role,
+      { nativeLaunch: { unsupportedFeatures: true, unsupported: ['attachments'], unsupportedAttachments: ['image'] } },
+      native,
+    ),
+    refusal(role, { nativeLaunch: { unsupportedFeatures: true, unsupported: ['cli_config_args'] } }, native),
+    refusal(role, { nativeLaunch: { unsupportedFeatures: true, unsupported: ['required_tools'] } }, native),
+    refusal(role, { nativeLaunch: { unsupportedFeatures: true, unsupported: ['bounded_watcher'] } }, native),
+    refusal(role, { nativeLaunch: { requiresDedicatedRuntime: true } }, native),
+    refusal(role, { nativeLaunch: {}, toolExecutionPolicy: { mode: 'read_only' } }, native),
+    refusal(explicitRole, { executionAccount: { id: 'fixture-account' } }, undefined),
+  ];
+  // The session-contract and transport suites recognise a refused launch by this wording, not by a code.
+  assert.equal(new Set(refused.map(({ reason }) => reason)).size, 9);
+  for (const error of refused)
+    assert.match(error.message, error.reason === 'member_not_bound' ? /未绑定/ : /未获准/, error.reason);
 });
 
 test('an admitted native launch passes, while an unbound member is named', () => {

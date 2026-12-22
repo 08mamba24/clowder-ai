@@ -47,7 +47,8 @@ export function assertPortableMemberAccess(
       policy.mode === 'plugin_native' &&
       policy.memberSession &&
       context?.scopedMemberLaunch);
-  // Each refusal names its one cause; a merged sentence hid "this carrier cannot take images" among policy faults.
+  // Each refusal names its one cause; a merged sentence hid "this carrier cannot take images" among policy
+  // faults. Every cause keeps the `未获准` wording (the unbound member keeps `未绑定`) that callers match on.
   const launch = context?.nativeLaunch;
   if (launch && !profile?.nativeLaunch)
     reject('native_launch_not_admitted', '此 Agent 插件未获准使用成员的原生启动。');
@@ -59,16 +60,16 @@ export function assertPortableMemberAccess(
         : ['图片', '文件'];
       reject(
         'attachments_unsupported',
-        `当前成员使用的 Agent 载体不支持${kinds.join('、')}附件，请改用文字描述，或换一个支持附件的成员。`,
+        `此 Agent 插件未获准为当前成员的载体传入${kinds.join('、')}附件，请改用文字描述，或换一个支持附件的成员。`,
       );
     }
     if (launch.unsupported?.includes('cli_config_args'))
-      reject('cli_config_args_unsupported', '当前成员配置了 cliConfigArgs 启动参数，此 Agent 插件的原生启动不支持。');
+      reject('cli_config_args_unsupported', '当前成员配置了 cliConfigArgs 启动参数，此 Agent 插件未获准带这些参数启动。');
     if (launch.unsupported?.includes('required_tools'))
-      reject('required_tools_unsupported', '当前会话要求校验的工具超出成员所绑 Agent 插件的校验范围。');
+      reject('required_tools_unsupported', '当前会话要求启动前校验工具，此 Agent 插件未获准校验成员要求的工具。');
     reject(
       'launch_features_unsupported',
-      '当前会话所需的启动特性（监看、记忆整理、实时伴随或插件原生 MCP）不被此 Agent 插件的原生启动支持。',
+      '当前会话所需的启动特性（监看、记忆整理、实时伴随或插件原生 MCP），此 Agent 插件未获准提供。',
     );
   }
   if (launch?.requiresDedicatedRuntime)
