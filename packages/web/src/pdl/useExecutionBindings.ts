@@ -37,6 +37,11 @@ const NATIVE_COMPACTION_FAILURES: Readonly<Record<string, string>> = {
   NATIVE_COMPACTION_CURSOR_CHANGED: '压缩期间读取位置已变化，请刷新后重试。',
   NATIVE_COMPACTION_FAILED: '原生压缩失败',
 };
+// The route gives the native side 120 s. A real session took 28–75 s to compact,
+// so the 30 s default transport deadline gave up first while the server went on
+// and finished a compaction the client had already reported as failed. The
+// same-origin rewrite proxy keeps a request open for 190 s.
+const NATIVE_COMPACTION_TIMEOUT_MS = 150_000;
 export interface NativeCompactionResult {
   catId: string;
   sessionId: string;
@@ -396,9 +401,14 @@ export function useExecutionBindings(
         if (!current?.cliSessionId) throw new Error('没有 CLI 会话 ID，不能压缩');
         let outcome: unknown, contextUsageStatus: unknown;
         try {
-          ({ outcome, contextUsageStatus } = await write<{ outcome?: unknown; contextUsageStatus?: unknown }>(
+          ({ outcome, contextUsageStatus } = await request<{ outcome?: unknown; contextUsageStatus?: unknown }>(
             `/api/threads/${encodeURIComponent(data.threadId)}/sessions/${encodeURIComponent(args.k)}/compact-native`,
-            { sessionId: current.cliSessionId },
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sessionId: current.cliSessionId }),
+            },
+            { mutationTimeoutMs: NATIVE_COMPACTION_TIMEOUT_MS },
           ));
         } catch (error) {
           const code = (error as { code?: unknown }).code;
