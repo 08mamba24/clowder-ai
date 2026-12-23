@@ -193,6 +193,45 @@ test('uses a newer same-package registry release for an opted-in bundle and keep
   assert.deepEqual((await makeProvider(rawCatalog()).snapshot()).entries, [enriched]);
 });
 
+test('keeps a fork-local bundle over an older registry release and yields to the next official one', async () => {
+  const plugin = rawCatalog().plugins[0];
+  const bundled = {
+    catalogId: plugin.pluginId,
+    pluginId: plugin.pluginId,
+    packageName: plugin.versions[0].artifact.packageName,
+    version: '0.2.0-alpha.13.local.1',
+    distribution: 'bundled',
+    archiveUrl: 'builtin://example',
+    packageDigest: digest,
+    presentation: { displayName: plugin.name, publisher: plugin.publisher.name },
+  };
+  const registryWith = (version) => {
+    const catalog = rawCatalog();
+    const release = catalog.plugins[0].versions[0];
+    release.version = version;
+    release.artifact.version = version;
+    return catalog;
+  };
+  const entriesFor = async (catalog) => {
+    const provider = new MachineOfficialPluginCatalog({
+      loadCatalog: async () => catalog,
+      validateCatalog: canonicalValidator,
+      bundledEntries: [bundled],
+      registryUpgradeIds: [bundled.pluginId],
+    });
+    return (await provider.snapshot()).entries;
+  };
+
+  // Upstream still lists the release it published before this local archive was built.
+  assert.deepEqual(await entriesFor(registryWith('0.2.0-alpha.7')), [{ ...bundled, keywords: plugin.keywords }]);
+  // The next official prerelease outranks the local one and takes the plugin back.
+  const handedOver = await entriesFor(registryWith('0.2.0-alpha.14'));
+  assert.equal(handedOver.length, 1);
+  assert.equal(handedOver[0].distribution, 'registry');
+  assert.equal(handedOver[0].version, '0.2.0-alpha.14');
+  assert.equal(handedOver[0].bundled, true);
+});
+
 test('projects official Memory updates for archive validation despite an older bundled manifest', async () => {
   const catalog = rawCatalog();
   const plugin = catalog.plugins[0];
