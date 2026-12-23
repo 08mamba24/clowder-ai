@@ -1,0 +1,52 @@
+{
+  "date": "2026-12-23",
+  "hostBase": "373e9a830353ea4645f3afc0960383de34a969f8",
+  "pluginBase": "4f50f9b918bcf91a119df53c42f8c490d8b7c5db",
+  "pluginLocalHead": "e85c3653d0c48a66fba47d18c0153ae6b19c5308",
+  "archive": {
+    "pluginId": "official.agent-agy",
+    "version": "0.2.0-alpha.13.local.1",
+    "filename": "clowder-ai-agent-agy-0.2.0-alpha.13.local.1.tgz",
+    "size": 101741,
+    "sha256": "a438a5ccd9208b4d942c56f8f55997ba35613763c0b0b6780fcbc85d97d2de04",
+    "sri": "sha512-MfP+ltPqXj4Z4dpeWlli14N0ede3fgsoU6PpA3crTVRUbCLZYBhHZSy+QhSb3zY6v+rg6xn+ohpOIEuv8zF4Dw==",
+    "contentSri": "sha512-dDk73dyAY332/pSH6GiEgRLaUJKChBbcxnKzjZ6MN4Cq1R+M/oKrI2ola8m90ScMTMINIi/EmWSL0Uxp8ZQHtA=="
+  },
+  "toolchain": {
+    "os": "macOS 27.3 arm64",
+    "node": "v24.22.3",
+    "npm": "11.19.1",
+    "pnpm": "9.15.4"
+  },
+  "redGreen": {
+    "previousArchive": "RED: messageImages missing on cli:native-cli-turn, cli:native-cli-read-only",
+    "thisArchive": "GREEN: 4 of 4 startTurn plans declare messageImages"
+  },
+  "build": {
+    "command": "pnpm --filter @cat-cafe/api run build",
+    "exit": 0
+  },
+  "hostTests": {
+    "files": 25,
+    "tests": 148,
+    "pass": 147,
+    "fail": 0,
+    "skipped": 1,
+    "exit": 0,
+    "durationMs": 20627
+  },
+  "pluginTests": {
+    "tests": 182,
+    "pass": 181,
+    "fail": 0,
+    "skipped": 1,
+    "exit": 0
+  },
+  "review": {
+    "reviewer": "砚砚62 (gpt-6.2-sol)",
+    "approvedHead": "05df55c9af25c164573d75813aeee8460a04a599",
+    "independent": "rebuild + byte comparison of the archive; seven receipts; plugin 181/0/1 of 182; Host 101/101 in 14 files",
+    "p3": "deployment note corrected in the notes-only commit after the approved head: the Host promotes a bundled archive over a lower installed instance at startup",
+  },
+  "cleanupTracking": "Tracked as yarn ball 0001797992843965-000180-a6aaae0a (Issues are disabled on this fork)."
+}
