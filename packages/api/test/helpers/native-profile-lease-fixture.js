@@ -13,6 +13,8 @@ const layout = {
   orphanCredentialDirectory: ['.gemini', 'config', 'cat-cafe-credentials'],
 };
 
+export const profileLeaseLayout = layout;
+
 export const acquireProfileTurn = (home, invocationId, coordinate) =>
   acquireNativeProfileTurnAsync(home, layout, invocationId, coordinate);
 

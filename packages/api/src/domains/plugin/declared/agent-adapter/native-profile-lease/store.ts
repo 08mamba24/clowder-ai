@@ -9,6 +9,7 @@ import {
   type UnixProcessSnapshotEntry,
 } from '../../../../../utils/cli-process-ownership.js';
 import { isClowderJobName } from '../../../../../utils/windows-job-native.js';
+import { isAgentLaunchHomeName } from '../launch/agent-launch-home-name.js';
 
 export interface NativeProfileLeaseLayout {
   readonly runDirectory: string;
@@ -133,14 +134,21 @@ function isProfileTurnWindowsJob(job: unknown): job is ProfileTurnWindowsJob {
   );
 }
 
+/**
+ * A run home is exactly what this Host placed under the profile's run directory: `run-…` before
+ * #2347, `agent-launch-…` since. Anything else cannot vouch for the processes it names.
+ */
+function isNativeRunHome(runHome: unknown, home: string, layout: NativeProfileLeaseLayout): boolean {
+  if (typeof runHome !== 'string' || dirname(runHome) !== join(home, layout.runDirectory)) return false;
+  const name = basename(runHome);
+  return /^run-[A-Za-z0-9]+$/.test(name) || isAgentLaunchHomeName(name);
+}
+
 export function parseNativeTurnOwner(raw: string, home: string, layout: NativeProfileLeaseLayout): ProfileTurnOwner {
   const owner = JSON.parse(raw) as ProfileTurnOwner;
   if (!owner.identity?.startedAt || !Number.isSafeInteger(owner.identity.pid) || !owner.dataRoot)
     throw new Error('Native profile lease has invalid ownership evidence');
-  if (
-    owner.runHome &&
-    (dirname(owner.runHome) !== join(home, layout.runDirectory) || !/^run-[A-Za-z0-9]+$/.test(basename(owner.runHome)))
-  )
+  if (owner.runHome !== undefined && !isNativeRunHome(owner.runHome, home, layout))
     throw new Error('Native conversation lease has an invalid run directory');
   if (
     (owner.windowsJob !== undefined && !isProfileTurnWindowsJob(owner.windowsJob)) ||
