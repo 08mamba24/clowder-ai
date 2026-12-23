@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS,
   AGY_OAUTH_FILE,
   AGY_OAUTH_FILE_UNIFIED,
   agyOAuthFile,
   agyOAuthFileNames,
+  hasFreshAgyOAuthToken,
   inspectAgyLogin,
 } from '../../dist/config/agy-account.js';
 
@@ -123,4 +125,39 @@ test('an unsafe entry under the other name refuses the account, as the carrier d
   }
 
   assert.equal(inspectAgyLogin(home), 'ready');
+});
+
+test('hasFreshAgyOAuthToken only skips account lease when a safe token stays valid past the buffer', (t) => {
+  const { home, outside } = credentialHome(t);
+  const now = Date.parse('2026-12-23T14:00:00Z');
+  const tokenAt = (expiryMs) => ({
+    ...valid,
+    token: { ...valid.token, expiry: new Date(expiryMs).toISOString() },
+  });
+
+  // Missing credential fails closed.
+  assert.equal(hasFreshAgyOAuthToken(home, AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS, now), false);
+
+  // Strictly past buffer -> fresh (safe to launch concurrently).
+  writeToken(home, AGY_OAUTH_FILE_UNIFIED, tokenAt(now + AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS + 1));
+  assert.equal(hasFreshAgyOAuthToken(home, AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS, now), true);
+
+  // At or inside buffer, or already expired -> fail closed (keep accountHome lease).
+  writeToken(home, AGY_OAUTH_FILE_UNIFIED, tokenAt(now + AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS));
+  assert.equal(hasFreshAgyOAuthToken(home, AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS, now), false);
+  writeToken(home, AGY_OAUTH_FILE_UNIFIED, tokenAt(now + 60_000));
+  assert.equal(hasFreshAgyOAuthToken(home, AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS, now), false);
+  writeToken(home, AGY_OAUTH_FILE_UNIFIED, tokenAt(now - 1_000));
+  assert.equal(hasFreshAgyOAuthToken(home, AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS, now), false);
+
+  // Unsafe permissions or symlink under either name fail closed even with a far-future expiry.
+  const unified = writeToken(home, AGY_OAUTH_FILE_UNIFIED, tokenAt(now + 60 * 60_000));
+  assert.equal(hasFreshAgyOAuthToken(home, AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS, now), true);
+  if (process.platform !== 'win32') {
+    chmodSync(unified, 0o644);
+    assert.equal(hasFreshAgyOAuthToken(home, AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS, now), false);
+    chmodSync(unified, 0o600);
+  }
+  symlinkSync(writeToken(outside, AGY_OAUTH_FILE, valid), join(home, '.gemini', 'antigravity-cli', AGY_OAUTH_FILE));
+  assert.equal(hasFreshAgyOAuthToken(home, AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS, now), false);
 });

@@ -21,6 +21,8 @@ export const AGY_OAUTH_FILE_UNIFIED = `${AGY_OAUTH_FILE}-unified`;
 export const AGY_OAUTH_FILES = [AGY_OAUTH_FILE_UNIFIED, AGY_OAUTH_FILE] as const;
 export type AgyOAuthFileName = (typeof AGY_OAUTH_FILES)[number];
 export type AgyLoginStatus = 'ready' | 'refreshable' | 'not_logged_in' | 'unreadable';
+/** Safety buffer before OAuth expiry during which shared AGY account launches serialize. */
+export const AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS = 5 * 60_000;
 
 export function agyOAuthFilePath(home: string, fileName: AgyOAuthFileName): string {
   return join(home, '.gemini', 'antigravity-cli', fileName);
@@ -95,18 +97,16 @@ export function assertAgyCredentialHome(home: string): void {
   if (!areWin32DirectoriesAclPrivate(dirs)) throw new Error('agy_account_directory_unsafe');
 }
 
-/**
- * Observes the official credential files only; expiry alone does not invalidate a refreshable login.
- * The carrier hands the CLI the preferred file alone and refuses the account while any credential present
- * is unsafe, so the status refuses on the same condition: an account reported ready here can launch.
- */
-export function inspectAgyLogin(home: string): AgyLoginStatus {
+function readAgyOAuthState(
+  home: string,
+  now = Date.now(),
+): { readonly status: AgyLoginStatus; readonly expiry?: number } {
   try {
     assertAgyCredentialHome(home);
     const canonicalHome = canonicalWin32Path(home);
     const present = agyOAuthFileNames(canonicalHome);
-    if (!present.length) return 'not_logged_in';
-    if (present.some((fileName) => agyOAuthEntryUnsafe(canonicalHome, fileName))) return 'unreadable';
+    if (!present.length) return { status: 'not_logged_in' };
+    if (present.some((fileName) => agyOAuthEntryUnsafe(canonicalHome, fileName))) return { status: 'unreadable' };
     const path = agyOAuthFilePath(canonicalHome, present[0] ?? AGY_OAUTH_FILE);
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
       auth_method?: unknown;
@@ -117,14 +117,39 @@ export function inspectAgyLogin(home: string): AgyLoginStatus {
       typeof parsed.token?.access_token !== 'string' ||
       !parsed.token.access_token
     )
-      return 'unreadable';
+      return { status: 'unreadable' };
     const expiry = typeof parsed.token.expiry === 'string' ? Date.parse(parsed.token.expiry) : Number.NaN;
-    if (!Number.isFinite(expiry)) return 'unreadable';
-    if (expiry > Date.now()) return 'ready';
-    return typeof parsed.token.refresh_token === 'string' && parsed.token.refresh_token
-      ? 'refreshable'
-      : 'not_logged_in';
+    if (!Number.isFinite(expiry)) return { status: 'unreadable' };
+    if (expiry > now) return { status: 'ready', expiry };
+    return {
+      status:
+        typeof parsed.token.refresh_token === 'string' && parsed.token.refresh_token ? 'refreshable' : 'not_logged_in',
+      expiry,
+    };
   } catch {
-    return 'unreadable';
+    return { status: 'unreadable' };
   }
+}
+
+/**
+ * Observes the official credential files only; expiry alone does not invalidate a refreshable login.
+ * The carrier hands the CLI the preferred file alone and refuses the account while any credential present
+ * is unsafe, so the status refuses on the same condition: an account reported ready here can launch.
+ */
+export function inspectAgyLogin(home: string): AgyLoginStatus {
+  return readAgyOAuthState(home).status;
+}
+
+/**
+ * Returns true only when the canonical AGY account directory holds a safe, readable consumer
+ * OAuth token that will not expire within `bufferMs`. Any missing, unsafe, invalid, or
+ * near-expiry credential fails closed (returns false) so callers keep the `accountHome` lease.
+ */
+export function hasFreshAgyOAuthToken(
+  home: string,
+  bufferMs = AGY_ACCOUNT_LEASE_EXPIRY_BUFFER_MS,
+  now = Date.now(),
+): boolean {
+  const { status, expiry } = readAgyOAuthState(home, now);
+  return status === 'ready' && expiry !== undefined && expiry - now > bufferMs;
 }
