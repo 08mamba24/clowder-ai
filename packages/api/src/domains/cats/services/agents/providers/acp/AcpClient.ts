@@ -1036,9 +1036,10 @@ export class AcpClient {
    * the carrier unsafe for single-flight reuse; the pool retires non-multiplexed
    * clients while leaving multiplexed clients available to unrelated sessions.
    *
-   * Only the session layer's own abort passes `cause: 'cancelled'`: that is the one termination
-   * whose session the next carrier may load by id (see `isSessionResumableByLoad`). Watchdog,
-   * budget, timeout and cleanup paths keep the default.
+   * Only the session layer's abort passes `cause: 'cancelled'`, and only when the caller's signal
+   * carries an operator cancel reason: that is the one termination whose session the next carrier
+   * may load by id (see `isSessionResumableByLoad`). Watchdog, budget, timeout, the Host's own
+   * timeouts and stops, and cleanup paths keep the default.
    */
   cancelSession(sessionId: string, onlyActivePrompt = false, cause: AcpCancelCause = 'terminated'): boolean {
     const promptReqId = this.sessionPromptPendingIds.get(sessionId);
