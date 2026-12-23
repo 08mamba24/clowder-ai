@@ -199,7 +199,7 @@ test('keeps a fork-local bundle over an older registry release and yields to the
     catalogId: plugin.pluginId,
     pluginId: plugin.pluginId,
     packageName: plugin.versions[0].artifact.packageName,
-    version: '0.2.0-alpha.13.local.1',
+    version: '0.2.0-alpha.13.local.2',
     distribution: 'bundled',
     archiveUrl: 'builtin://example',
     packageDigest: digest,
