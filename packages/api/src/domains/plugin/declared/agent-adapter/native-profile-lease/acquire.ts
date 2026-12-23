@@ -171,8 +171,8 @@ export async function waitForNativeProfileLease(
   },
 ) {
   const signal = input.signal
-    ? AbortSignal.any([input.signal, AbortSignal.timeout(30_000)])
-    : AbortSignal.timeout(30_000);
+    ? AbortSignal.any([input.signal, AbortSignal.timeout(120_000)])
+    : AbortSignal.timeout(120_000);
   for (;;) {
     signal.throwIfAborted();
     try {

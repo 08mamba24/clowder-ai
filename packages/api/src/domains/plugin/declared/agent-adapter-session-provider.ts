@@ -1158,7 +1158,7 @@ export function createAgentAdapterSessionProvider(
         () => (signal?.aborted ? undefined : nativeExitDiagnostic),
         () => (signal?.aborted ? undefined : nativeExitDetail),
         {
-          nativeBinding: onNativeBound,
+          nativeBinding: async (nativeSessionId) => onNativeBound?.(nativeSessionId),
           ...(options.acceptsNativeTurnEvidence ? { nativeEvidenceCurrent: () => !signal?.aborted } : {}),
           ...(hostAcpCompatibility
             ? {
