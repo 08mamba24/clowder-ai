@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -32,6 +32,7 @@ import {
   isPrivateDirectorySecure,
   launchPlatformAgentAdapterProcess,
 } from './agent-adapter-platform-process.js';
+import { AGENT_LAUNCH_HOME_PREFIX, agentLaunchHomeName } from './agent-launch-home-name.js';
 
 type Source = Pick<PluginRuntimeAdmission['instance'], 'pluginId' | 'packageDigest' | 'lifecycleState'>;
 type PackageRecord = Pick<
@@ -118,8 +119,8 @@ export { refuse as refuseAgentLaunch };
 
 export async function createAgentLaunchHome(base = tmpdir()): Promise<string> {
   const root = await realpath(base);
-  if (process.platform !== 'win32') return mkdtemp(resolve(root, 'agent-launch-'));
-  const home = resolve(root, `agent-launch-${randomUUID()}`);
+  if (process.platform !== 'win32') return mkdtemp(resolve(root, AGENT_LAUNCH_HOME_PREFIX));
+  const home = resolve(root, agentLaunchHomeName());
   createWin32PrivateDirectory(home);
   return home;
 }
