@@ -42,5 +42,11 @@
     "skipped": 1,
     "exit": 0
   },
+  "review": {
+    "reviewer": "砚砚62 (gpt-6.2-sol)",
+    "approvedHead": "05df55c9af25c164573d75813aeee8460a04a599",
+    "independent": "rebuild + byte comparison of the archive; seven receipts; plugin 181/0/1 of 182; Host 101/101 in 14 files",
+    "p3": "deployment note corrected in the notes-only commit after the approved head: the Host promotes a bundled archive over a lower installed instance at startup",
+  },
   "cleanupTracking": "Tracked as yarn ball 0001797992843965-000180-a6aaae0a (Issues are disabled on this fork)."
 }

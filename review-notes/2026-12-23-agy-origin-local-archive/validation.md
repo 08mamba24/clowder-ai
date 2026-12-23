@@ -58,13 +58,25 @@ an image turn to the cli carrier.
 - The registry catalog lists official.agent-agy 0.2.0-alpha.7. The Host keeps a bundle over an older registry release of
   the same package, so this archive is what gets selected.
 - 0.2.0-alpha.13.local.1 sorts above 0.2.0-alpha.13 and below 0.2.0-alpha.14. The first official prerelease above it takes
-  the plugin back through the registry upgrade path; nothing here needs to change for that to happen.
+  the catalog candidate in place of the bundle (nothing in this repository changes for that). The installed instance
+  then moves through the official update path, and that return must be confirmed to carry the fix.
 - Exit trigger and cleanup: once upstream publishes the fix, restage from upstream (the reverse of this commit) and drop
   the local version. Tracked as yarn ball 0001797992843965-000180-a6aaae0a (Issues are disabled on this fork).
 
 ## Not verified here
 - Windows: never run for this fix. The hard-link branch was exercised on macOS only.
-- An installed official.agent-agy instance at 0.2.0-alpha.13: the official installer requires an owner-confirmed release
-  fence and refuses a package whose identity differs from the catalog (PACKAGE_VERSION_MISMATCH). No automatic bundled
-  re-alignment was found in the manager service. The upgrade of an existing install is a deployment-time check.
+- An installed official.agent-agy instance at 0.2.0-alpha.13 is expected to migrate by itself at the first startup after
+  deployment. `isBundledArchivePromotion` (manager/initial-plugin-installation.ts:363, wired from index.ts:4911) replaces an
+  installed instance with the bundled archive when the plugin is in OFFICIAL_BUNDLED_LOCAL_ARCHIVE_MIGRATIONS
+  (official-catalog.ts:139: every bundled definition), the provenance has the same package name and is a local archive or
+  the same catalog entry, and the bundled version is higher. An earlier draft of these notes said no automatic path
+  existed; the reviewer corrected it. The deployment check is to read the installed version, digest and activation state
+  after the restart. Only an instance that does not meet these conditions goes through the explicit update, which needs
+  an owner-confirmed release fence and refuses a package whose identity differs from the catalog.
 - No live launch: the seven members are rebound and exercised after merge and deployment.
+
+## Review
+
+砚砚62 (gpt-6.2-sol) approved 05df55c9af25c164573d75813aeee8460a04a599 on 2026-12-23: independent rebuild and byte
+comparison of the archive, the seven receipts, plugin 182 tests (181 pass, 0 fail, 1 skipped) and Host 14 files 101/101.
+One P3, the deployment note above, is corrected by the notes-only commit that follows 05df55c9af; no code changed.
