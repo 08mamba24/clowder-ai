@@ -12,15 +12,50 @@ import {
   isControlledAgyOAuthAlias,
 } from './win32-fs-security.js';
 
+/**
+ * `agy` 1.5.30 signs in to `antigravity-oauth-token-unified`; a login made by an older CLI keeps the
+ * legacy file. The CLI reads only the name it wrote, so the two are never renamed into each other.
+ */
 export const AGY_OAUTH_FILE = 'antigravity-oauth-token';
+export const AGY_OAUTH_FILE_UNIFIED = `${AGY_OAUTH_FILE}-unified`;
+export const AGY_OAUTH_FILES = [AGY_OAUTH_FILE_UNIFIED, AGY_OAUTH_FILE] as const;
+export type AgyOAuthFileName = (typeof AGY_OAUTH_FILES)[number];
 export type AgyLoginStatus = 'ready' | 'refreshable' | 'not_logged_in' | 'unreadable';
 
+export function agyOAuthFilePath(home: string, fileName: AgyOAuthFileName): string {
+  return join(home, '.gemini', 'antigravity-cli', fileName);
+}
+
+/** Existing credential entries, preferred first. A symlink entry still counts so its checks fail closed. */
+export function agyOAuthFileNames(home: string): AgyOAuthFileName[] {
+  return AGY_OAUTH_FILES.filter((fileName) => lstatSync(agyOAuthFilePath(home, fileName), { throwIfNoEntry: false }));
+}
+
+/** The credential the CLI currently uses: the unified file once it exists, otherwise the legacy one. */
 export function agyOAuthFile(home: string): string {
-  return join(home, '.gemini', 'antigravity-cli', AGY_OAUTH_FILE);
+  return agyOAuthFilePath(home, agyOAuthFileNames(home)[0] ?? AGY_OAUTH_FILE);
 }
 
 function hasUnsafePosixPermissions(mode: number): boolean {
   return process.platform !== 'win32' && (mode & 0o077) !== 0;
+}
+
+/**
+ * A credential entry that is linked, hard-linked outside its own view aliases, or readable by other users.
+ * A missing entry is not unsafe: that name is simply not in use.
+ */
+function agyOAuthEntryUnsafe(home: string, fileName: AgyOAuthFileName): boolean {
+  const path = agyOAuthFilePath(home, fileName);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return false;
+  return (
+    !stat.isFile() ||
+    stat.isSymbolicLink() ||
+    hasUnsafePosixPermissions(stat.mode) ||
+    (stat.nlink !== 1 &&
+      (process.platform !== 'win32' ||
+        !hasOnlyControlledWin32Hardlinks(path, isControlledAgyOAuthAlias(home, fileName))))
+  );
 }
 
 /** Only new account-owned directories. Never import an existing profile or system keychain. */
@@ -60,21 +95,19 @@ export function assertAgyCredentialHome(home: string): void {
   if (!areWin32DirectoriesAclPrivate(dirs)) throw new Error('agy_account_directory_unsafe');
 }
 
-/** Observes the official file only; expiry alone does not invalidate a refreshable login. */
+/**
+ * Observes the official credential files only; expiry alone does not invalidate a refreshable login.
+ * The carrier hands the CLI the preferred file alone and refuses the account while any credential present
+ * is unsafe, so the status refuses on the same condition: an account reported ready here can launch.
+ */
 export function inspectAgyLogin(home: string): AgyLoginStatus {
   try {
     assertAgyCredentialHome(home);
     const canonicalHome = canonicalWin32Path(home);
-    const path = agyOAuthFile(canonicalHome);
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat) return 'not_logged_in';
-    if (!stat.isFile() || stat.isSymbolicLink() || hasUnsafePosixPermissions(stat.mode)) return 'unreadable';
-    if (
-      stat.nlink !== 1 &&
-      (process.platform !== 'win32' ||
-        !hasOnlyControlledWin32Hardlinks(path, isControlledAgyOAuthAlias(canonicalHome, AGY_OAUTH_FILE)))
-    )
-      return 'unreadable';
+    const present = agyOAuthFileNames(canonicalHome);
+    if (!present.length) return 'not_logged_in';
+    if (present.some((fileName) => agyOAuthEntryUnsafe(canonicalHome, fileName))) return 'unreadable';
+    const path = agyOAuthFilePath(canonicalHome, present[0] ?? AGY_OAUTH_FILE);
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
       auth_method?: unknown;
       token?: { access_token?: unknown; refresh_token?: unknown; expiry?: unknown };

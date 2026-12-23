@@ -814,7 +814,7 @@ test('a registered shipped plan admits ordinary native inputs and still rejects 
       },
       signal,
     ),
-    /原生启动/,
+    /cliConfigArgs 启动参数/,
   );
   await assert.rejects(
     provider.openSession(
@@ -1107,8 +1107,8 @@ test(
       join(packageRoot, 'agent.mjs'),
       [
         'import { createHash } from "node:crypto";',
-        'import { readFileSync } from "node:fs";',
-        'import { join } from "node:path";',
+        'import { readdirSync, readFileSync } from "node:fs";',
+        'import { dirname, join } from "node:path";',
         'const launch = JSON.parse(readFileSync(process.env.AGENT_ADAPTER_INPUT_FILE, "utf8"));',
         'process.stdin.once("data", input => {',
         '  const hash = createHash("sha256").update(process.argv[3]).digest("hex").slice(0, 16);',
@@ -1124,7 +1124,11 @@ test(
         '    && launch.command === process.execPath && launch.args.length === 0 && launch.role === "member"',
         '    && Object.keys(launch.mcpConfiguration.mcpServers).length === 0',
         '    && launch.workspaceInstructions === "bound workspace instructions"',
-        '    && launch.messageImagePaths[0] === join(launch.runHome, "0.png")',
+        // A consumer may admit the copies\' directory to its native reader: the directory holds the
+        // copies alone, and the run home\'s private launch material stays outside it.
+        '    && launch.messageImagePaths[0] === join(launch.runHome, "message-images", "0.png")',
+        '    && readdirSync(dirname(launch.messageImagePaths[0])).length === 1',
+        '    && readdirSync(launch.runHome).includes("input.json") && !readdirSync(launch.runHome).includes("0.png")',
         '    && readFileSync(launch.messageImagePaths[0]).toString("base64") === ' + JSON.stringify(png),
         '    && !JSON.stringify(launch).includes("fixture-callback-only")',
         '    && JSON.parse(readFileSync(launch.credentialFile, "utf8")).callbackToken === "fixture-callback-only";',

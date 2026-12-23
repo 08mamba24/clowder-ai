@@ -125,8 +125,31 @@ export class SessionFailure extends Error {
   }
 }
 
+/** Why the Host refused a native launch. The message is user-facing text; this is the stable handle. */
+export type HostProviderLaunchRejectedReason =
+  | 'member_not_bound'
+  | 'native_launch_not_admitted'
+  | 'attachments_unsupported'
+  | 'cli_config_args_unsupported'
+  | 'required_tools_unsupported'
+  | 'launch_features_unsupported'
+  | 'dedicated_runtime_unsupported'
+  | 'tool_policy_not_admitted'
+  | 'account_context_not_admitted';
+
 /** Host proof that the exact turn can no longer launch its native provider. */
-export class HostProviderLaunchRejected extends Error {}
+export class HostProviderLaunchRejected extends Error {
+  readonly reason?: HostProviderLaunchRejectedReason;
+
+  constructor(
+    message: string,
+    options?: { cause?: unknown; reason?: HostProviderLaunchRejectedReason },
+  ) {
+    // Only a caller-supplied `cause` reaches Error, so cause-less rejections keep their exact shape.
+    super(message, options && 'cause' in options ? { cause: options.cause } : undefined);
+    this.reason = options?.reason;
+  }
+}
 
 export type StartTurnResult =
   | { ok: true; turn: TurnRef; events: AsyncIterable<AgentSessionEvent>; initialInputRead?: Promise<number> }

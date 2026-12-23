@@ -90,6 +90,18 @@ function readAgentRoleSetting(role: unknown, field: string): unknown {
   }, role);
 }
 
+/**
+ * The directory for one turn's Host-verified image copies. A consumer may admit the copies' directory
+ * to its native file reader, so it holds these copies alone, never the private launch material that
+ * shares the run home.
+ */
+async function createMessageImageDirectory(runHome: string): Promise<string> {
+  const directory = join(runHome, 'message-images');
+  if (process.platform === 'win32') createWin32PrivateDirectory(directory);
+  else await mkdir(directory, { mode: 0o700 });
+  return requirePrivateLaunchDirectory(directory, 'Agent launch image directory is unsafe');
+}
+
 export function createAgentLaunchTransport({
   activation,
   packageDigest,
@@ -774,7 +786,7 @@ export function createAgentLaunchTransport({
             const messageImagePaths =
               messageImages && imageInput?.images.length
                 ? await writeVerifiedMessageImages(
-                    runHome,
+                    await createMessageImageDirectory(runHome),
                     await readVerifiedMessageImages(
                       imageInput.images,
                       processSignal,

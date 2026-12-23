@@ -4,6 +4,17 @@ import type { OpenSessionInput } from '../../../../cats/services/agents/session-
 
 type HostOptions = NonNullable<OpenSessionInput['hostOptions']>;
 
+/** Host features the admitted carrier plan of this exact turn does not accept. */
+export type NativeLaunchUnsupportedFeature =
+  | 'scoped_member_mcp'
+  | 'memory_curation'
+  | 'bounded_watcher'
+  | 'panel_watcher'
+  | 'live_companion'
+  | 'required_tools'
+  | 'cli_config_args'
+  | 'attachments';
+
 export function projectNativeLaunch(
   catId: string,
   options: HostOptions | undefined,
@@ -38,16 +49,25 @@ export function projectNativeLaunch(
           callbackEnv: options.callbackEnv,
         } as const)
       : undefined;
-  const unsupportedFeatures = Boolean(
-    (options.pluginNativeLaunch && !acceptsScopedMemberMcp) ||
-      (memoryCuration && (mode !== 'read_only' || options.runtimeInteractionPort || legacy.hasFrozenMcp)) ||
-      (options.boundedWatcher && mode !== 'watcher') ||
-      (options.panelWatcher && mode !== 'watcher_panel') ||
-      (live && Boolean(watcher || memoryCuration || mode || legacy.hasFrozenMcp)) ||
-      (!adapterChecksRequiredTools && options.requiredTools?.length) ||
-      (!ignoresNativeCliConfig && options.cliConfigArgs?.length) ||
-      options.contentBlocks?.some((block) => block.type !== 'text' && !(acceptsNativeImages && block.type === 'image')),
-  );
+  // Message block types the carrier cannot take natively; images count only once the plan declares them.
+  const unsupportedAttachments = [
+    ...new Set(
+      (options.contentBlocks ?? [])
+        .filter((block) => block.type !== 'text' && !(acceptsNativeImages && block.type === 'image'))
+        .map((block) => block.type),
+    ),
+  ];
+  const unsupported = [
+    options.pluginNativeLaunch && !acceptsScopedMemberMcp && 'scoped_member_mcp',
+    memoryCuration && (mode !== 'read_only' || options.runtimeInteractionPort || legacy.hasFrozenMcp) && 'memory_curation',
+    options.boundedWatcher && mode !== 'watcher' && 'bounded_watcher',
+    options.panelWatcher && mode !== 'watcher_panel' && 'panel_watcher',
+    live && Boolean(watcher || memoryCuration || mode || legacy.hasFrozenMcp) && 'live_companion',
+    !adapterChecksRequiredTools && options.requiredTools?.length && 'required_tools',
+    !ignoresNativeCliConfig && options.cliConfigArgs?.length && 'cli_config_args',
+    unsupportedAttachments.length > 0 && 'attachments',
+  ].filter((feature): feature is NativeLaunchUnsupportedFeature => typeof feature === 'string');
+  const unsupportedFeatures = unsupported.length > 0;
   if (
     !unsupportedFeatures &&
     !watcher &&
@@ -86,5 +106,7 @@ export function projectNativeLaunch(
       ? { assertSessionBindingCurrent: options.assertSessionBindingCurrent }
       : {}),
     unsupportedFeatures,
+    ...(unsupported.length ? { unsupported } : {}),
+    ...(unsupportedAttachments.length ? { unsupportedAttachments } : {}),
   };
 }
