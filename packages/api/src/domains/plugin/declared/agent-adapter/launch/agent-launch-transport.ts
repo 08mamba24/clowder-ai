@@ -14,6 +14,7 @@ import type {
 } from '@clowder-ai/agent-contract';
 import { resolveByAccountRef } from '../../../../../config/account-resolver.js';
 import { resolveAcpBootstrap, verifyAcpBootstrap } from '../../../../../config/acp-bootstrap/acp-bootstrap-context.js';
+import { hasFreshAgyOAuthToken } from '../../../../../config/agy-account.js';
 import {
   currentAcpMcpServers,
   materializeSessionMcpServers,
@@ -1051,12 +1052,19 @@ export function createAgentLaunchTransport({
                 systemPrompt: context.nativeSettings?.systemPrompt,
               }),
             };
+            // When an AGY file account holds a fresh consumer token (outside the expiry buffer),
+            // startup only reads the shared token file; skip the cross-member accountHome queue
+            // so sibling cats start concurrently. Any missing/unsafe/near-expiry state fails closed.
+            const serializedAccountHome =
+              directory && !(context.action === 'startTurn' && hasFreshAgyOAuthToken(directory))
+                ? directory
+                : undefined;
             const lease =
               profileLease && runDirectory
                 ? await acquireNativeProcessLease({
                     home: profileHome,
                     runHome,
-                    accountHome: directory,
+                    accountHome: serializedAccountHome,
                     conversationId:
                       profileLease.scope !== 'profile' && context.action === 'startTurn'
                         ? context.nativeSessionId
