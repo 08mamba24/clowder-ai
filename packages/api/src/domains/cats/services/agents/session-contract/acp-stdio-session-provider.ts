@@ -155,7 +155,7 @@ export function createAcpStdioSessionProvider({
     const abort = () => {
       if (!cancelRequested && inPrompt && nativeId && client && !client.hasPromptFinalResponse(nativeId)) {
         cancelRequested = true;
-        client.cancelSession(nativeId);
+        client.cancelSession(nativeId, false, 'cancelled');
       }
     };
     active.addEventListener('abort', abort, { once: true });
