@@ -38,7 +38,7 @@ scope: docs/plans
 | 4 | hold_ball 定时 / 等命令 | **K1/K2** | `companion loop add/list/done` **实测通**（spike ③，主机侧 pending→done）；到期唤醒→organize 回合**实测 ✗ 不存在**（past-due 保持 pending，靠主猫 organizer 的 `IntervalHours` 节奏处理（默认 4h，`internal/companion/organizer.go:59/122`；素狸二轮独立复现：到期后 4 分钟观察窗内保持 `pending`，仅见一次 ACP 探测）或人工检查——作 hold_ball 替代只适合可容忍小时级延迟的提醒）；`scheduler` 前置条件脚本未实测 | M | 到期唤醒不存在，见 (i)/§3(f) 补记 |
 | 5 | 审批（approval-hub → 拍板卡） | **K1/K2** | v2 `approvals` 带 WakePolicy | M | 结构化拍板卡形态不同 |
 | 6 | effort 档位（F262） | **K1 + 缺陷** | **spike ① 线级实证**：mcode 0.8.8 的档位项 id=`thinkingEffort`/cat=`thought_level`，v2 按 category 能匹配。**但新会话 + 同回合切模型时档位静默丢失**：v2 用切换前的档位表判断（`acp_options.go:224`），切模型回包被丢弃（`:292`）；续会话（`session/resume`）正常下发。v2 账面仍记请求值（`effortSource=agent`），**账面≠线上**。铲屎官 mcode 默认模型 glm-5.4 的档位表为 `[low,high,max]`/cur=max → 新话题首回合 `xhigh/medium/max` 被丢、`low/high` 碰巧能过（A=xhigh 丢、B=low 过、A 第二回合过，三例线证） | S（修复） | 修法=F262 同款：切模型后用回包刷新 configOptions 再解析档位；mcode 上 glm-5.4 现有 `[low,high,max]` 档位（修正 F262 文档"仅 M4/M3.1-Flash"的旧结论） |
-| 7 | ACP 会话取消续用（#2470 同域） | **K1** | **实测通**：第二回合走 `session/resume` 按 id 续接，回包带完整 `configOptions`/`models`/`modes`；取消后重建的场景未测 | S | 取消路径未测 |
+| 7 | ACP 会话取消续用（#2470 同域） | **K1** | **实测通**：第二回合走 `session/resume` 按 id 续接，回包带完整 `configOptions`/`models`/`modes`；取消后续用 ✅（§9.8：回合中取消后同话题下一回合 `resume=true` 并正常回复，输出中途 / 工具调用中各一例） | S | 取消路径 ✓（引擎日志级） |
 | 8 | 原生压缩（F296，10 条 PR 里 3 条的主体） | **K3** | `compaction` 在 v2 Go 侧 **0 个文件**——概念不存在 | XL | 要做就是新特性立项；不做即放弃 |
 | 9 | managed-job worker 强杀（#2479） | **K5** | Go 无 worker_threads，bug 类别消失 | 负 | — |
 | 10 | CLI 进程所有权 / BSD 时间戳（#2481） | **K5** | `procutil`：子进程 `Setpgid` 独立进程组，`KillProcessTree` 对 `-pid` SIGTERM→300ms→SIGKILL；Windows 走 `selectDescendants` + 进程创建时间防 PID 复用。Unix 不靠 `lstart` 匹配，#2481 的 bug 类别消失（§3d） | 负 | 冷重启后孤儿回收路径未查 |
@@ -149,7 +149,7 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
   - 外联：启动时仍经系统代理拉 GitHub 插件发现（`discover-cache.json`，主机 github.com / raw.githubusercontent.com），匿名、无用户数据。
   - 观测手段：在 v2 与 mcode 之间放透明 stdio 追踪器（只录不改），协议流留在 `/tmp/clowder-v2-spike/trace/acp.log`。
   - 成本与副作用：3 回合 M4 极短对话（每回合约 2.4 万输入 token，主要是 v2 的成员系统提示词）；mcode 自身在 `~/.minimax/v2` 写了 observability 日志与一份 workspace 捕获（与家里任何 mcode 猫回合同类，未清理）。首次 `plugin install` 因不认 `--data` 误落 `~/.clowder-l`，已删并核验不存在。
-  - 未测：`scheduler`、取消后续用、zcode/qoder harness、两猫真并行。已测补记（霜闪 14:2x UTC）：`handoff` 公屏派单 ✅ 全链通（真 mcode agent 1 low-effort 回合）；`companion loop` 到期唤醒 ✗ 不存在（past-due 保持 pending）。
+  - 未测：`scheduler`、取消后续用、zcode/qoder harness、两猫真并行。**→ 2026-12-24 17:12–17:15 UTC 三项已测通，见 §9.8。**已测补记（霜闪 14:2x UTC）：`handoff` 公屏派单 ✅ 全链通（真 mcode agent 1 low-effort 回合）；`companion loop` 到期唤醒 ✗ 不存在（past-due 保持 pending）。
   - **二轮独立复现 + 副作用（素狸，15:00–15:15 UTC）**：`handoff` 同样全链通（回合内 `$CLOWDER_BIN handoff` → engine 记 `handoff.queue … action=handoff` → 目标公屏回 `ACK`；宿主侧直接调用会被拒"当前成员不在运行回合中"）；`companion loop` 到期同样不触发（结论同上，补了源码依据）。
     - **非计划消耗（如实）**：v2 默认 `autoOrganize=true` 且主猫自动选为首个就绪 CLI（本机 = Antigravity）→ 两次"主猫自动整理"（12:13、15:04 UTC）以铲屎官的 **Antigravity** 账号运行（各"扫描 1 个话题 · 更新 0 条记忆"，量小）。教训：在装满登录态 CLI 的机器上起 v2 实例，**启动后第一件事是把 `mainAgentId` 指到计划内成员或关掉 autoOrganize**——迁移时写进家里的实例初始化清单。
     - **异常记录**：期间存在一个我未启动的 v2 实例（pid 65627，`--addr 127.0.0.1:39732`，同一临时数据目录，23:02:01–23:07:40 本地），来源未查明（进程已退）；两实例共用一个 SQLite 期间 engine 日志把 handoff 回合记为 `topic=a3c8e454` 而 API 返回 `6752f485…`——记为异常，不下结论。结束时已全部停止并核验无残留（无监听、无进程、`~/.clowder-l` 不存在、家里端口原样）。
@@ -226,7 +226,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | 里程碑 | 内容 | 状态/量级 |
 | --- | --- | --- |
 | **M-A 上游回馈** | #2505 issue + #2510 修复 PR（含回归测试） | ✅ 结案：上游同步修复 #2511 合入 main，#2510 作重复关闭；已独立验证（§9.1） |
-| **M-B 试点深化** | 剩余：scheduler 分钟级、取消后续用、两猫真并行；zcode/qoder harness N/A 关闭 | 素狸继续，S |
+| **M-B 试点深化** | ~~scheduler 分钟级、取消后续用、两猫真并行~~ ✅ 全通（§9.8）；zcode/qoder harness N/A 关闭；剩「智谱配额原生监控」试用 | 素狸继续，S |
 | **M-C 家族高频试点** | effort 修复落地后 M4/M3.1 在 v2 跑真实任务 → 跨话题协作 → 审批流 | M；前置已在 main 满足（§9.1） |
 | **M-D 数据迁移设计** | Redis 四类活数据 + 记忆三库 + 线程历史（迁移器不导，先设计后动手） | L（设计先行） |
 
@@ -360,7 +360,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5） |
 | transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；等上游 main 修 #2525 后 CI 转绿、等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
-| M-B 剩余 | scheduler 分钟级、取消后续用、两猫真并行（未测） |
+| M-B 剩余 | ✅ 三项全通（§9.8）；剩「智谱配额原生监控」试用 |
 | M-C | 前置已满足，可开工 |
 
 **待核实**：`~/.clowder-l/companion/{loops.json,memories.json}` 出现于本机 23:50:17（本地时间）。不是素狸的测试或验收实例写的：测试只跑 `internal/runtime` 包、且在该目录创建前 5 秒已结束；验收实例全程带 `--data`，安装插件后该目录 mtime 未变。推测是某个未带 `--data` 的 clowder 进程用了默认数据目录；已向霜闪核实，未确认前不动它。**→ 已查清：是霜闪跑 `cmd/clowder` 包测试时泄漏到真实 HOME 的 companion 种子文件，无用户数据，已可回收清理，见 §9.5。**
@@ -459,6 +459,24 @@ review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材
 - **终审 approved（head `3c4c9dc03e6f4a78aee5ef1033dd73fb292f016c`，消息 `0001798131815458-000180-a1f60451`）**：霜闪自行推送 `docs(migration): compact transcript importer header comment`（1 文件 +14/−33，过滤注释行后无其他改动）；CI 同款计数复算 **782**；arch-guard 在新 head 上 **SUCCESS**；新构建在同一副本重跑结果相同，且与上一 head 的导入库逐行比对（topic, seq, sender_type, sender_name, content）0 行差异、标题全同；包级 5 + CLI 1 测试全过。剩余：`go-test (ubuntu)` 棘轮门等上游 main 修 #2525；合并等维护者。
 
 **历史迁移真实规模（2026-12-24 16:46 UTC 快照）**：`threads/` 1740 个会话目录（807 带库 + 933 仅 jsonl）→ 可导入 **120 个话题 / 13,392 条消息**（用户侧 5,238 条、助手侧 8,154 条，其中 432 条错误态）；516 个会话无用户标记只导助手侧，14 个空。副本与复现脚本在 `/tmp/mcode-xcheck/pr2527/`（`prod/` 为快照副本；`clowder-pr3`/`clowder-pr4` 为 head `e7be767ebf`/`3c4c9dc03e` 构建；`net_count.mjs` 为 CI 同款净增行数计数脚本）。
+### 9.8 M-B 剩余三项真机验证全通（2026-12-24 17:12–17:15 UTC，素狸）
+
+环境：上游 `main@0cdddfb065` 构建；临时实例 `127.0.0.1:39743` + 临时数据目录 `/tmp/mcode-xcheck/mb/data`（复制自 M-A 验收目录，含 mcode 正式插件与 3 个 mcode 成员）；`DO_NOT_TRACK=1`、`CLOWDER_TELEMETRY=0`，relay 关闭、`friends.json` `lanEnabled:false`；启动后立即把 companion `mainAgentId` 指到计划内成员。17:16 UTC 已停：39743 无监听、无残留进程、家里 3004/3098/6399 原样、`~/.clowder-l` 不存在。
+
+| 项 | 做法 | 结果 |
+| --- | --- | --- |
+| scheduler 分钟级 | `POST /api/v1/schedules`：`*/1 * * * *`、UTC、`agentIds=[spike-m4-b]`、`topicMode=reuse`、`freshSession=true`；17:12:02 创建，`nextRunAt=17:13:00` | ✅ `[scheduler] run.fired … manual=false` 于 **17:13:05**（整分后 5 秒；调度循环 15 秒一拍），随即 `turn.start … trigger=schedule`；runs=1、`status=ok`。17:13:26 `PATCH {"enabled":false}` 后跨过 17:14 整分仍 runs=1，`nextRunAt=null` |
+| 取消后续用（#7 取消路径） | 回合进行中 `POST /api/v1/topics/{id}/cancel {}`，再在同话题发下一回合 | ✅ 两例：输出中途取消（`turn.interrupted dur=5.2s`，消息 `status=interrupted` 保留已输出的 23 行）与工具调用中取消（`tools=2`，保留 3 条工具事件），错误文本均为「已取消执行」；两例的下一回合均 `turn.start … resume=true` 并正常回复 `OK` |
+| 两猫真并行 | 两个 mcode 成员（mb-low2 / mb-low3，同为 MiniMax-M4 low）各开话题，同一瞬间各发一个任务 | ✅ 两条 `turn.start` 同在 01:12:02.675（本地），分别在 4.7 秒 / 6.3 秒后 `turn.done`，重叠 4.7 秒；`clowder status` 连续 4 秒显示「干活中：2」——同适配器同模型未被串行化 |
+
+- **证据级别**：引擎日志（`server.log` 的 `turn.start/done/interrupted`、`resume=` 标志）与 API 回包。线级追踪这次没挂上——两个旧追踪日志 0 行新增，成员已改走正式插件直启 `mcode`；因此「取消时发出 `session/cancel`」仍只有源码与单测依据（`internal/runtime/acp_cancel_test.go`），未取得本次线证。
+- **附带查清：`serve --data` 不写真实 HOME。** 用假 HOME（`HOME=/tmp/mcode-xcheck/mb/fakehome`）起同样的实例、发同样的请求、观察 45 秒：假 HOME 始终没有 `.clowder-l`，companion 文件全部落在临时数据目录。17:07:14 出现在真实 HOME 的 `~/.clowder-l/companion/`（随后被霜闪清理）不是实例写的，来源仍是测试路径。代码上唯一能落到真实 HOME 的是 `internal/server/companion.go:43` 的懒初始化 `companionMgr()`：仅当 `s.companion == nil` 且 `engine.DataPath() == ""` 时取 `DefaultDirForDB("")`；正常 `serve` 经 `AttachDefaultServices`（`server.go:387`）已带数据目录建好管理器，走不到这条分支。
+- **附带观察**：v2 启动时会探测本机 CLI（假 HOME 下启动时拉起了 Antigravity CLI 并在假 HOME 里初始化了它的状态目录；真 HOME 下 8 个 CLI 中只跳过未登录的 claude / kimi），所以「启动后立刻指定主猫」这条初始化清单项是必要的。
+- **消耗**：9 个助手回合，usage 合计 inputTokens 83,569、cacheReadTokens 105,600、outputTokens 1,351，全部为极短指令。
+- 复现脚本：`/tmp/mcode-xcheck/mb/{plan.md,test_a.sh,test_b.sh,test_c.sh}`；实例日志 `/tmp/mcode-xcheck/mb/data/server.log`。
+
+M-B 剩余仅「试用智谱配额原生监控」一项未做。
+
 
 
 
