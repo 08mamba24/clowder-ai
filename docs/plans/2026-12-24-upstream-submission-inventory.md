@@ -14,7 +14,7 @@ scope: docs/plans
 ## 0. 结论摘要
 
 - fork 相对上游的差异是 **411 个提交 / 894 个文件**，但**真正可上游的是少数**：绝大多数是「家族自建 provider」「家族内部流程」「家族文档产物」，上游没有对应宿主，提上去等于要求上游接纳整套家族架构。
-- 本轮已提 **3 个 PR + 3 个 issue**：`#2470`（ACP 取消恢复，issue `#2469`）、`#2472`（thread effort 覆盖，issue `#2471`）、`#2474`（mcode 原生压缩 provider，issue `#2473`）。
+- 本轮已提 **4 个 PR + 5 个 issue**：`#2470`（ACP 取消恢复，issue `#2469`）、`#2472`（thread effort 覆盖，issue `#2471`）、`#2474`（mcode 原生压缩 provider，issue `#2473`）、`#2476`（codex 6.1/6.2 档位，issue `#2475`）；另有只提 issue 的 `#2477`（codex MCP 配置表）。
 - **mcode（MiniMax Code）接入**共拆 4 个 PR：M1 已提（`#2474`），M2/M3/M4 排在其后，详见 §3.1。
 - 有 1 条 bug（codex MCP 配置表）**只能提 issue、不能提 PR**：修复代码在 fork 自建的捆绑归档 tgz 里，上游需要自己重建归档。
 - 上游历史上对家里 PR 的接受信号很清晰：**通用基础设施修复被合并，成员/provider 专属改动被关闭**。这是下面所有取舍的基准。
@@ -68,7 +68,7 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | bug | fix(acp): resume a cancelled session by id instead of rebuilding it | `bf09191564` | 上游 `/compact-native` 与 ACP 租约无「显式取消」原因载体；打断后每轮新建会话 | **cherry-pick 零冲突**；7 文件 +342/-7 | `#2469` | `#2470` | ✅ 已提 |
 | 2 | bug | fix(api): scope thread effort controls to local execution | `9ca54583f37` | 上游 `buildEffortRow` 只看 clientId+模型，云端成员被投影出无效控件 | 源码干净落地；测试按上游目录结构重写（+46） | `#2471` | `#2472` | ✅ 已提 |
-| 3 | bug | fix(codex): recognize GPT-6.1/6.2 Ultra and Fast capabilities | `05890bef48` + `ffac5ffe3f` | 上游 `supportsCodexFastModel` 只认 `^gpt-5\.(4|5|6)`；`OPENAI_MAX_ULTRA_MODELS` 缺 6.1/6.2 | 手工改常量（上游 `codex-speed.ts` 已重构为正则版）；冲突 2 文件 | — | — | 待做（价值高：当前 6.1/6.2 Codex 用户无法选 Ultra/Fast） |
+| 3 | bug | fix(codex): recognize GPT-6.1/6.2 Ultra and Fast capabilities | `05890bef48` + `ffac5ffe3f` | 上游 `supportsCodexFastModel` 只认 `^gpt-5\.(4\|5\|6)`；`OPENAI_MAX_ULTRA_MODELS` 缺 6.1/6.2 | 手工改快照常量 + 移植用例（4 文件 +82/-1） | `#2475` | `#2476` | ✅ 已提（基线 17 失败 → 57/57 全绿） |
 | 4 | bug | fix(runtime): recognize known legacy BSD process timestamps | `c96a6bcd3a` | 上游 `sameUnixProcess` 只有逐字节比对，无 `sameChineseBsdProcessStart` | 源码干净，测试文件 1 处冲突 | — | — | 待做（每个非 C locale 的 macOS 用户都会踩） |
 | 5 | bug | fix(managed-job): let reconciliation workers release native resources | `bdffcfc266` | 上游仍在 `message` 回调里 `void worker.terminate()`，SQLite worker 拆卸期崩溃 | **cherry-pick 零冲突**（1 文件 3 行） | — | — | 待做（需补一条回归：worker 收到结果后不被强杀） |
 | 6 | bug | fix(api): hold owner fence must accept cross-cat @ handoffs | `1b100c1257` | 上游 `callback-hold-ball-routes.ts:445` 仍用 `targetCats.includes(record.catId)` 把子 hop 与父 hop 比较 | 手工改一行 + 带上游版回归 | — | — | 待做（跨猫 @ 交接现在必 503） |
@@ -80,7 +80,7 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 
 | # | 标题 | 原因 |
 | --- | --- | --- |
-| I1 | codex CLI 会拆分带引号的 dotted `--config` 路径，MCP server 应以整表传入 | 修复代码在 fork 自建的 `official.agent-codex/0.2.0-alpha.14.1` 归档内，上游发的是 `0.2.0-alpha.14`；仓库源码无法表达该修复，上游需自行重建归档 |
+| I1 | codex CLI 会拆分带引号的 dotted `--config` 路径，MCP server 应以整表传入 | 修复代码在 fork 自建的 `official.agent-codex/0.2.0-alpha.14.1` 归档内，上游发的是 `0.2.0-alpha.14`；仓库源码无法表达该修复，上游需自行重建归档 | ✅ 已提 issue `#2477` |
 
 ## 4. 明确不上提的（及原因）
 
@@ -95,6 +95,7 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 ## 5. 后续里程碑
 
 1. **M1 已提**（`#2474`，分支 `feat/mcode-native-compaction-next`，base `next`）：8 文件 +1006/-5，回归 31/31。
+   （本轮另已提 `#2470`/`#2472`/`#2476` 与 issue `#2469`/`#2471`/`#2473`/`#2475`/`#2477`，均 base `next`。）
 2. **M2/M3/M4 依次提**：每个 PR 自带 issue（feature 挂 F296/F262，bug 走 Issue 号）。M2 的路由集成回归（`mcode-compaction-continuation`、`mcode-compaction-usage-result`）已随 M1 暂缓到 M2 一并落地。
 3. **§3.2 的 3–6 号**按价值依次提：codex 档位 → BSD 时间戳 → managed-job → hold fence。
 4. **§3.2 第 7 号（原型污染加固）**先与上游 maintainer 对齐口径再动手。
