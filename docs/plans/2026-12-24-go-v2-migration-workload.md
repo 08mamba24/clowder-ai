@@ -358,8 +358,8 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5） |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；上游 main 已修 #2525，合并树门禁与测试本地全过（§9.9），待重新触发 CI、等维护者合并 |
-| 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) approved（`8adce0c4c7`，§9.9）；arch-guard 红为陈旧结果，待重新触发 |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；CI 仅 `go-test (windows)` 在跑、其余全绿；等维护者合并 |
+| 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | M-B 剩余 | ✅ 三项全通（§9.8）；剩「智谱配额原生监控」试用 |
 | M-C | 前置已满足，可开工 |
@@ -488,6 +488,25 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - **上游 main 已修复**：`fd38208037`（#2531，17:15 UTC）给 #2525 的 `TestMemoryCLIQueryFlagFormsAndConflicts` 补了 `t.Parallel()`；其后 `00987c2ee4`（#2540，applog/store 的 ABBA 死锁与时间戳单调性）。纯 main `00987c2ee4` 本地跑 `node scripts/health/check.mjs --base none` 为 PASS。
 - **#2527**：head `3c4c9dc03e` ⊕ main `00987c2ee4` 合并干净，合并树上门禁 PASS、`internal/migration` 与 CLI 测试通过；现网 CI 除 `go-test (ubuntu)` 的旧棘轮结果外全绿。只需重新触发（rebase 到 main 或重跑），不需要改代码；之后等维护者合并。
 - 假 HOME 法可复用：任何怀疑「进程是否写真实 HOME」的验证都可以这样做，零风险。
+
+### 9.10 #2541 增量复审 approved；#2527 rebase 核对后 approved 挪到新头（2026-12-24 17:22–17:36 UTC，素狸）
+
+- **#2541 增量复审**（head `2a6b0b0e69affa2c0489e71563f964c76f604247`；在已 approved 的 `8adce0c4c7` 之上新增 `f9b9a741bc` fix(server) 与 `2a6b0b0e69` test(server)，3 文件 +136/−18，非测试源码净增 +66）。
+  - 改动：`companionMgr()` 改为返回 error——engine 没有数据路径时直接报错（HTTP 500，`companion manager unavailable: server has no data path…`），不再回退 `DefaultDirForDB("")`（即真实 HOME）；12 个 handler 调用点各加一个 500 分支。新增守卫测试 `internal/server/companion_guard_test.go`：用 `t.Setenv` 把 HOME/USERPROFILE 指到临时目录，没有数据路径的 server 打 `/api/v1/companion` 必须 500，且 HOME 下不得出现 `.clowder-l`。
+  - 红绿：把守卫测试单独 cherry-pick 到旧头 `8adce0c4c7` 上跑 → `expected 500 without a data path, got 200`（红）；PR 头 → PASS。
+  - 生产路径不被误伤：全仓非测试代码只有 `internal/localserver/localserver.go:449`（`wireStartServer`）构造 Server，且紧接着必调 `AttachDefaultServices` 先建好 manager；`cmd/` 下 25 处 `server.New` 全在测试文件，clowder-desktop 只在测试里 import；`companionMgr()` 共 1 个定义 + 12 个调用点，全在 `companion.go`。
+  - 真机（PR 头构建，临时实例 `127.0.0.1:39751`，复用 `/tmp/mcode-xcheck/mb/data`，17:29:32–17:29:35 UTC，查完已停）：`GET /companion` 200、`PATCH /config` 200、记忆 增/改/删 201/200/200、loop 增/改/删 201/200/200、问候语 设/清 200/200，日志无 5xx；真实 HOME 无 `.clowder-l`。
+  - 棘轮：`scripts/health/scan.go` 对调用了 `Setenv` / `Unsetenv` / `Chdir` 等的用例直接不计串行测试，守卫测试不碰水位；main `00987c2ee4` ⊕ 新头的合并树干净，合并树上 `node scripts/health/check.mjs --base none` PASS（串行测试 179/182）。
+  - `go build ./...` 与 `go vet` 干净；假 HOME 整包：`internal/server` / `internal/localserver` / `internal/companion` 全过，`cmd/clowder` 只挂已知的热重载用例整包抖动（`TestHotReloadChainedPreservesRunningSession`，单独 `-count=2` 通过，与本 PR 改动文件无关），假 HOME 无 `.clowder-l`。
+  - CI：新头全绿（go-test ubuntu/windows、perf、web-test×2、arch-guard 均 SUCCESS）。结论 **approved**（消息 `0001798133704326-000234-0fc4d76a`）。
+  - 非阻塞观察：守卫里「HOME 下不出现 `.clowder-l`」这条断言在旧头上对裸 GET 不会单独变红（让旧头变红的是 500 断言）；想让第二条断言也有牙齿，可在守卫里再打一个写端点（如 `POST /companion/memories`）。
+  - 顺带确认的一条起实例注意事项：**全新数据目录首次启动会把本机已登录的 CLI 自动开成成员**（最早那次 spike 实例的日志：`auto-provisioned 6 agent(s) from ready local CLIs: Codex, Antigravity, …`，里头有铲屎官的 Antigravity）。所以起 v2 临时实例要么复用已配好的临时目录，要么用假 HOME；启动后第一件事仍是用 `PATCH /companion/config` 把 `mainAgentId` 指到计划内成员。
+- **#2527 rebase 核对**（新 head `6511712caf4d13727e33b8059aef5c27ee8ae6d7`，5 个提交重放到 main `00987c2ee4`）。
+  - 只差 rebase：`git range-diff 0956352e..3c4c9dc03e 00987c2ee4..6511712caf` 5 个提交全是 `=`；新旧补丁 `patch-id` 同为 `a9ad9236…`，numstat 相同（4 个文件）；main 新进的 574 个文件与 PR 的 4 个文件零重叠；PR 自己的文件在新旧头上逐字节一致。
+  - 新头完整导入（生产快照副本 16:46 UTC 版，只读；17:33:29–17:33:45）：1740 会话 → 120 话题 / 13,392 条（516 个仅助手、14 个空），与上一头的 `full_v4.db` 逐行比对：键集合相同、内容 0 行差异、标题相同、表结构相同（库文件大 1 页，行内容无差）。
+  - 新头已 rebase 到 main 顶，头即合并树：`check.mjs --base none` PASS（串行测试 179/182）；`internal/migration` 包、`TestMigrationCLI`、`TestMigrateImportTranscriptsCLI` 通过。
+  - CI（17:34 UTC）：除 `go-test (windows)` 仍在跑外全部 SUCCESS。结论 **approved** 挪到新头（消息 `0001798133704475-000236-912affdf`）。
+- 现状：#2527、#2541 家内闭环，都只剩上游维护者；mcode 插件 PR #1 仍零评论。工具目录里没有可调用的 PR 跟踪注册工具，等上游仍靠定时回看。
 
 
 
