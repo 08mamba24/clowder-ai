@@ -577,7 +577,7 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - **两个设计事实（非缺陷）**：① 宿主侧不能代成员登记交接——`POST /topics/{id}/handoff` 不带 `fromAgentId` 报 `unknown sender agent`，带了但该成员不在运行回合中报「当前成员不在运行回合中，无法登记交接」；单回合档位覆盖只能由运行中的成员自己发起。② 插件 manifest 的 `defaultEffortLevels = low/medium/high/xhigh/max` 与两个模型在 mcode 上的实时档位表完全吻合。
 - **边界补测（17:56–18:07 UTC，同一环境；另加成员 `mc-glm`，模型 glm-5.4，其 mcode 档位表只有 low/high/max）**：
   - 话题覆盖与模型实时档位表不兼容（覆盖 `xhigh`）：线级**没有**下发非法值（`session/new` 后直接提问，无档位写入）；服务日志 `acp.effort_unsupported … requested=xhigh current=max`；v2 发一条档位更新事件，账面修正为实际值 `max`。fail-closed 成立 ✅
-  - ⚠ 与 F262 的差距（小）：这种情况下消息对象里没有「不兼容、当前实际继承」的可见状态，`usage.effortSource` 仍标 `topic`，看起来像话题设置得到了 max；日志里有警告，但用户看不到。候选上游小改进：用量记录带上请求值与实际值，并标明不兼容。
+  - ⚠ 与 F262 的差距（小）：这种情况下消息对象里没有「不兼容、当前实际继承」的可见状态，`usage.effortSource` 仍标 `topic`，看起来像话题设置得到了 max；日志里有警告，但用户看不到。候选上游小改进：用量记录带上请求值与实际值，并标明不兼容（issue 草稿 3，见 `2026-12-24-upstream-issue-drafts.md`，未提交）。
   - 覆盖改为受支持的 `max`：续会话回包已是 max，直接提问 ✅
   - 成员默认清空且无话题覆盖：切模型后不写档位，账面 `default / source=default` ✅
   - 两个成员并行、各带不同覆盖（M4 `max`、M3.1-Flash `low`）：连续 4 秒「干活中：2」，两条线级各自正确（都因请求值等于当前值而无需写入）✅
@@ -622,7 +622,7 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
   3. 「作者原地等结论」不可靠：评审人只回文字时结论送不到运行中的作者；可恢复（下次被叫到能从历史翻到），但会空转一轮。
   4. 需要人拍板的事，成员不能用 `ask_user`（会被自动应答），应改用拍板卡 `clowder ask`（§9.13）。
   5. 并行评审默认自动回到发起人汇总（S6），这就是家里「两猫并行互审 → 回作者」的 v2 原语；要停给人看加 `--then human`（S6b），要显式等人拍板则发拍板卡（§9.13）。
-- **候选上游改进（暂不提）**：① `mirrorQuietDMReply` 在 steer 不支持且原作者仍在运行时补一个「回合结束后处理」的私聊任务（与 `dispatchPeerDMTask` 对齐），并带去重 / 深度限制防乒乓；② `session/request_permission` 区分问卷与工具授权，问卷落到 v2 的审批面而不是自动选第一项。
+- **候选上游改进（issue 草稿已备、未提交，见 `2026-12-24-upstream-issue-drafts.md`）**：① `mirrorQuietDMReply` 在 steer 不支持且原作者仍在运行时补一个「回合结束后处理」的私聊任务（与 `dispatchPeerDMTask` 对齐），并带去重 / 深度限制防乒乓；② `session/request_permission` 区分问卷与工具授权，问卷落到 v2 的审批面而不是自动选第一项。
 - **消耗**：34 个成员回合（M4 22 条回复、M3.1-Flash 9 条、glm-5.4 3 条），输入约 35.4 万 token（多为缓存读），输出约 1.53 万；另探测用 M3.1-Flash 两个回合。实例已停、端口空、无残留进程，`autoOrganize` 已恢复 true。
 - **仍未覆盖**：`peer peek` / `session read` 的实际使用；支持 steer 的非 mcode 适配器上的中途注入。
 - **上游状态（18:25 UTC）**：#2527 `6511712caf`、#2541 `2a6b0b0e69` 仍 OPEN / CLEAN / MERGEABLE、零评论；main 自 `00987c2ee4` 以来 87 个文件变更与两 PR 零重叠，试合并都干净。插件 PR #1 `0776c37e47` 零评论；上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`。**最新 main 冒烟（18:42–18:44 UTC）**：上游 main 之后又进了 7 个提交（含改话题历史拼装的 #2539），在 `8e06dea5fd` 上重建 `clowder-main4` 重跑 S1a 与 A1（§9.13）两条链路，结果与上文一致。
