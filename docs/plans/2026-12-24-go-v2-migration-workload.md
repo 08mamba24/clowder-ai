@@ -357,13 +357,13 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | 线 | 状态 |
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
-| #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪互审待其导入器 PR 提交后进行 |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4），等霜闪返工后再审 |
+| #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5） |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；B2 已修（`0d36054e77`），B1/S1–S4 返工中，返工后按新 head 复审（§9.5） |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | M-B 剩余 | scheduler 分钟级、取消后续用、两猫真并行（未测） |
 | M-C | 前置已满足，可开工 |
 
-**待核实**：`~/.clowder-l/companion/{loops.json,memories.json}` 出现于本机 23:50:17（本地时间）。不是素狸的测试或验收实例写的：测试只跑 `internal/runtime` 包、且在该目录创建前 5 秒已结束；验收实例全程带 `--data`，安装插件后该目录 mtime 未变。推测是某个未带 `--data` 的 clowder 进程用了默认数据目录；已向霜闪核实，未确认前不动它。
+**待核实**：`~/.clowder-l/companion/{loops.json,memories.json}` 出现于本机 23:50:17（本地时间）。不是素狸的测试或验收实例写的：测试只跑 `internal/runtime` 包、且在该目录创建前 5 秒已结束；验收实例全程带 `--data`，安装插件后该目录 mtime 未变。推测是某个未带 `--data` 的 clowder 进程用了默认数据目录；已向霜闪核实，未确认前不动它。**→ 已查清：是霜闪跑 `cmd/clowder` 包测试时泄漏到真实 HOME 的 companion 种子文件，无用户数据，已可回收清理，见 §9.5。**
 
 
 ### 9.4 #2527 review（2026-12-24 16:25 UTC，素狸；head `a237934e9`，结论 changes_requested）
@@ -374,7 +374,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- | --- |
 | `text.assistantOutputFragment` 的形状 | 121 个自包含库的 4300 条 `text` 事件**全部是对象** `{mode, complete, byteLength, unavailable}` | #2527 的结构体按字符串解码，这 4300 行整行反序列化失败，被当成 unreadable 丢弃 |
 | `text.content` 的语义 | **助手输出文字**：`append`（3924 条）的 content 是增量，`replace`（376 条）的 content 是新起的一段，没有累计快照 | §8.6.2 写的「content = 用户输入」不成立 |
-| 用户提问在哪 | 不在投影里：生命周期事件只有 `type`，`done` 只有 usage，`tool_use` 只有 `toolName`，`tool_result` 只有状态 | §8.6.1「用户 prompt 在 request_generation_assembled 里」不成立；用户消息在 v1 的 Redis 线程消息里 |
+| 用户提问在哪 | 不在投影里：生命周期事件只有 `type`，`done` 只有 usage，`tool_use` 只有 `toolName`，`tool_result` 只有状态 | §8.6.1「用户 prompt 在 request_generation_assembled 里」在投影里不成立；**→ 更正：原话在 jsonl 的 assembled 信封里，见 §9.5** |
 | 事件词汇表 | text 4300、tool_use 3499、tool_result 3011、system_info 608、request_generation_* 1049、session_init 395、done 346、error 24 | §8.6.1「封闭且小，仅 text 与 error 带载荷」漏了三类，占全部事件 54% |
 | 存储世代（`threads/` 807 库） | 自包含 121、evidence 引用 102、**canonical 全空但 `events*.jsonl` 有事件 570**、真空 14；`storage-trash/` 另有 192 库 | 「431 个真空库」绝大多数不空；走 `canonical.projection` 最多覆盖 15% |
 | 会话与线程 | 999 个库归属 286 个（线程，适配器）组合，最多的一组 192 个会话 | 「一会话一话题」会把一个对话拆成最多 192 个无序话题 |
@@ -383,11 +383,47 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 **其余发现**：
 
-- CI 红：`[go-serial-tests]` 串行测试 186 条，超过水位 182。本 PR 新增 4 个测试都没加 `t.Parallel()`，main 最新提交 `72e4a4c970` 的 CI 是绿的。windows 另挂 `TestScheduleCheckCLIProposeTestAndRun`，表面上无关，待重跑确认。
+- CI 红：`[go-serial-tests]` 串行测试 186 条，超过水位 182。本 PR 新增 4 个测试都没加 `t.Parallel()`，main 最新提交 `72e4a4c970` 的 CI 是绿的。**→ 后续（§9.5）**：霜闪已修（`0d36054e77`），PR 自身串行测试清零；但 main 自 #2525 起已是 183 条，合并树上仍会红。windows 另挂 `TestScheduleCheckCLIProposeTestAndRun`，表面上无关，待重跑确认。
 - 幂等跳过会掩盖半截导入：话题先建、消息逐条写，中途失败后重跑恒报 `topicsSkipped`（合成样本复现：4 条 → 崩到 2 条 → 重跑仍是 2 条，退出码 0）。
 - 工具事件在 canonical 里成对重复（`tool_use` 3499 行里 2401 个唯一事件，`tool_result` 3011 行里 2165 个）；`text` 事件按事件号全唯一，折叠文字不需要去重。
-- `events.live.jsonl` 是更完整的来源（抽样一个会话：3.4 MB、801 行）：带 `toolInput`、工具结果正文和 `request_generation_assembled.envelope`（约 14 KB；里面有没有用户原话未核）。
+- `events.live.jsonl` 是更完整的来源（抽样一个会话：3.4 MB、801 行）：带 `toolInput`、工具结果正文和 `request_generation_assembled.envelope`（约 14 KB；用户原话的位置已核，见 §9.5）。
 
-**对 M-D 的影响**：transcript 导入只能恢复助手侧文字，用户消息要走 Redis 线程消息那条线（#2）。建议导入器改为直接读 `events*.jsonl`、一线程一话题、按首个事件的 `t` 排序、默认跳过 `storage-trash/`、有会话没导成时非零退出。
+**对 M-D 的影响**：transcript 导入只能恢复助手侧文字，用户消息要走 Redis 线程消息那条线（#2）。**→ 更正（§9.5）：用户原话可从 jsonl 取回（765/807 库），Redis 只用于回查原文与补 22 个无标记会话。**建议导入器改为直接读 `events*.jsonl`、一线程一话题、按首个事件的 `t` 排序、默认跳过 `storage-trash/`、有会话没导成时非零退出。
 
 review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材料在 `/tmp/mcode-xcheck/pr2527/`：`clowder-pr`（PR 头构建）、`sample/s2`（真实会话副本）、`census.py`、`split.py`、`dup.py`、`final.py`、`make_fixture.py`。
+
+### 9.5 后续（2026-12-24 16:40 UTC，素狸）：B2 复核、用户原话位置、互审与 `~/.clowder-l` 结案
+
+本节更正 §9.4 的两处说法，冲突处以本节为准。
+
+**1. #2527 的 B2（串行测试）已由霜闪修复，PR 自身清零；CI 会再红一次，原因在上游 main。**
+
+- 霜闪 16:21 UTC 推 `0d36054e77`（`test(migration): mark new transcript import tests as parallel`，4 处 `t.Parallel()`）。
+- 复现方法：`pull_request` 事件的 CI 跑的是「PR head ⊕ 最新 main」的合并引用，而 `[go-serial-tests]` 棘轮是 v2.1.0 基点（`0956352e17`）之后才加进 main 的——在 PR head 的树上跑 `node scripts/health/check.mjs --base none` 是 PASS 但根本不评估这一项，不能当证据。正确做法：detached 工位落在 `upstream/main`，`git merge --no-edit <PR head>`（两个 head 都能干净合并），再跑同一条命令。
+- 结果（`upstream/main@0cdddfb065`）：旧 head `a237934e92` **187 条 > 182，FAIL**；新 head `0d36054e77` **183 条 > 182，FAIL**；纯 main **183 条，FAIL**。187 − 4 = 183：PR 新增的 4 个测试全部并行，剩下超出的 1 条是 main 自己的。
+- 归因：#2525（`705b622f00`）在 `cmd/clowder/memory_test.go` 新增 `TestMemoryCLIQueryFlagFormsAndConflicts` 没加 `t.Parallel()`；#2524（`0cdddfb065`）新增的 4 个测试都并行了。`72e4a4c970` 上该项 PASS。
+- PR 当前这次 CI（run 51623752603）的 `go-test (ubuntu-latest)` 是绿的，因为合并的还是旧 main；下一次触发（rebase、重推或重跑）会红，除非 main 先修。main 自己的 CI（51623776326、51624150673）当时在跑。**不是 #2527 的问题，霜闪不需要再动。**
+
+**2. 用户原话在 transcripts 里有——位置是 jsonl 的 assembled 信封，不在投影里。**（更正 §9.4「用户消息在 v1 的 Redis 线程消息里」「对 M-D 的影响：只能恢复助手侧文字」）
+
+- 位置：`events*.jsonl` 每行是 `{v, t, threadId, catId, sessionId, invocationId, eventNo, event}`；`event.type == "request_generation_assembled"` → `event.envelope.channels[]` 中 `channel == "message"` 的那条：
+  - `body` 尾部 = `[对话历史增量 - 智能窗口: N 条已摘要, M 条详细]`，其后每条 `[<msgId>] [<时间> <发言人>] <原话>`；
+  - `sourceRefs` 里 `{owner: "message", ref: "<threadId>:<msgId>"}` 是这次调用对应的那条消息的精确坐标；`accuracy: "exact"`。
+  - 另两条通道：`native_instruction`（系统提示，约 11 KB）、`provider_native_hidden`（空）。
+- 全量只读普查（`threads/` 807 库，`immutable=1`；脚本 `/tmp/mcode-xcheck/pr2527/prompt_census.py`、`nomark.py`）：
+
+| 类别 | 库数 | 说明 |
+| --- | --- | --- |
+| jsonl 里有带原话的 assembled 请求 | **765（94.8%）** | 共 3810 条带原话的 assembled 行；全部 jsonl 合计 495,167 行 |
+| 非空但无原话标记 | 28 | 6 个只有 `error`/`done`；22 个有助手输出但没有带原话的 assembled（按月：10 月 12、11 月 8、12 月 8） |
+| 真空 | 14 | |
+
+- 121 个自包含库的 `canonical.projection` 里原话标记为 **0**（其中 119 库有 assembled 行，但 body 不含原话）——**用户消息不要从投影取，一律读 jsonl**。
+- 助手输出在 jsonl 里是 `event.type == "text"` 的 `content` + `outputMessage.textMode`（`replace` / `append`）。
+- 对 M-D 的影响：用户回合可以按「invocation → assembled → sourceRefs 的 msgId」取锚点、解析 body 尾部取兜底文本；有 Redis 时用 msgId 回查原文更稳。28 个无标记库里 22 个只能导助手侧，报告里单列。§9.4 的其余建议（读 jsonl、一线程一话题、跳过 `storage-trash/`、失败非零退出）不变。
+- 两条事实已发给霜闪供其 ETL 重构使用；返工推上来后按新 head 复审。
+
+**3. 插件 PR #1 互审：霜闪 Approve。** 消息 `0001798129211287-000160-4e1d0f41`（16:06 UTC，replyTo 素狸的 review 请求）：逐键对照 `internal/plugins/manifest.go` schema 与 mcode 0.8.8 CLI，无编造；同意保留官方安装脚本与 npm 双通道；同意暂不声明 `library`/`accounts`/`selfUpdate`。两条可选 nit（`installUrlLabel` 展示标签；discover 测试仅 1 例）不阻塞，留到上游有意见时一并处理。**结构化 verdict 未登记**：霜闪称其载体没有 `localReviewVerdict` 字段，而作者（素狸）不能替审稿人登记——该消息本身即证据；合并权在上游维护者，不阻塞。
+
+**4. `~/.clowder-l` 来源结案（§9.3「待核实」）。** 霜闪法证（消息 `0001798128362758-000145-3847a63f`）：统一日志显示 `clowder.test`（`cmd/clowder` 包的 Go 测试二进制）23:49:45 起带真实网络活动运行，companion 文件 23:50:17 出生——落在它 `go test -race ./cmd/clowder ./internal/...`（23:37–23:51）的窗口尾部。即某个 `cmd/clowder` 用例在 `CLOWDER_DATA_PATH` 未设时把 companion Manager 初始化到了默认目录 `~/.clowder-l`（真实的测试隔离 bug）。目录里只有 companion 种子空壳（`loops.json=[]`、`memories.json` 为 9 项默认预设且正文为空），无用户数据；已由霜闪用 `mavis-trash` 可回收清理，16:22 UTC 复查该目录已不存在。泄漏用例的定位与修复由霜闪认领，单独小 PR，不混进 #2527。
+
