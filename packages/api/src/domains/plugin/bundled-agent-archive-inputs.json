@@ -3,15 +3,15 @@
     {
       "packageName": "@clowder-ai/agent-agy",
       "pluginId": "official.agent-agy",
-      "version": "0.2.0-alpha.13.local.5",
-      "filename": "clowder-ai-agent-agy-0.2.0-alpha.13.local.5.tgz",
-      "sha256": "ca9a7bc64c1900ce2f18f73b08a1b87e57f6ebaf08db7e55eddd72fbb8b30f12",
-      "sri": "sha512-pGfaFLpSZGrtB+X1Oj9U1Ua9EDRHAWfLexk0u80VqaCmjrDfSJ7kOaIP+JdrZd1M/GUlKAM1ATFiIMIehJ1QXw==",
-      "contentSri": "sha512-M7MJm57fQ037sdTWDyn8fecnawMveEr11ZDcy7v9SwZkjxwTEXEQzYkCMSIewQg8AvC1HgrE+hM/NCzivv2rdg==",
-      "size": 103635,
+      "version": "0.2.0-alpha.13.local.6",
+      "filename": "clowder-ai-agent-agy-0.2.0-alpha.13.local.6.tgz",
+      "sha256": "bfaf5f9d842fae3bb6b75070d6a047c0029adf7ab2a1406e346404f58d7019c5",
+      "sri": "sha512-tyMQMLogb2UrD6wTiX6vaLQcKWTCdhqfY2dGd5rHxcfowi6yqJ7zCtXMrPNHJ+ZblrRNmm6AYVXiSnbE7lgaNA==",
+      "contentSri": "sha512-EEaf7QjcNNEK2pe3lyRsSu+YBOY0xN0MyFYZwD3Hc+1oeBP+x5RRTcwdBx8Iy1yP8CPQd2kdflM94enEe9Jtug==",
+      "size": 103969,
       "manifest": {
         "pluginId": "official.agent-agy",
-        "version": "0.2.0-alpha.13.local.5",
+        "version": "0.2.0-alpha.13.local.6",
         "contractVersion": "0.4.0-candidate.2",
         "name": "Antigravity",
         "icon": {
