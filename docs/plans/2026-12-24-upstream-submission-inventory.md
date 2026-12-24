@@ -163,6 +163,8 @@ gh api "repos/08mamba24/clowder-ai/contents/<path>?ref=<branch>" --jq '.content'
 
 **由此修正方向题的前提**：v1 线的「处置姿态」不是待明朗，而是**已经明说不合入**。真实选项不再是「等它被合」，而是「留作公开记录 / 主动收口 / 按 v2 重立项」；该题已带 Decision Packet 交铲屎官拍板，本清单不预设结论。
 
+**方向已定（2026-12-24）**：铲屎官拍板「渐进迁 Go」——先整理工作量、分类、慢慢推进。评估与路线见 [2026-12-24-go-v2-migration-workload.md](./2026-12-24-go-v2-migration-workload.md)；v1 PR 的处置（静置留档为默认）随迁移里程碑再定。
+
 **目录拉取的看护项（当前安全，但有漂移风险）**：v1 代码硬编码的 `https://raw.githubusercontent.com/zts212653/clowder-ai-plugins/main/catalog/catalog.json` 指向的那个旧名仓，现在承载的是 v2 轻量插件。实测**两个仓的目录当前完全一致**（各 30 个 pluginId，差集为空，schemaVersion 都是 1），所以家里的 v1 运行时今天不受影响；但旧名仓一旦换成真正的 v2 轻量目录，家里的插件安装就会拉到不兼容的归档。触发条件已记在此，暂不改代码（改动收益低于在主工作树上动手的代价）。
 
 **已排除的担心（查了，不是想当然）**：插件仓改名**没有**打断上游 v1 代码的目录拉取——`machine-catalog-provider.ts` 里硬编码的 `https://raw.githubusercontent.com/zts212653/clowder-ai-plugins/main/catalog/catalog.json` 实测仍返回 HTTP 200 与合法 JSON（改名后的新地址同样 200）。且时间线对不上：Windows CI 失败在 08:01 UTC，仓库改名约在 09:20 UTC——**改名在失败之后**，因此那两次 Windows 超时与改名无因果关系。
