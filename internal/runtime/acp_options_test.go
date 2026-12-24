@@ -14,6 +14,11 @@ import (
 // TestACPOptionsHelperProcess acts as a mock ACP server whose thinking-effort
 // tier table is refreshed by the response of the model switch — the shape that
 // exposed the silent first-turn effort drop fixed in this package.
+// Scenario (ACP_OPTIONS_SCENARIO):
+//   - refresh:          the model-switch response carries the refreshed table
+//   - no_refresh_table: the response carries no configOptions field at all
+//
+// Requested effort comes via ACP_OPTIONS_EFFORT (e.g. xhigh / max / high).
 func TestACPOptionsHelperProcess(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("GO_WANT_ACP_OPTIONS_HELPER") == "" {
@@ -110,16 +115,24 @@ func TestACPOptionsHelperProcess(t *testing.T) {
 			if req.Params.ConfigID == "thinkingEffort" {
 				effortWrite = wanted
 			}
+			var result map[string]any
+			switch os.Getenv("ACP_OPTIONS_SCENARIO") {
+			case "no_refresh_table":
+				result = map[string]any{"sessionId": req.Params.SessionID}
+			default:
+				result = map[string]any{
+					"sessionId":     req.Params.SessionID,
+					"configOptions": refreshedConfigOptions,
+				}
+			}
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
-				"result": map[string]any{
-					"sessionId":     req.Params.SessionID,
-					"configOptions": refreshedConfigOptions,
-				},
+				"result":  result,
 			})
 		case "session/prompt":
-			_ = os.WriteFile(markerFile, []byte("modelSwitched="+boolStr(modelSwitched)+";effortWrite="+effortWrite), 0600)
+			state := "modelSwitched=" + boolStr(modelSwitched) + ";effortWrite=" + effortWrite + ";scenario=" + os.Getenv("ACP_OPTIONS_SCENARIO")
+			_ = os.WriteFile(markerFile, []byte(state), 0600)
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "session/update",
@@ -148,55 +161,70 @@ func boolStr(b bool) string {
 }
 
 // TestACPEffortTierAppliedAfterModelSwitchInFirstTurn pins the fix for the
-// silent first-turn effort drop: when the requested model is switched in the
-// same turn, the effort tier must be resolved against the REFRESHED option
-// table published by the switch response — not against the snapshot captured
-// at session/new.
+// silent first-turn effort drop: after a same-turn model switch the declared
+// tier must be resolved against the REFRESHED option table published by the
+// switch response — covering both loss paths (tier missing from the stale
+// choices; tier equal to the stale current value) and pinning the declared
+// snapshot fallback when the switch response carries no table.
 func TestACPEffortTierAppliedAfterModelSwitchInFirstTurn(t *testing.T) {
-	t.Parallel()
-	tmpDir := t.TempDir()
-	marker := filepath.Join(tmpDir, "effort.marker")
-
-	r := &ACPRunner{
-		Binary: os.Args[0],
-		Args:   []string{"-test.run=TestACPOptionsHelperProcess"},
+	cases := []struct {
+		name      string
+		scenario  string
+		effort    string
+		wantWrite string
+	}{
+		{"declared tier exists only on the refreshed table", "refresh", "xhigh", "xhigh"},
+		{"declared tier equals the stale current value", "refresh", "max", "max"},
+		{"no refreshed table in the response falls back to the snapshot", "no_refresh_table", "high", "high"},
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	handle, err := r.Run(ctx, RunRequest{
-		Cwd:             tmpDir,
-		Prompt:          "hi",
-		Model:           "MiniMax-M4",
-		ReasoningEffort: "xhigh",
-		Env: map[string]string{
-			"GO_WANT_ACP_OPTIONS_HELPER": "effort_switch",
-			"ACP_OPTIONS_MARKER_FILE":    marker,
-		},
-	})
-	if err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for range handle.Events() {
-		}
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for Events() to close")
-	}
-
-	raw, err := os.ReadFile(marker)
-	if err != nil {
-		t.Fatalf("expected the helper to reach session/prompt (marker missing): %v", err)
-	}
-	if !strings.Contains(string(raw), "modelSwitched=true") {
-		t.Fatalf("expected the mock to see the model switch, got %q", string(raw))
-	}
-	if !strings.Contains(string(raw), "effortWrite=xhigh") {
-		t.Fatalf("declared effort xhigh was silently dropped on the first turn: marker=%q", string(raw))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			marker := filepath.Join(tmpDir, "effort.marker")
+			r := &ACPRunner{
+				Binary: os.Args[0],
+				Args:   []string{"-test.run=TestACPOptionsHelperProcess"},
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			handle, err := r.Run(ctx, RunRequest{
+				Cwd:             tmpDir,
+				Prompt:          "hi",
+				Model:           "MiniMax-M4",
+				ReasoningEffort: tc.effort,
+				Env: map[string]string{
+					"GO_WANT_ACP_OPTIONS_HELPER": "effort_switch",
+					"ACP_OPTIONS_SCENARIO":       tc.scenario,
+					"ACP_OPTIONS_EFFORT":         tc.effort,
+					"ACP_OPTIONS_MARKER_FILE":    marker,
+				},
+			})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for range handle.Events() {
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for Events() to close")
+			}
+			raw, err := os.ReadFile(marker)
+			if err != nil {
+				t.Fatalf("expected the helper to reach session/prompt (marker missing): %v", err)
+			}
+			state := string(raw)
+			if !strings.Contains(state, "modelSwitched=true") {
+				t.Fatalf("expected the mock to see the model switch, got %q", state)
+			}
+			want := "effortWrite=" + tc.wantWrite
+			if !strings.Contains(state, want) {
+				t.Fatalf("declared effort %q was not written on the first turn: marker=%q", tc.effort, state)
+			}
+		})
 	}
 }
