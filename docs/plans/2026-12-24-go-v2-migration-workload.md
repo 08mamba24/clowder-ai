@@ -259,7 +259,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | 定时任务（scheduler/schedules v1 侧） | `schedules` | **K1** | 逐条迁入 |
 | works / 作品 | `works` + `work_versions` | **K1** | 逐条迁入 |
 | 记忆三库（evidence / event-memory / global_knowledge） | `companion memories.json` 10 槽位精炼摘要 | **K2 范式不同**：原样条目流 ≠ 槽位式摘要。两个选项：a) 原样带走为附件（不进槽位）；b) 用 LLM 批量提炼进槽位（有损） | **建议 a+b 混合**：证据原文全量带走（附件/SQLite 附表），近期高价值条目提炼进槽位 |
-| 线程历史 transcripts（data/transcripts） | `messages` 历史 | **K1 概念映射**（迁移器已 detect 只未实现导入） | 给上游提 feature：transcripts 导入器（detect 已有，import 缺）——这也是给上游的好 PR 候选 |
+| 线程历史 transcripts（data/transcripts/threads/<profile>/cat-*/sessions/<uuid>.v1.sqlite——每会话一个 SQLite，实测 13 cat 目录） | `topics` + `messages` | **K1 概念映射，但实施是 schema-to-schema ETL**（读 v1 invocations.v1.sqlite → 映射 v2 messages 列 + FTS 重建） | M/L。侦察已完成（2026-12-24）：格式、数量、迁移器骨架均已核实，实施方案见 §8.4 |
 | quota 快照 | `quota_snapshots` | **K1** | 直接对应 |
 | signals（markdown + inbox.json） | v2 无对应（可独立跑） | **K2-S** | signals 可独立于宿主运行；v2 侧不迁，保持独立文件真源 |
 
@@ -279,7 +279,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 ### 8.4 给上游的 PR 候选（从迁移设计里长出来的）
 
-- transcripts 导入器（detect 已有 + import 缺）——所有从 v1 过来的用户都需要
+- transcripts 导入器（M/L，侦察完成待实施）：v1 结构 = threads/<profile>/cat-*/sessions/<uuid>/invocations.v1.sqlite（每会话一 SQLite）；需做 = ① v1 会话库 schema 发现 ② 字段映射到 v2 topics/messages ③ FTS 重建 ④ per-cat→per-topic 归属映射。这是上游「迁移完整性」缺口（detect 已有 import 缺），也是所有 v1→v2 用户的共同需求
 - 记忆库发现已有（source.go:273-283）+ 导入缺失——同上
 - 这两个都是「上游自己的迁移完整性」缺口，不只是我们家的需求
 
