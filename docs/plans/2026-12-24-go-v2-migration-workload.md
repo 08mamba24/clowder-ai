@@ -227,7 +227,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- | --- |
 | **M-A 上游回馈** | #2505 issue + #2510 修复 PR（含回归测试） | ✅ 结案：上游同步修复 #2511 合入 main，#2510 作重复关闭；已独立验证（§9.1） |
 | **M-B 试点深化** | ~~scheduler 分钟级、取消后续用、两猫真并行~~ ✅ 全通（§9.8）；zcode/qoder harness N/A 关闭；「智谱配额原生监控」试用也通（§9.10） | ✅ 全部完成 |
-| **M-C 家族高频试点** | ~~effort 修复落地后 M4/M3.1 在 v2 跑真实任务~~ ✅ 档位回归全通（§9.11）→ 跨话题协作（素狸，下一项）→ 审批流 | 进行中；分工：素狸做执行项，霜闪做设计与 M-D |
+| **M-C 家族高频试点** | ~~effort 修复落地后 M4/M3.1 在 v2 跑真实任务~~ ✅ 档位回归全通（§9.11）→ ~~跨话题协作~~ ✅ 七个真实场景跑完（§9.12）→ 审批流试点（下一项，§10.2 第 4 条） | 进行中；分工：素狸做执行项，霜闪做设计与 M-D（设计口径见 §10） |
 | **M-D 数据迁移设计** | Redis 四类活数据 + 记忆三库 + 线程历史（迁移器不导，先设计后动手） | L（设计先行） |
 
 ### 7.4 K3 决策项（需铲屎官逐个拍；不拍默认「不搬，v1 fork 兜底」，随时可改）
@@ -388,12 +388,12 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | 线 | 状态 |
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
-| #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5） |
+| #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5）。上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`，旧链接仍可跳转 |
 | transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；CI 全绿、MERGEABLE；等维护者合并 |
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | M-B 试点深化 | ✅ 全部完成：三项真机全通（§9.8），智谱配额原生监控试用也通（§9.10；key 需经环境变量供给） |
-| M-C 家族高频试点 | 进行中：第一项「M4 / M3.1-Flash 真实任务 + 档位回归」✅ 全通（§9.11）；第二项「跨话题协作」待做（素狸） |
+| M-C 家族高频试点 | 进行中：第一项「M4 / M3.1-Flash 真实任务 + 档位回归」✅ 全通（§9.11）；第二项「跨话题协作」✅ 七个真实场景跑完（§9.12）——三条闭环路径，一处掉球已追到根因（mcode 不支持中途注入，静默回镜没有排队兜底）；下一项是审批流试点（§10.2 第 4 条、§10.4） |
 
 **待核实**：`~/.clowder-l/companion/{loops.json,memories.json}` 出现于本机 23:50:17（本地时间）。不是素狸的测试或验收实例写的：测试只跑 `internal/runtime` 包、且在该目录创建前 5 秒已结束；验收实例全程带 `--data`，安装插件后该目录 mtime 未变。推测是某个未带 `--data` 的 clowder 进程用了默认数据目录；已向霜闪核实，未确认前不动它。**→ 已查清：是霜闪跑 `cmd/clowder` 包测试时泄漏到真实 HOME 的 companion 种子文件，无用户数据，已可回收清理，见 §9.5。**
 
@@ -586,6 +586,40 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 
 - **下一步**：M-C 第二项「跨话题协作」（素狸）；霜闪并行做 M-C 设计与 M-D 输入盘点（分工见消息 `0001798134119076-000263-833e7bc8`）。
 
+### 9.12 M-C 第二项：跨话题协作（真实成员，七个场景）✅ 两条可靠原语 + 一处掉球根因（2026-12-24 18:16–18:28 UTC，素狸）
+
+- **口径**：对照 §10.2 的设计基线（私聊派单与公屏派单两种原语都覆盖；被派方完成时公屏回复 + DM 回执各一条）。v2 的跨话题原语是成员侧 CLI：`peer send <成员> --topic <目标话题>`、`peer peek`、`handoff <目标> "目标"`（同话题）、`topic spawn "标题" --to <成员> --prompt "…" --then <成员>`。全部用真实成员跑，取话题消息、服务日志、线级追踪三方证据。
+- **环境**：同 §9.11（上游 main `6bd9f463cc`、实例 `127.0.0.1:39753`、`/tmp/mcode-xcheck/mb/data`、追踪插件 `mcode-xcheck-trace`）；成员 `mc-m4`（作者，M4 low）、`mc-m31`（评审人，M3.1-Flash low）、`mc-glm`（第二评审人，glm-5.4 low）。评审对象是带 bug 的 `work2/stats.py`（`population_variance` 按 docstring 应除以 n，实现却除以 n-1，`test_stats.py` 因此失败）。话题用 `projectPaths` 绑到该目录（会自动登记项目，`internal/server/topics.go:103`），成员进程 cwd 即该目录。
+- **结果（七个场景，19 个成员回合；另直接驱动 `mcode acp` 做了一次并发 prompt 探测）**：
+
+| 场景 | 路径 | 结果 | 证据（UTC） |
+| --- | --- | --- | --- |
+| S1a 私聊派单 + 显式回传 | 作者 `peer send 评审人 --topic 评审台`；评审人读文件后 `peer send 作者 --topic 作者台` | ✅ 闭环 | 18:16:43 派单 → 评审人被唤醒（`turn.start trigger=agent channel=dm`）→ 18:16:51 回传 → 作者被唤醒（`resume=true`）→ 18:17:00 改完、测试 `stats OK`。两边各留一条 out / in 私聊记录；评审人的收尾文字没有重复回镜（同回合已显式发过，去重） |
+| S2 双评审并行、作者运行中 | 作者连发两条 `peer send` 后原地 `sleep 30`；两位评审人都在作者回合结束前回传 | ✅ 走排队兜底 | 两位评审人相隔 0.3 秒先后被唤醒（第二个另有 `turn.stagger delay=1.2s`），并行成立；两份结论 18:23:48 / 18:23:56 落进作者话题（评审人收尾文字写明「已排入队列、本轮结束后送达」）；作者首回合 18:24:10 结束后连跑两个私聊回合（`trigger=agent channel=dm`）处理两份结论，第二回合只回「已处理」不重复改 |
+| S3 子话题派单 + 收口回传 | `topic spawn … --standalone --to 评审人 --prompt … --then 作者` | ✅ | 18:21:16 建子话题并唤醒评审人（`wokeTargets`）；18:21:26 评审完 `subtopic.return`，派单话题出现系统消息「子话题回传」（带评审全文）并唤醒作者（`trigger=system channel=public`）；作者的修复回报在公屏 |
+| S4 同话题公屏交接 + 公屏回复 + DM 回执 | 作者 `handoff 评审人`；评审人公屏写结论并发一条 `peer send` 回执 | ⚠ 闭环，但回报落在私聊 | 18:26:50 `handoff`（hop=1，`thenMode=none`）；作者是被 **DM 回执**唤醒的（18:26:58，评审人的公屏回复 18:27:01 才写完），作者的修复回报在私聊折叠区；`handoff` 默认不回传，评审人收尾不会再叫作者——公屏上看得到「已交接」和评审结论，看不到修复回报 |
+| S4b 同话题公屏交接 + `handoff` 交回 | 评审人收尾用 `handoff 作者 "评审结论…"` | ✅ 全公屏 | 18:27:46 派出（hop=1）→ 18:27:58 交回（hop=2）→ 作者公屏回合 18:28:00–18:28:11 修复并回报；四条消息全在公屏，各唤醒一次 |
+| S1c 评审人只回文字、作者原地等 | 作者派单后 `sleep 60`；评审人按吩咐只回文字 | ❌ 结论不注入、不唤醒 | 18:18:06 结论确实回镜进作者话题（私聊 seq 4，`in`），但作者回合的线级追踪只有一次 `session/prompt`；作者 sleep 后回「未收到评审结论」，文件未改 |
+| S1c-2 事后补戳 | 人再发一条消息叫作者 | ✅ 可恢复 | 新回合的历史里有「跨话题私聊 [评审台]mc-m31→mc-m4」全文；18:20:24 修复、测试 `stats OK` |
+
+- **S1c 掉球的根因（代码）**：mcode 0.8.8 的 ACP `initialize` 既不声明 `_meta.steering`，也不声明 `agentCapabilities.meta.midTurnPrompts`，`runtime/acp_capabilities.go:68 steerMode` 判为 `acpSteerNone`，于是 `runtime/acp.go:416` 返回 `staticRunHandle`，它的 `Steer` 恒返回 `ErrSteerUnsupported`（`runtime/runner.go:124`）。在这类适配器上：
+  - 显式 `peer send` 命中运行中的成员：`engine/peer_dm.go:195 dispatchPeerDMTask` 在 steer 失败后 `enqueue`，结果是 `queued`（本轮结束后立即处理）——S2 证实 ✅。
+  - 只回文字的静默回镜：`engine/execute_finalize.go:675 mirrorQuietDMReply` 对仍在运行的原作者只调一次 `trySteerActive`，返回值丢弃（`:726`），没有排队兜底——结论只落进私聊折叠区 ❌。上游单测 `TestCrossTopicPeerDMWakesIdleAndMirrorsReplyQuietly` 用的是支持 steer 的桩，所以测不出来。
+- **并发 prompt 探测（排除「插件侧打开开关」这条路）**：直接驱动 `mcode acp`（18:22:11–18:22:42）：回合进行中再发一条 `session/prompt` 不报错，但 mcode 把它排到当前回合结束后当新回合执行（先回 `DONE`，再回 `STEERED`），不会中途注入。所以给 mcode 插件打开 `AllowConcurrentPromptSteer`（`plugins/bridge.go:331`）只会让 v2 以为「已注入」、实际下一回合才处理，不是正解。
+- **附带发现**：
+  - `ask_user` 在 v2 回合里到不了人：mcode 把 `ask_user` 问卷走 `session/request_permission`（三个 `allow_once` 选项），v2 一律用 `buildACPPermissionAutoApprove`（`runtime/acp_session.go:94`、`acp_options.go:614`）选第一个 allow 选项。S3 里作者的「要我直接改吗？」在同一毫秒被替人选了「直接修」。
+  - 纯私聊回合不把话题置为 working，`clowder status` 的「干活中」在这期间是 0；判空闲要看消息 `status` 或 `turn.done`。
+  - `handoff` 默认 `thenMode=none`（不回传）；`hopDepth` 逐次 +1（1 → 2）。
+- **对 M-C 设计的结论**：
+  1. 跨话题评审要闭环，mcode 成员有两条可靠原语：评审人**显式** `peer send` 回传（作者空闲 → 唤醒；作者运行中 → 排队到回合结束），或 `topic spawn --to --prompt --then`（收口自动回传）。评审请求模板必须写明「结论用 peer send 回传到 <话题 ID>」。
+  2. 同话题要公屏可见，用 `handoff` 派出、评审人 `handoff` 交回（S4b）；「公屏回复 + DM 回执」会让作者被回执提前叫走、回报落进私聊（S4）。
+  3. 「作者原地等结论」不可靠：评审人只回文字时结论送不到运行中的作者；可恢复（下次被叫到能从历史翻到），但会空转一轮。
+  4. 需要人拍板的事，成员不能用 `ask_user`（会被自动应答），应停手并在主回复里 @ 人。
+- **候选上游改进（暂不提）**：① `mirrorQuietDMReply` 在 steer 不支持且原作者仍在运行时补一个「回合结束后处理」的私聊任务（与 `dispatchPeerDMTask` 对齐），并带去重 / 深度限制防乒乓；② `session/request_permission` 区分问卷与工具授权，问卷落到 v2 的审批面而不是自动选第一项。
+- **消耗**：19 个成员回合（M4 12 条回复、M3.1-Flash 6 条、glm-5.4 1 条），输入约 25.8 万 token（多为缓存读），输出约 1.05 万；另探测用 M3.1-Flash 两个回合。实例已停、端口空、无残留进程，`autoOrganize` 已恢复 true。
+- **仍未覆盖**：`peer peek` / `session read` 的实际使用；`handoff --then human`（停下等用户审）；支持 steer 的非 mcode 适配器上的中途注入；上游 main 自 `6bd9f463cc` 之后又进了 7 个提交（到 `8e06dea5fd`），本轮没重建二进制。
+- **上游状态（18:25 UTC）**：#2527 `6511712caf`、#2541 `2a6b0b0e69` 仍 OPEN / CLEAN / MERGEABLE、零评论；main 自 `00987c2ee4` 以来 87 个文件变更与两 PR 零重叠，试合并都干净。插件 PR #1 `0776c37e47` 零评论；上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`。
+
 ## 10. M-C 设计口径（2026-12-25 霜闪；供素狸第二项「跨话题协作」对齐）
 
 ### 10.1 档位面（吸收 §9.11 的三条实测输入）
@@ -604,6 +638,14 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 ### 10.3 与 M-D 的边界
 
 M-C 只迁「活能力」，不动数据迁移（那是 M-D）；M-C 试点中产生的临时实例、临时目录按 M-B 惯例即用即清，生产数据与真实 HOME 不碰。
+
+### 10.4 对 10.2 的实测校准（2026-12-24 18:28 UTC，素狸；证据见 §9.12）
+
+1. **双原语分离** → 成立，但跨话题没有「公屏 handoff」：`handoff` 只作用于同一话题；跨话题的公屏可见原语是 `topic spawn --to --prompt --then`（回传是派单话题里的系统消息，留痕可审计）。两种都实测通过（S3 / S4b）。
+2. **回执双通道** → 建议改口径：「公屏回复 + DM 回执各一条」实测（S4）会让作者被 DM 回执提前叫走——那时公屏回复还没写完，作者的回报也落进私聊折叠区；而 `handoff` 默认不回传（`thenMode=none`），评审人收尾不会再叫作者。建议：**同话题**用 `handoff` 派出、`handoff` 交回（S4b，全公屏、各唤醒一次）；**跨话题**用 `peer send` 显式回传（S1a / S2，私聊即回执）或 `topic spawn --then`（S3）。DM 回执只作补充，不承担「叫醒作者」的职责。
+3. **并行互审验收** → S2 里两位评审人相隔 0.3 秒先后被唤醒并行（同毫秒启动已在 M-B 证过）；各自档位按成员默认 low 解析。要补「两位评审人带不同话题覆盖」的并行用例时，沿用 §9.11 的 L4 做法即可。
+4. **审批流试点** → 同意排在跨话题之后；补一条前提：`ask_user` 在 v2 里会被自动应答（§9.12），审批流用例要确认「需要人拍板」的环节走的是 v2 的审批面，而不是成员的 `ask_user`。
+
 
 
 
