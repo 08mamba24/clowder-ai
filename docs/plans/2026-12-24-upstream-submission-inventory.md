@@ -92,6 +92,19 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 - **家族文档产物**：`docs/stories`、`docs/cat-names`、`review-notes/**`、`assets/avatars/**`、`HANDOFF.md`、启动脚本与 worktree 工具。
 - **已被上游覆盖**：CI `fetch-depth: 0`（上游 `ci.yml` 已有）、`archive-clone.py` Py3.9 兼容、Hub 编辑器空 startupArgs、merge-gate `--repo` pin（上游实现更严）。
 
+## 4.5 上游 CI 的两道硬门槛（下一轮动手前先看这里）
+
+上游 `pnpm check` 有两道守卫会直接决定 PR 能不能进 CI 绿灯，本轮各踩了一次：
+
+- **Directory Size Guard（ADR-010 棘轮）**：以 `packages/api/src` 为根统计每个目录的 `.ts` 文件数（`index.ts` / `.d.ts` 不计），基线取与 `upstream/next` 的 merge-base。**已达 25 个文件的目录不得再增文件**——哪怕只多 1 个也会红。实测 `agents/invocation/` 基线 140 个文件，#2470 新增 `abort-reason.ts` 直接 CI 红。处理方式：把新文件放到唯一消费方所在的 `agents/session-contract/`（17→18，仍在阈值内），内容不变、import 改为同目录相对路径。**动手前先数目标目录的文件数。**
+- **check:capability-tips**：改动 `docs/features/*.md` 且该文档带 `tips_exempt` 时，豁免文本必须**显式续期**（不能与基线逐字相同），否则报 "unchanged tips_exempt cannot cover a new contribution-relevant change"。#2474 因此续期了 F296 的 `tips_exempt`（说明本次只落 provider、成员行的压缩入口随路由 PR 到，故不新增 F296 用户动作）。**改任何带豁免的 feature 文档前先看它的 frontmatter。**
+
+另有一条流程教训：**改动提交内容后必须验远端分支的真实内容**，不能只看工作区。#2470 在 `--amend` 时漏带 import 改写，工作区编译与 65/65 回归全绿，但推上去的那一版 import 仍指向旧路径（会编译失败）。复核方式：
+
+```bash
+gh api "repos/08mamba24/clowder-ai/contents/<path>?ref=<branch>" --jq '.content' | base64 -d
+```
+
 ## 5. 后续里程碑
 
 1. **M1 已提**（`#2474`，分支 `feat/mcode-native-compaction-next`，base `next`）：8 文件 +1006/-5，回归 31/31。
