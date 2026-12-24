@@ -154,6 +154,7 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 - **两条起步路径**：a) 直接在 v2 仓提 issue 带三例线证（不装 Go 也能做，成本最低）；b) 装 Go 工具链 + fork v2 仓直接上修复 PR。
 - **产出**：✅ issue 先行已落地——[clowder-ai#2505](https://github.com/zts212653/clowder-ai/issues/2505)（2026-12-24，含三例线级协议证据、源码级根因定位与修复建议）。
 - **产出**：✅ 修复 PR 也已上——[clowder-ai#2510](https://github.com/zts212653/clowder-ai/pull/2510)（分支 `fix/v2-effort-tier-after-model-switch`，带 mock ACP server 回归测试：修复前红/修复后绿；整包测试全绿，gofmt/vet 干净）。家里拿到 Go 工具链能力（go 1.27.5）。
+- **CI 终态（2026-12-24 14:01 UTC）**：force-push 后新一轮 run 全绿（arch-guard / perf-diff / go-test ubuntu+windows / web-test ×2）——此前旧 run 的 Windows 红未再现，证实为 runner 侧偶发。PR 现等维护者 review。
 
 ### M-B v2 试点深化（素狸继续）
 
