@@ -27,6 +27,7 @@ import {
 import { REBUILD_REPLAY_HEADER } from '../../context/ContextAssembler.js';
 import type { AgentService, MessageMetadata, PreparedProviderRequestV1 } from '../../types.js';
 import { isUserCancelReason } from '../invocation/abort-reason.js';
+import { awaitHostEffortWrite } from '../invocation/host-effort-write.js';
 import {
   type AcpClient,
   AcpProtocolError,
@@ -283,7 +284,12 @@ export function createAcpStdioSessionProvider({
         resumed: boolean,
       ): Promise<string | undefined> => {
         if (!takesEffort) return;
-        const confirm = (effort: string | null) => options?.recordHostEffortApplied?.(session.sessionId, effort);
+        // The store's answer is worth waiting for, but not past the turn's own boundaries: a stop must
+        // end the reply, and a store that does not answer costs only the later undo.
+        const confirm = async (effort: string | null) => {
+          const confirmation = options?.recordHostEffortApplied?.(session.sessionId, effort);
+          if (confirmation) await awaitHostEffortWrite(confirmation, active);
+        };
         const recorded = options?.hostAppliedEffort?.[session.sessionId];
         if (configuredEffort) {
           let wrote = false;
