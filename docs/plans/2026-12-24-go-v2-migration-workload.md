@@ -205,3 +205,40 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 ### 建议顺序
 
 M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后）→ M-D（设计先行）→ K3 决策项穿插。
+
+## 7. Decision Packet：Phase 1 优先级与 K3 决策项（2026-12-24，霜闪 × 素狸联合）
+
+> 方向已由铲屎官拍板（渐进迁 Go、慢慢推进）。Phase 0 双侧盘点与三链 spike 完成。本节是 Phase 1 的执行序与需要铲屎官拍板的决策项。
+
+### 7.1 两条校准（改变了量级判断）
+
+1. **「三座山」→「两座山」**：#12 家族 provider 降为 **K1/S**——本机家族 ACP 载体只剩 mcode（zcode/qoder/trae/fable 均未装），零代码 manifest ≈20 行即接入；effort 缺陷已修（#2510 CI 全绿待维护者）。真正绕不开的只剩 **#1 MCP 治理层（XL）** 与 **#2 记忆+数据迁移（L+数据难题）**。
+2. **#14 signals：? → K2-S**：真源是 markdown + inbox.json 文件，Redis 只是可选索引；MCP 侧无 v1 API 时 refresh-loop warn 后软禁用——**可脱离 v1 独立跑**。
+
+### 7.2 spike 实证汇总（2026-12-24，双侧独立复现）
+
+- 三链全通：① effort 档位（**附带发现并修复 v2 自身 F262 同类缺陷**，PR #2510 CI 全绿待维护者）② `peer send` 跨话题 DM ③ handoff 公屏派单（真 mcode agent 回合内交接 → 自动唤醒 → 公屏回复）
+- #7 ACP 会话取消续用 ✓（resume 线证）；#12 mcode harness **M→S**（零代码插件路径）；#14 signals **?→K2-S**
+- ❌ companion loop **无到期自动唤醒**（past-due 保持 pending；organizer 按 IntervalHours 默认 4h 节奏处理）——作 hold_ball 替代只适合小时级延迟容忍的场景
+
+### 7.3 Phase 1 里程碑（草案 → 待铲屎官排优先级）
+
+| 里程碑 | 内容 | 状态/量级 |
+| --- | --- | --- |
+| **M-A 上游回馈** | #2505 issue + #2510 修复 PR（含回归测试） | ✅ CI 全绿，等维护者 |
+| **M-B 试点深化** | 剩余：scheduler 分钟级、取消后续用、两猫真并行；zcode/qoder harness N/A 关闭 | 素狸继续，S |
+| **M-C 家族高频试点** | effort 修复落地后 M4/M3.1 在 v2 跑真实任务 → 跨话题协作 → 审批流 | M；前置：M-A 合入 |
+| **M-D 数据迁移设计** | Redis 四类活数据 + 记忆三库 + 线程历史（迁移器不导，先设计后动手） | L（设计先行） |
+
+### 7.4 K3 决策项（需铲屎官逐个拍；不拍默认「不搬，v1 fork 兜底」，随时可改）
+
+| 项 | 建议 | 说明 |
+| --- | --- | --- |
+| 原生压缩（F296，v2 无此概念） | 不搬 | v2 侧需 XL 立项；家里 v1 fork 已有完整实现 |
+| custody / hold fence（F280） | 不搬（按 v2 approvals 重设计备查） | v2 approvals + WakePolicy 覆盖部分场景 |
+| rich block | markdown 约定过渡 | 结构化卡片 v2 无对应 |
+| 音频/会议/实时 | 不搬 | 年度使用度 |
+
+### 7.5 今天不答的后果
+
+零阻塞：家里照常跑 v1；Phase 1 按默认序推进 M-B 剩余（素狸）+ M-C 准备（霜闪）；K3 默认全部「不搬」，任何一项随时可改判。
