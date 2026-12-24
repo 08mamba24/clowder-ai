@@ -14,11 +14,12 @@ scope: docs/plans
 ## 0. 结论摘要
 
 - fork 相对上游的差异是 **411 个提交 / 894 个文件**，但**真正可上游的是少数**：绝大多数是「家族自建 provider」「家族内部流程」「家族文档产物」，上游没有对应宿主，提上去等于要求上游接纳整套家族架构。
-- 本轮已提 **4 个 PR + 5 个 issue**：`#2470`（ACP 取消恢复，issue `#2469`）、`#2472`（thread effort 覆盖，issue `#2471`）、`#2474`（mcode 原生压缩 provider，issue `#2473`）、`#2476`（codex 6.1/6.2 档位，issue `#2475`）；另有只提 issue 的 `#2477`（codex MCP 配置表）。
+- 本轮已提 **10 个 PR + 11 个 issue**：翠环 4 条 `#2470`（ACP 取消恢复，issue `#2469`）、`#2472`（thread effort 覆盖，issue `#2471`）、`#2474`（mcode 原生压缩 provider，issue `#2473`）、`#2476`（codex 6.1/6.2 档位，issue `#2475`）；霜闪 6 条 `#2479`/`#2481`/`#2483`/`#2485`/`#2487`/`#2489`；另有只提 issue 的 `#2477`（codex MCP 配置表）。
 - **mcode（MiniMax Code）接入**共拆 4 个 PR：M1 已提（`#2474`），M2/M3/M4 排在其后，详见 §3.1。
 - 有 1 条 bug（codex MCP 配置表）**只能提 issue、不能提 PR**：修复代码在 fork 自建的捆绑归档 tgz 里，上游需要自己重建归档。
 - 上游历史上对家里 PR 的接受信号很清晰：**通用基础设施修复被合并，成员/provider 专属改动被关闭**。这是下面所有取舍的基准。
 - **第二批（霜闪/GLM-5.3-Flash，2026-12-24 下午）**：§3.1 M2/M3/M4 + §3.2 的 4/5/6 已全部提交——PR `#2481`/`#2479`/`#2483`/`#2485`/`#2487`/`#2489`，issue `#2478`/`#2480`/`#2482`/`#2484`/`#2486`/`#2488`。M2/M3/M4 为叠加分支（base `next`，分支内含 M1 提交，M1 合入后逐层 rebase 去重）。
+- **CI 现状（2026-12-24 10:05 UTC）**：10 条 PR 里 **7 条全绿**（`#2470`/`#2474`/`#2476`/`#2479`/`#2481`/`#2485`/`#2487`）；`#2489` 的 Lint 红已定位为 **Biome 门禁**（不是架构守卫）并已修复推送，重跑中；`#2472` 与 `#2483` 各剩一个 `Test (Windows)` 失败——**两个都是上游既有集成用例在网络抖动下的超时，与本 diff 无 import 图交集**，已各带证据在 PR 里请维护者重跑（我们在上游无 admin 权限，无法自行重跑）。
 
 ## 1. 判定基线（先对齐，再谈判）
 
@@ -59,7 +60,7 @@ scope: docs/plans
 | M1 | feat(mcode): native context compaction for MiniMax Code members | 新增 `providers/acp/mcode-native-compaction.ts`（`isMcodeAcpLaunch` + `createMcodeNativeCompaction`）；在 `configured-acp-member.ts` 上挂 3 行 hook；`acp-stdio-leases.ts` 增加 currentness 门控（陈旧成员在触达 ACP 线前被拒）；4 个新回归 + wire fixture | ✅ 已提 PR `#2474`（issue `#2473`）：8 文件 +1006/-5，31/31 回归全绿 |
 | M2 | feat(mcode): compaction route and PDL entry wiring | `native-session-control-routes.ts`：capabilities 端点、`workingDirectory` 贯通、`not_needed` 分支、`contextUsage` 落库、并发闸；`services/types.ts` 增 compaction observation 字段；PDL 成员行「压缩上下文」入口 | ✅ 已提 PR `#2485`（issue `#2484`）：16 文件 +779/-15，红 API 10 败 + web 5 败 → 绿 19/19 + 11/11 |
 | M3 | fix(mcode): compact in the turn's working directory / raise the client timeout | `d327326cd2`（在回合实际目录压缩）+ `fix/native-compaction-request-timeout`（客户端传输超时 30s → 170s，压过服务端两段预算 150s，低于代理 190s） | ✅ 已提 PR `#2487`（issue `#2486`）：2 提交 +245/-25，红 4+1 败 → 绿 25/25 + 12/12 |
-| M4 | feat(F262): let MiniMax Code members take thread effort tiers | `packages/shared/src/cli-effort.ts` 增 `AcpClientLaunch`/mcode 档位；新增 host-effort-write（改放 `session-contract/`，见 §4.5）；ThreadStore effort sidecar；ACP 载体写入档位 | ✅ 已提 PR `#2489`（issue `#2488`）：6 提交（5 个 fork 原提交保留素狸署名 + 1 个上游适配），红 2+13+套件级 → 绿 202/202 + 20/20 + 35/35 |
+| M4 | feat(F262): let MiniMax Code members take thread effort tiers | `packages/shared/src/cli-effort.ts` 增 `AcpClientLaunch`/mcode 档位；新增 host-effort-write（改放 `session-contract/`，见 §4.5）；ThreadStore effort sidecar；ACP 载体写入档位 | ✅ 已提 PR `#2489`（issue `#2488`）：8 提交（5 个 fork 原提交保留素狸署名 + 1 个上游适配 + 1 个架构重塑 + 1 个 Biome 门禁修复），红 2+13+套件级 → 绿 202/202 + 20/20 + 35/35；重塑后 shared 里 client 字面量 0 处、守卫 PASS |
 
 M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 catalog（`cat-cafe-runtime/.cat-cafe/cat-catalog.json`），**未入库**，上游 PR 需说明识别方式是「按启动命令识别」而非「按成员 id」。
 
@@ -67,12 +68,12 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 
 | # | 类型 | 标题 | 来源 | 上游缺口证据 | 移植方式 | Issue | PR | 状态 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | bug | fix(acp): resume a cancelled session by id instead of rebuilding it | `bf09191564` | 上游 `/compact-native` 与 ACP 租约无「显式取消」原因载体；打断后每轮新建会话 | **cherry-pick 零冲突**；7 文件 +342/-7 | `#2469` | `#2470` | ✅ 已提 |
-| 2 | bug | fix(api): scope thread effort controls to local execution | `9ca54583f37` | 上游 `buildEffortRow` 只看 clientId+模型，云端成员被投影出无效控件 | 源码干净落地；测试按上游目录结构重写（+46） | `#2471` | `#2472` | ✅ 已提 |
-| 3 | bug | fix(codex): recognize GPT-6.1/6.2 Ultra and Fast capabilities | `05890bef48` + `ffac5ffe3f` | 上游 `supportsCodexFastModel` 只认 `^gpt-5\.(4\|5\|6)`；`OPENAI_MAX_ULTRA_MODELS` 缺 6.1/6.2 | 手工改快照常量 + 移植用例（4 文件 +82/-1） | `#2475` | `#2476` | ✅ 已提（基线 17 失败 → 57/57 全绿） |
-| 4 | bug | fix(runtime): recognize known legacy BSD process timestamps | `c96a6bcd3a` | 上游 `sameUnixProcess` 只有逐字节比对，无 `sameChineseBsdProcessStart` | 源码干净，测试文件 1 处冲突 | — | — | 待做（每个非 C locale 的 macOS 用户都会踩） |
-| 5 | bug | fix(managed-job): let reconciliation workers release native resources | `bdffcfc266` | 上游仍在 `message` 回调里 `void worker.terminate()`，SQLite worker 拆卸期崩溃 | **cherry-pick 零冲突**（1 文件 3 行） | — | — | 待做（需补一条回归：worker 收到结果后不被强杀） |
-| 6 | bug | fix(api): hold owner fence must accept cross-cat @ handoffs | `1b100c1257` | 上游 `callback-hold-ball-routes.ts:445` 仍用 `targetCats.includes(record.catId)` 把子 hop 与父 hop 比较 | 手工改一行 + 带上游版回归 | — | — | 待做（跨猫 @ 交接现在必 503） |
+| 1 | bug | fix(acp): resume a cancelled session by id instead of rebuilding it | `bf09191564` | 上游 `/compact-native` 与 ACP 租约无「显式取消」原因载体；打断后每轮新建会话 | **cherry-pick 零冲突**；7 文件 +342/-7 | `#2469` | `#2470` | ✅ 已提：cherry-pick 零冲突，红 11 例 4 过/7 败 → 绿 65/65；CI 21/21 全绿（Windows 重跑转绿） |
+| 2 | bug | fix(api): scope thread effort controls to local execution | `9ca54583f37` | 上游 `buildEffortRow` 只看 clientId+模型，云端成员被投影出无效控件 | 源码干净落地；测试按上游目录结构重写（+46） | `#2471` | `#2472` | ✅ 已提：红 16 例 8 过/8 败 → 绿 16/16；CI 20/21，唯一红是上游既有 Windows 集成用例超时（非本 diff），已带证据请维护者重跑 |
+| 3 | bug | fix(codex): recognize GPT-6.1/6.2 Ultra and Fast capabilities | `05890bef48` + `ffac5ffe3f` | 上游 `supportsCodexFastModel` 只认 `^gpt-5\.(4\|5\|6)`；`OPENAI_MAX_ULTRA_MODELS` 缺 6.1/6.2 | 手工改快照常量 + 移植用例（4 文件 +82/-1） | `#2475` | `#2476` | ✅ 已提：基线 17 失败 → 57/57 全绿；CI 20/20 全绿 |
+| 4 | bug | fix(runtime): recognize known legacy BSD process timestamps | `c96a6bcd3a` | 上游 `sameUnixProcess` 只有逐字节比对，无 `sameChineseBsdProcessStart` | 源码干净，测试文件 1 处冲突 | `#2480` | `#2481` | ✅ 已提：源码干净 + 测试按上游布局重写，红 1 败 → 绿 4/4（含真实 macOS `ps` e2e）；CI 21/21 全绿 |
+| 5 | bug | fix(managed-job): let reconciliation workers release native resources | `bdffcfc266` | 上游仍在 `message` 回调里 `void worker.terminate()`，SQLite worker 拆卸期崩溃 | **cherry-pick 零冲突**（1 文件 3 行） | `#2478` | `#2479` | ✅ 已提：3 行修复 + 40 行行为回归（包装 `Worker.prototype.terminate` 计数），红 → 绿 1/1；CI 21/21 全绿 |
+| 6 | bug | fix(api): hold owner fence must accept cross-cat @ handoffs | `1b100c1257` | 上游 `callback-hold-ball-routes.ts:445` 仍用 `targetCats.includes(record.catId)` 把子 hop 与父 hop 比较 | 手工改一行 + 带上游版回归 | `#2482` | `#2483` | ✅ 已提：删 `target_cat_missing` 谓词 + 跨猫准入用例，红 503 → 绿 route 6/6 + seam 11/11；仅剩一个上游既有 Windows 集成用例超时 |
 | 7 | bug（安全） | make ref-keyed account/credential stores prototype-safe | 9 个提交（`1ae90ec909` 等） | 上游 `catalog-accounts.ts` 仍用普通 `{}` + `ref in global`，`__proto__`/`toString` ref 会静默丢号并伪造内建身份 | 需新增 `ref-store.ts`，9 个提交作为一个系列 | — | — | 待做（风险最高，建议先与上游 maintainer 对齐口径） |
 | 8 | bug | refuse to start the runtime from the disposable runtime checkout | `644903b0ed` | 上游 `scripts/runtime-worktree.sh` 无 `ensure_runtime_workspace_boundary` | 需适配上游脚本 | — | — | 待做 |
 | 9 | feature | model-family group mentions（@全体{family}猫） | `6d4275eeae` + `aa67d77f82` + `69f04e536f` | 上游 `AgentRouter.ts` 仍是内联 `collectBreedGroups()`；`cat-display-name.ts` 无 `collectModelFamilyMentionForms` | 需重切（上次 `#2464` 携带 90+ 无关提交被关闭） | — | — | 暂缓：**#2464 已被关闭**，重提前需先与上游确认口径 |
@@ -100,16 +101,18 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 - **Directory Size Guard（ADR-010 棘轮）**：以 `packages/api/src` 为根统计每个目录的 `.ts` 文件数（`index.ts` / `.d.ts` 不计），基线取与 `upstream/next` 的 merge-base。**已达 25 个文件的目录不得再增文件**——哪怕只多 1 个也会红。实测 `agents/invocation/` 基线 140 个文件，#2470 新增 `abort-reason.ts` 直接 CI 红。处理方式：把新文件放到唯一消费方所在的 `agents/session-contract/`（17→18，仍在阈值内），内容不变、import 改为同目录相对路径。**动手前先数目标目录的文件数。**
 - **check:capability-tips**：改动 `docs/features/*.md` 且该文档带 `tips_exempt` 时，豁免文本必须**显式续期**（不能与基线逐字相同），否则报 "unchanged tips_exempt cannot cover a new contribution-relevant change"。#2474 因此续期了 F296 的 `tips_exempt`（说明本次只落 provider、成员行的压缩入口随路由 PR 到，故不新增 F296 用户动作）。**改任何带豁免的 feature 文档前先看它的 frontmatter。**
 
-第二批（霜闪）补三条：
+第二批补三条：
 - **fork 系列往演进过的上游 cherry-pick，先量三方分歧**：上游 ThreadStore/RedisThreadStore 与 fork 系列起点零分歧时整段干净套用；但 thread-member-effort 被 #2472 重构成 GET/PATCH 两处校验，fork 的单点能力判定必须拆成共享 helper 落到**两处**（漏一处 = 名册绿、写入仍 400，被本方回归当场抓住）。
 - **干净合并的 hunk 会夹带未合并 PR 的 import**：fork 上下文行里的 `abort-reason` import（来自未合并的 #2470）被自动合并带进来且无使用点——逐文件核对新增 import 的模块在上游是否真实存在。
 - **新文件落位前数目录**：`host-effort-write.ts` 按唯一消费方改放 `session-contract/`（17 → 18；#2470 合入后 19，仍低于 25）。
 
+第三批（2026-12-24 上午 CI 归因）补四条：
+- **Biome 门禁是全仓扫，不是只看改动文件**：上游 Lint job 跑 `pnpm biome check . --diagnostic-level=error`（实测扫 11418 个文件）。CI 只拦 error 级，warning/info 级不拦——所以「本地 `biome check` 干净」不等于 CI 干净，**必须用 CI 的原命令原参数在仓库根复跑**。#2489 的 Lint 红就是两个文件：`RedisThreadStore.ts` 的 format + `mcode-effort-override.test.ts` 的 organizeImports。
+- **`biome check --write` 会连 warning 级诊断一起修，必须限定文件**：整仓跑 `--write` 时它顺手改了 7 个无关文件，其中 `packages/api/src/config/win32-fs-security.ts` 把 PowerShell 字符串里的 `Microsoft.PowerShell.LocalAccounts\Get-LocalGroup` 反斜杠吃掉（会破坏 Windows SID 查询）。**规矩：Biome 修复只对改动文件跑，且逐行看 diff。**
+- **上游 Windows 集成用例 flaky 的归因四件套**：`Test (Windows)` 的车道跑的是**固定文件集**（与本 diff 无关）；同一用例在同日姊妹 PR 的同车道通过；本 diff 文件与失败文件**无 import 图交集**；基线 `86a7f3c9e1` 自身 CI 绿。四条齐了才判「runner/网络侧」，再请维护者重跑——**我们没有上游 admin 权限**，`gh run rerun` 会被 403 拒绝。
+- **上游 catalog 拉取失败会吃掉集成用例的时间预算**：失败日志里出现 `CATALOG_FETCH_FAILED` / `Machine plugin catalog request failed` 时，native member 探测的 setup 会阻塞约 24s，随后那个用例只剩十几秒，撞上自身 40s 的 abort。这是上游 CI 的韧性缺口，已在 PR 评论里写明根因。
 
-第二批（霜闪）补三条：
-- **fork 系列往演进过的上游 cherry-pick，先量三方分歧**：上游 ThreadStore/RedisThreadStore 与 fork 系列起点零分歧时整段干净套用；但 thread-member-effort 被 #2472 重构成 GET/PATCH 两处校验，fork 的单点能力判定必须拆成共享 helper 落到两处（漏一处 = 名册绿、写入仍 400，被本方回归当场抓住）。
-- **干净合并的 hunk 会夹带未合并 PR 的 import**：fork 上下文行里的 `abort-reason` import（来自未合并的 #2470）被自动合并带进来且无使用点——逐文件核对新增 import 的模块在上游是否真实存在。
-- **新文件落位前数目录**：`host-effort-write.ts` 按唯一消费方改放 `session-contract/`（17 → 18；#2470 合入后 19，仍低于 25）。
+
 
 另有一条流程教训：**改动提交内容后必须验远端分支的真实内容**，不能只看工作区。#2470 在 `--amend` 时漏带 import 改写，工作区编译与 65/65 回归全绿，但推上去的那一版 import 仍指向旧路径（会编译失败）。复核方式：
 
@@ -119,11 +122,12 @@ gh api "repos/08mamba24/clowder-ai/contents/<path>?ref=<branch>" --jq '.content'
 
 ## 5. 后续里程碑
 
-1. **M1 已提**（`#2474`，分支 `feat/mcode-native-compaction-next`，base `next`）：8 文件 +1006/-5，回归 31/31。
-   （本轮另已提 `#2470`/`#2472`/`#2476` 与 issue `#2469`/`#2471`/`#2473`/`#2475`/`#2477`，均 base `next`。）
-2. **M2/M3/M4 已提**（`#2485`/`#2487`/`#2489`）：M2 落地了暂缓的两个路由集成回归；M2/M3/M4 为叠加分支，base `next` 且分支内含前序提交，前序合入后需逐层 rebase 去重。
+1. **M1 已提**（`#2474`，分支 `feat/mcode-native-compaction-next`，base `next`）：8 文件 +1006/-5，回归 31/31，CI 21/21 全绿。
+   （翠环另已提 `#2470`/`#2472`/`#2476` 与 issue `#2469`/`#2471`/`#2473`/`#2475`/`#2477`，均 base `next`。）
+2. **M2/M3/M4 已提**（`#2485`/`#2487`/`#2489`）：M2 落地了暂缓的两个路由集成回归；M2/M3/M4 为叠加分支，base `next` 且分支内含前序提交，前序合入后需逐层 rebase 去重。#2489 已按架构 review 重塑（client 分支下沉为 adapter 声明）并修掉 Biome 门禁。
 3. **§3.2 的 3–6 号已全部提交**（`#2476`/`#2481`/`#2479`/`#2483`）。
-4. **§3.2 第 7 号（原型污染加固）**先与上游 maintainer 对齐口径再动手。
-5. **§3.3 I1** 提 issue，把「整表传入 MCP server」的技术细节交回上游维护者。
+4. **CI 收口待上游重跑**：`#2472` 与 `#2483` 各剩一个 `Test (Windows)` 用例超时（上游既有集成用例，与 diff 无交集），已在 PR 里带证据请维护者重跑；我们在上游无 admin 权限，无法自行 `gh run rerun`。
+5. **§3.2 第 7 号（原型污染加固）**先与上游 maintainer 对齐口径再动手。
+6. **§3.3 I1** 提 issue，把「整表传入 MCP server」的技术细节交回上游维护者。
 
-**退出条件**：当 §3.1 的四个 PR 与 §3.2 的 1–6 号全部提交完毕，且 §3.2 的第 7/8/9 号明确「提交 / 暂缓 / 不做」的结论被上游确认，本轮上提收口。
+**退出条件**：当 §3.1 的四个 PR 与 §3.2 的 1–6 号全部提交完毕、CI 绿灯（重跑后），且 §3.2 的第 7/8/9 号明确「提交 / 暂缓 / 不做」的结论被上游确认，本轮上提收口。
