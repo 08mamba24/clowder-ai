@@ -114,6 +114,11 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 
 
 
+
+第四批（CI 跟踪轮）补两条：
+- **本地验证必须跑 CI 的同一命令原参数**：上游 Lint 的 Biome 是全仓 `biome check . --diagnostic-level=error`（11418 文件），只对改动文件局部复跑会漏掉其他文件的红（本轮 RedisThreadStore 的 format 与测试文件的 import 排序就是这么漏的，被翠环全仓复现抓住）。
+- **`biome check . --write` 连 warning 级一起修**：整仓自动修会破坏无关文件（本轮 PowerShell 字符串反斜杠被吃掉）。规矩：Biome 修复只对 CI 点名的文件跑，且逐行看 diff。
+
 另有一条流程教训：**改动提交内容后必须验远端分支的真实内容**，不能只看工作区。#2470 在 `--amend` 时漏带 import 改写，工作区编译与 65/65 回归全绿，但推上去的那一版 import 仍指向旧路径（会编译失败）。复核方式：
 
 ```bash
