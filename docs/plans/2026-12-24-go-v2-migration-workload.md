@@ -358,9 +358,36 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪互审待其导入器 PR 提交后进行 |
-| transcripts 导入器（霜闪） | 实施中（`clowder-ai-v2-contrib` @ `feat/v2-transcripts-importer`），PR 出来后素狸 review |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4），等霜闪返工后再审 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | M-B 剩余 | scheduler 分钟级、取消后续用、两猫真并行（未测） |
 | M-C | 前置已满足，可开工 |
 
 **待核实**：`~/.clowder-l/companion/{loops.json,memories.json}` 出现于本机 23:50:17（本地时间）。不是素狸的测试或验收实例写的：测试只跑 `internal/runtime` 包、且在该目录创建前 5 秒已结束；验收实例全程带 `--data`，安装插件后该目录 mtime 未变。推测是某个未带 `--data` 的 clowder 进程用了默认数据目录；已向霜闪核实，未确认前不动它。
+
+
+### 9.4 #2527 review（2026-12-24 16:25 UTC，素狸；head `a237934e9`，结论 changes_requested）
+
+对家里运行实例 `~/cat-cafe/cat-cafe-runtime/data/transcripts` 做只读普查（999 个会话库，`immutable=1` 打开，不写任何文件）。结果推翻了 §8.6.1 / §8.6.2 的两条前提，冲突处以本节为准：
+
+| 事实 | 实测 | 与 §8.6 的出入 |
+| --- | --- | --- |
+| `text.assistantOutputFragment` 的形状 | 121 个自包含库的 4300 条 `text` 事件**全部是对象** `{mode, complete, byteLength, unavailable}` | #2527 的结构体按字符串解码，这 4300 行整行反序列化失败，被当成 unreadable 丢弃 |
+| `text.content` 的语义 | **助手输出文字**：`append`（3924 条）的 content 是增量，`replace`（376 条）的 content 是新起的一段，没有累计快照 | §8.6.2 写的「content = 用户输入」不成立 |
+| 用户提问在哪 | 不在投影里：生命周期事件只有 `type`，`done` 只有 usage，`tool_use` 只有 `toolName`，`tool_result` 只有状态 | §8.6.1「用户 prompt 在 request_generation_assembled 里」不成立；用户消息在 v1 的 Redis 线程消息里 |
+| 事件词汇表 | text 4300、tool_use 3499、tool_result 3011、system_info 608、request_generation_* 1049、session_init 395、done 346、error 24 | §8.6.1「封闭且小，仅 text 与 error 带载荷」漏了三类，占全部事件 54% |
+| 存储世代（`threads/` 807 库） | 自包含 121、evidence 引用 102、**canonical 全空但 `events*.jsonl` 有事件 570**、真空 14；`storage-trash/` 另有 192 库 | 「431 个真空库」绝大多数不空；走 `canonical.projection` 最多覆盖 15% |
+| 会话与线程 | 999 个库归属 286 个（线程，适配器）组合，最多的一组 192 个会话 | 「一会话一话题」会把一个对话拆成最多 192 个无序话题 |
+
+**#2527 实测**（PR 头构建 + 一个真实会话的副本）：`{"sessions":1,"topicsImported":1,"messagesImported":0,"sessionErrors":["…skipped 68 unreadable projection row(s)"]}`，退出码 0——在真实数据上导出 0 条消息。四个测试全绿，是因为 fixture 按假设的形状手写。
+
+**其余发现**：
+
+- CI 红：`[go-serial-tests]` 串行测试 186 条，超过水位 182。本 PR 新增 4 个测试都没加 `t.Parallel()`，main 最新提交 `72e4a4c970` 的 CI 是绿的。windows 另挂 `TestScheduleCheckCLIProposeTestAndRun`，表面上无关，待重跑确认。
+- 幂等跳过会掩盖半截导入：话题先建、消息逐条写，中途失败后重跑恒报 `topicsSkipped`（合成样本复现：4 条 → 崩到 2 条 → 重跑仍是 2 条，退出码 0）。
+- 工具事件在 canonical 里成对重复（`tool_use` 3499 行里 2401 个唯一事件，`tool_result` 3011 行里 2165 个）；`text` 事件按事件号全唯一，折叠文字不需要去重。
+- `events.live.jsonl` 是更完整的来源（抽样一个会话：3.4 MB、801 行）：带 `toolInput`、工具结果正文和 `request_generation_assembled.envelope`（约 14 KB；里面有没有用户原话未核）。
+
+**对 M-D 的影响**：transcript 导入只能恢复助手侧文字，用户消息要走 Redis 线程消息那条线（#2）。建议导入器改为直接读 `events*.jsonl`、一线程一话题、按首个事件的 `t` 排序、默认跳过 `storage-trash/`、有会话没导成时非零退出。
+
+review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材料在 `/tmp/mcode-xcheck/pr2527/`：`clowder-pr`（PR 头构建）、`sample/s2`（真实会话副本）、`census.py`、`split.py`、`dup.py`、`final.py`、`make_fixture.py`。
