@@ -84,9 +84,9 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 | # | 标题 | 原因 | 状态 |
 | --- | --- | --- | --- |
 | I1 | codex CLI 会拆分带引号的 dotted `--config` 路径，MCP server 应以整表传入 | 修复代码在 fork 自建的 `official.agent-codex/0.2.0-alpha.14.1` 归档内，上游发的是 `0.2.0-alpha.14`；仓库源码无法表达该修复，上游需自行重建归档 | ✅ 已提 issue `#2477` |
-| I2 | [Bug] 跨话题私聊「静默回镜」在不支持 steer 的 ACP 适配器上既不注入也不排队，原作者收不到回复 | 修复点在 `engine/execute_finalize.go` 的收尾路径，排队语义与防乒乓边界要先和上游对齐；先用 issue 报告 | 草稿备提（`2026-12-24-upstream-issue-drafts.md` 草稿 1） |
-| I3 | [Bug] ACP 成员的 ask_user 问卷走 `session/request_permission`，被自动选第一项，到不了人 | 涉及「问卷 vs 工具授权」的区分口径与转审批面的设计取舍 | 草稿备提（草稿 2） |
-| I4 | [Feature] 话题档位覆盖与模型档位表不兼容时，账面带上请求值 / 实际值 / 不兼容标记 | 现状已 fail-closed，只是不可见；小改进，看上游意愿 | 草稿备提（草稿 3） |
+| I2 | [Bug] 跨话题私聊「静默回镜」在不支持 steer 的 ACP 适配器上既不注入也不排队，原作者收不到回复 | 修复点在 `engine/execute_finalize.go` 的收尾路径，排队语义与防乒乓边界要先和上游对齐；先用 issue 报告 | ✅ 已提 issue `#2543`（草稿：`2026-12-24-upstream-issue-drafts.md` 草稿 1） |
+| I3 | [Bug] ACP 成员的 ask_user 问卷走 `session/request_permission`，被自动选第一项，到不了人 | 涉及「问卷 vs 工具授权」的区分口径与转审批面的设计取舍 | ✅ 已提 issue `#2544`（草稿 2） |
+| I4 | [Feature] 话题档位覆盖与模型档位表不兼容时，账面带上请求值 / 实际值 / 不兼容标记 | 现状已 fail-closed，只是不可见；小改进，看上游意愿 | ✅ 已提 issue `#2545`（草稿 3） |
 
 ## 4. 明确不上提的（及原因）
 

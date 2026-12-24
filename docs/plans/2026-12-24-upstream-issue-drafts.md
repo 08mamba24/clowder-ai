@@ -1,15 +1,16 @@
-# 上游 issue 草稿（2026-12-24，素狸；三份，均未提交）
+# 上游 issue 草稿（2026-12-24，素狸；三份，已提交 [#2543](https://github.com/zts212653/clowder-ai/issues/2543) / [#2544](https://github.com/zts212653/clowder-ai/issues/2544) / [#2545](https://github.com/zts212653/clowder-ai/issues/2545)）
 
 - **来源**：Go v2 迁移评估的实测——档位回归 §9.11、跨话题协作 §9.12、审批流 §9.13（见[评估文档](./2026-12-24-go-v2-migration-workload.md)）。
-- **状态**：**草稿，未提交**。发之前过四道：① 上游 main 是否已经改到这几处（行号按 `8e06dea5fd`）；② 霜闪核过口径；③ 铲屎官没有叫停；④ 正文里没有家里内部称呼与临时实例标识。
+- **状态**：**已提交**（2026-12-24 19:37 UTC，账号 08mamba24）：草稿 1 → [#2543](https://github.com/zts212653/clowder-ai/issues/2543)、草稿 2 → [#2544](https://github.com/zts212653/clowder-ai/issues/2544)、草稿 3 → [#2545](https://github.com/zts212653/clowder-ai/issues/2545)，三份均 OPEN、零回复。发前四道都过了：main `8e06dea5fd` 的 16 处行号由霜闪逐个 `git show` 核过；口径按 `fcaf298fed`；铲屎官未叫停；正文已去标识。发出前查重（request_permission / ask_user / mirrorQuietDMReply / effort_unsupported / steer 等关键词，含已关闭 issue）无重复。
+- **发出版与草稿的差别**：去掉脚手架行与文件级头尾；草稿 2 的「该由上游定」改成对维护者说话的「想看维护者的意向」，交叉引用 [#2543](https://github.com/zts212653/clowder-ai/issues/2543)，并补了一句「方向 A 若要做估计要先走 RFC」；草稿 1 补了一句「需要的话可以补最小复现单测」。标签因无仓库权限没带上（`--label` 失败后回退）。
 - **复现环境（三份共用，已去标识）**：macOS arm64；clowder 由 main `8e06dea5fd` 自行构建（`clowder version` → `clowder dev (darwin/arm64)`）；mcode 0.8.8 经 ACP 接入，用的是官方 mcode 插件 PR（zts212653/clowder-ai-plugins#1，待合并）的一个只差二进制名的追踪包装；独立临时数据目录；`DO_NOT_TRACK=1`。
-- **提交后回填**：把 issue 号写回本文件各草稿标题下，以及[提交清单](./2026-12-24-upstream-submission-inventory.md) §3.3 的 I2–I4。
+- **提交后回填**：✅ 已回填（本文件各草稿标题下、提交清单 §3.3、评估文档 §9.11 / §9.12）。
 
 ---
 
 ## 草稿 1 · [Bug] 跨话题私聊的「静默回镜」在不支持 steer 的 ACP 适配器上既不注入也不排队，原作者收不到回复
 
-对应提交清单 I2。issue 号：未提交。
+对应提交清单 I2。issue 号：[#2543](https://github.com/zts212653/clowder-ai/issues/2543)。
 
 **模板**：Bug / 报告问题（`.github/ISSUE_TEMPLATE/bug_report.yml`）
 
@@ -60,7 +61,7 @@
 
 ## 草稿 2 · [Bug] ACP 成员的 ask_user 问卷走 session/request_permission，被自动选了第一项，到不了人
 
-对应提交清单 I3。issue 号：未提交。
+对应提交清单 I3。issue 号：[#2544](https://github.com/zts212653/clowder-ai/issues/2544)。
 
 **模板**：Bug / 报告问题
 
@@ -109,7 +110,7 @@
 
 ## 草稿 3 · [Feature] 话题档位覆盖与模型实时档位表不兼容时，希望账面看得出「请求值 / 实际值 / 不兼容」
 
-对应提交清单 I4。issue 号：未提交。
+对应提交清单 I4。issue 号：[#2545](https://github.com/zts212653/clowder-ai/issues/2545)。
 
 **模板**：Feature / 功能建议（`.github/ISSUE_TEMPLATE/feature_request.yml`）
 
