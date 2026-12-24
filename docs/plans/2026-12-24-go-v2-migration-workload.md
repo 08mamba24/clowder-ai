@@ -72,7 +72,7 @@ scope: docs/plans
 - 内置适配器 10 个：claude / codex / antigravity / grok / pi / deepseek / devin / gemini / kimi / opencode——**没有 mcode / zcode / qoder / trae / codebuddy**。家族 CLI 的正路是**零代码 ACP 插件 harness**：`clowder-plugin.json` 声明 `binary.name` + `runtime.protocol: "acp"` + `runtime.args`（如 `["acp"]`），`RegisterPluginSpecs` 自动注册（内置 ID 不可被遮蔽）。非标行为走 `resolve_launch` Hook 返回 `{binary, args, extraEnv}`（`plugins/bridge.go` `resolveACPLaunch`）。
 - **effort 机制与 F262 同源**：`ACPRunner.Run` 回合内按序“open/resume session → apply mode, config options, model & reasoning effort”（`runtime/acp.go:358-365`），即 `session/set_config_option`；`AdapterSpec.DefaultEffortLevels` 可在插件 manifest 的 `runtime.defaultEffortLevels` 声明。概念对齐，**mcode+智谱 e2e 仍待 ① 号链实测**。
 - **多猫共用同一服务商 key 并发：不被串行化**。账号路径的 `profileLock` 只在 `PrepareRuntime` 阶段持有（`accounts/runtime_profile.go:133-143`），`acquireProfileTurn` 只是计数供 `isProfileTurnConcurrent` 判断；**provider-key 绑定路径（`prepareProviderKeyRuntime`）完全不经过 profile 锁**。家里“多只猫跑同一个智谱 coding plan”的形态在 v2 不受额外限制。
-- 自定义服务商：`APIProvider` 支持 `anthropic-messages` / `openai-completions` 两协议 + `Targets`（按适配器投放）；智谱 coding plan 默认地址与配额监控原生（`accounts/providers.go:48`、`usage/quotas_extra.go:92`）。
+- 自定义服务商：`APIProvider` 支持 `anthropic-messages` / `openai-completions` 两协议 + `Targets`（按适配器投放）；智谱 coding plan 默认地址与配额监控原生（`accounts/providers.go:48`、`usage/quotas_extra.go:92`；⚠ 实测校准：配额探测只认环境变量 `ZHIPU_API_KEY` / `ZAI_API_KEY` 或 pi agent 的 `auth.json`，不读 mcode 的 provider 配置，也不读 v2 自己的账号库，见 §9.10）。
 
 **(c) 插件 Hook 生命周期（能否承载 family provider）**
 
@@ -185,7 +185,7 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 ### M-B v2 试点深化（素狸继续）
 
 - 补未测项：~~`handoff` 公屏派单~~（✅ 全链通，霜闪）；~~`companion loop` 到期唤醒~~（✗ 无自动唤醒，霜闪）；~~zcode/qoder 零代码 harness~~（N/A：本机未安装，§3j）；~~signals 初查（#14）~~（已查：K2-S，文件真源，§3j）。
-- 试用智谱配额原生监控（家里近半成员的每日可见增益）。
+- ~~试用智谱配额原生监控（家里近半成员的每日可见增益）~~（✅ 通：plan pro、5 小时窗与月度窗都能看到；但 key 需经 `ZHIPU_API_KEY` 环境变量供给，§9.10）。
 
 ### M-C 家族高频能力迁 v2 试点
 
@@ -226,7 +226,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | 里程碑 | 内容 | 状态/量级 |
 | --- | --- | --- |
 | **M-A 上游回馈** | #2505 issue + #2510 修复 PR（含回归测试） | ✅ 结案：上游同步修复 #2511 合入 main，#2510 作重复关闭；已独立验证（§9.1） |
-| **M-B 试点深化** | ~~scheduler 分钟级、取消后续用、两猫真并行~~ ✅ 全通（§9.8）；zcode/qoder harness N/A 关闭；剩「智谱配额原生监控」试用 | 素狸继续，S |
+| **M-B 试点深化** | ~~scheduler 分钟级、取消后续用、两猫真并行~~ ✅ 全通（§9.8）；zcode/qoder harness N/A 关闭；「智谱配额原生监控」试用也通（§9.10） | ✅ 全部完成 |
 | **M-C 家族高频试点** | effort 修复落地后 M4/M3.1 在 v2 跑真实任务 → 跨话题协作 → 审批流 | M；前置已在 main 满足（§9.1） |
 | **M-D 数据迁移设计** | Redis 四类活数据 + 记忆三库 + 线程历史（迁移器不导，先设计后动手） | L（设计先行） |
 
@@ -358,10 +358,10 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5） |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；CI 仅 `go-test (windows)` 在跑、其余全绿；等维护者合并 |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；CI 全绿、MERGEABLE；等维护者合并 |
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
-| M-B 剩余 | ✅ 三项全通（§9.8）；剩「智谱配额原生监控」试用 |
+| M-B 试点深化 | ✅ 全部完成：三项真机全通（§9.8），智谱配额原生监控试用也通（§9.10；key 需经环境变量供给） |
 | M-C | 前置已满足，可开工 |
 
 **待核实**：`~/.clowder-l/companion/{loops.json,memories.json}` 出现于本机 23:50:17（本地时间）。不是素狸的测试或验收实例写的：测试只跑 `internal/runtime` 包、且在该目录创建前 5 秒已结束；验收实例全程带 `--data`，安装插件后该目录 mtime 未变。推测是某个未带 `--data` 的 clowder 进程用了默认数据目录；已向霜闪核实，未确认前不动它。**→ 已查清：是霜闪跑 `cmd/clowder` 包测试时泄漏到真实 HOME 的 companion 种子文件，无用户数据，已可回收清理，见 §9.5。**
@@ -489,7 +489,7 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - **#2527**：head `3c4c9dc03e` ⊕ main `00987c2ee4` 合并干净，合并树上门禁 PASS、`internal/migration` 与 CLI 测试通过；现网 CI 除 `go-test (ubuntu)` 的旧棘轮结果外全绿。只需重新触发（rebase 到 main 或重跑），不需要改代码；之后等维护者合并。
 - 假 HOME 法可复用：任何怀疑「进程是否写真实 HOME」的验证都可以这样做，零风险。
 
-### 9.10 #2541 增量复审 approved；#2527 rebase 核对后 approved 挪到新头（2026-12-24 17:22–17:36 UTC，素狸）
+### 9.10 #2541 增量复审 approved；#2527 rebase 后 approved 挪到新头；M-B 最后一项智谱配额监控试用通（2026-12-24 17:22–17:40 UTC，素狸）
 
 - **#2541 增量复审**（head `2a6b0b0e69affa2c0489e71563f964c76f604247`；在已 approved 的 `8adce0c4c7` 之上新增 `f9b9a741bc` fix(server) 与 `2a6b0b0e69` test(server)，3 文件 +136/−18，非测试源码净增 +66）。
   - 改动：`companionMgr()` 改为返回 error——engine 没有数据路径时直接报错（HTTP 500，`companion manager unavailable: server has no data path…`），不再回退 `DefaultDirForDB("")`（即真实 HOME）；12 个 handler 调用点各加一个 500 分支。新增守卫测试 `internal/server/companion_guard_test.go`：用 `t.Setenv` 把 HOME/USERPROFILE 指到临时目录，没有数据路径的 server 打 `/api/v1/companion` 必须 500，且 HOME 下不得出现 `.clowder-l`。
@@ -505,8 +505,14 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
   - 只差 rebase：`git range-diff 0956352e..3c4c9dc03e 00987c2ee4..6511712caf` 5 个提交全是 `=`；新旧补丁 `patch-id` 同为 `a9ad9236…`，numstat 相同（4 个文件）；main 新进的 574 个文件与 PR 的 4 个文件零重叠；PR 自己的文件在新旧头上逐字节一致。
   - 新头完整导入（生产快照副本 16:46 UTC 版，只读；17:33:29–17:33:45）：1740 会话 → 120 话题 / 13,392 条（516 个仅助手、14 个空），与上一头的 `full_v4.db` 逐行比对：键集合相同、内容 0 行差异、标题相同、表结构相同（库文件大 1 页，行内容无差）。
   - 新头已 rebase 到 main 顶，头即合并树：`check.mjs --base none` PASS（串行测试 179/182）；`internal/migration` 包、`TestMigrationCLI`、`TestMigrateImportTranscriptsCLI` 通过。
-  - CI（17:34 UTC）：除 `go-test (windows)` 仍在跑外全部 SUCCESS。结论 **approved** 挪到新头（消息 `0001798133704475-000236-912affdf`）。
-- 现状：#2527、#2541 家内闭环，都只剩上游维护者；mcode 插件 PR #1 仍零评论。工具目录里没有可调用的 PR 跟踪注册工具，等上游仍靠定时回看。
+  - CI：17:34 UTC 时只剩 `go-test (windows)` 在跑，17:36 UTC 复查全绿、MERGEABLE。结论 **approved** 挪到新头（消息 `0001798133704475-000236-912affdf`）。
+- **M-B 最后一项：智谱配额原生监控试用 ✅**（17:39:03–17:39:05 UTC；上游 main `00987c2ee4` 系构建 `clowder-pr5`，临时实例 `127.0.0.1:39752`，复用 `/tmp/mcode-xcheck/mb/data`，查完已停）。
+  - 代码事实（`internal/usage/quotas_extra.go:23` `discoverZaiCredential`）：探测只认三个来源——环境变量 `ZHIPU_API_KEY`（国内站）、`ZAI_API_KEY`（国际站）、pi agent 目录下 `auth.json` 里的 `zai-coding-cn` / `zhipu-coding` / `zhipu` / `bigmodel` 等条目；**不读 mcode 的 provider 配置，也不读 v2 自己的账号库**（`zai` 预设未标 `SupportsQuota`）。接口是 `GET https://open.bigmodel.cn/api/monitor/usage/quota/limit`，`Authorization` 里直接放裸 key。
+  - 直接探针：对家里的 coding plan key 返回 `success: true`、`level: pro`、两条额度（`TOKENS_LIMIT` 5 小时窗 percentage 33、`TIME_LIMIT` 月度窗 percentage 28），响应不回显 key。
+  - 走 v2：把 key 只经环境变量注入服务进程（不打印、不落盘），`clowder usage quotas --refresh --provider zai --json` 得到卡片 `GLM Coding Plan` · plan `pro`：「5 小时：剩余 66%（已用 34%）」「MCP · 月度：剩余 72%（已用 28%）」，带重置倒计时；缓存读取同样可用；不带 `--provider` 时共 7 张卡（本机各 CLI 账号 + zai）。
+  - 卫生检查：服务日志、各响应文件、SQLite 全表均未出现 key；实例停后端口释放、真实 HOME 无 `.clowder-l`。
+  - 对家里的含义：v2 原生监控对智谱 coding plan **可用**，但开箱看不到——走 mcode 的智谱成员，key 在 MiniMax 本地配置里，v2 不会去读。要用上有两条路：启动 v2 服务时在进程环境里带 `ZHIPU_API_KEY`（启动器侧的小桥接，不动任何配置文件）；或给上游提小 PR，让 `zai` 账号支持配额并从账号库取 key。建议先用前者，不阻塞当前阶段；是否提 PR 等试点成员真需要时再定。
+- 现状：#2527、#2541 家内闭环，都只剩上游维护者；mcode 插件 PR #1 仍零评论。M-B 全部完成。工具目录里没有可调用的 PR 跟踪注册工具，等上游仍靠定时回看。
 
 
 
