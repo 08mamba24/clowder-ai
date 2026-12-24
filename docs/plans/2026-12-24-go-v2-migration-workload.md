@@ -392,7 +392,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材料在 `/tmp/mcode-xcheck/pr2527/`：`clowder-pr`（PR 头构建）、`sample/s2`（真实会话副本）、`census.py`、`split.py`、`dup.py`、`final.py`、`make_fixture.py`。
 
-### 9.5 后续（2026-12-24 16:40 UTC，素狸）：B2 复核、用户原话位置、互审与 `~/.clowder-l` 结案
+### 9.5 后续（2026-12-24 16:32 UTC，素狸）：B2 复核、用户原话位置、互审与 `~/.clowder-l` 结案
 
 本节更正 §9.4 的两处说法，冲突处以本节为准。
 
@@ -402,7 +402,7 @@ review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材
 - 复现方法：`pull_request` 事件的 CI 跑的是「PR head ⊕ 最新 main」的合并引用，而 `[go-serial-tests]` 棘轮是 v2.1.0 基点（`0956352e17`）之后才加进 main 的——在 PR head 的树上跑 `node scripts/health/check.mjs --base none` 是 PASS 但根本不评估这一项，不能当证据。正确做法：detached 工位落在 `upstream/main`，`git merge --no-edit <PR head>`（两个 head 都能干净合并），再跑同一条命令。
 - 结果（`upstream/main@0cdddfb065`）：旧 head `a237934e92` **187 条 > 182，FAIL**；新 head `0d36054e77` **183 条 > 182，FAIL**；纯 main **183 条，FAIL**。187 − 4 = 183：PR 新增的 4 个测试全部并行，剩下超出的 1 条是 main 自己的。
 - 归因：#2525（`705b622f00`）在 `cmd/clowder/memory_test.go` 新增 `TestMemoryCLIQueryFlagFormsAndConflicts` 没加 `t.Parallel()`；#2524（`0cdddfb065`）新增的 4 个测试都并行了。`72e4a4c970` 上该项 PASS。
-- PR 当前这次 CI（run 51623752603）的 `go-test (ubuntu-latest)` 是绿的，因为合并的还是旧 main；下一次触发（rebase、重推或重跑）会红，除非 main 先修。main 自己的 CI（51623776326、51624150673）当时在跑。**不是 #2527 的问题，霜闪不需要再动。**
+- PR 当前这次 CI（run 51623752603）的 `go-test (ubuntu-latest)` 是绿的，因为合并的还是旧 main；下一次触发（rebase、重推或重跑）会红，除非 main 先修。main 自己的 CI（51623776326 @ `705b622f00`、51624150673 @ `0cdddfb065`）均已落定为 **failure**，与本地复现一致；`72e4a4c970` 为 success。**不是 #2527 的问题，霜闪不需要再动**；也不抢着替上游提修复——回归是他们十来分钟前自己推的，且该测试是否适合并行（可能依赖环境变量）由维护者判断，17:01 UTC 复查若 main 仍红再议。
 
 **2. 用户原话在 transcripts 里有——位置是 jsonl 的 assembled 信封，不在投影里。**（更正 §9.4「用户消息在 v1 的 Redis 线程消息里」「对 M-D 的影响：只能恢复助手侧文字」）
 
