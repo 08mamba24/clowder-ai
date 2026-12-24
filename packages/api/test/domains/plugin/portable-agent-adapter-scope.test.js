@@ -3,8 +3,11 @@ import { test } from 'node:test';
 import { catRegistry } from '@cat-cafe/shared';
 import '../../helpers/setup-cat-registry.js';
 import { HostProviderLaunchRejected } from '../../../dist/domains/cats/services/agents/session-contract/types.js';
+import {
+  hasNativeAttachmentBlocks,
+  projectNativeLaunch,
+} from '../../../dist/domains/plugin/declared/agent-adapter/launch/project-agent-native-launch.js';
 import { assertPortableMemberAccess } from '../../../dist/domains/plugin/declared/agent-adapter/portable-agent-adapter-scope.js';
-import { projectNativeLaunch } from '../../../dist/domains/plugin/declared/agent-adapter/launch/project-agent-native-launch.js';
 
 const ref = { pluginId: 'official.agent-agy', contributionId: 'agy' };
 // AGY Native members carry no agentProvider: their legacy `google` + `agy` CLI config resolves to the plugin.
@@ -14,6 +17,16 @@ catRegistry.register(role, { id: role, carrier: 'cli', clientId: 'google', cli: 
 catRegistry.register(explicitRole, { id: explicitRole, carrier: 'cli', agentProvider: 'plugin:official.agent-agy/agy' });
 const image = { type: 'image', url: '/uploads/fixture.png', mediaType: 'image/png' };
 const file = { type: 'file', url: '/uploads/fixture.txt', mediaType: 'text/plain' };
+const quote = {
+  type: 'context_attachment',
+  attachment: {
+    v: 1,
+    id: 'quote-1',
+    kind: 'quote',
+    text: 'fixture quoted text',
+    source: { kind: 'message', threadId: 't1', messageId: 'm1' },
+  },
+};
 const native = { readOnly: false, nativeLaunch: true };
 
 function refusal(catId, context, profile) {
@@ -78,6 +91,49 @@ test('a carrier that cannot take attachments is refused with its own reason inst
   const bare = refusal(role, { nativeLaunch: { unsupportedFeatures: true } }, native);
   assert.equal(bare.reason, 'launch_features_unsupported');
   assert.match(bare.message, /启动特性/);
+});
+
+test('host-serialized context_attachment blocks are accepted without flagging unsupported native attachments', () => {
+  const project = (contentBlocks, acceptsNativeImages = false) =>
+    projectNativeLaunch(
+      role,
+      { contentBlocks, hostSessionId: 'session' },
+      false,
+      acceptsNativeImages,
+      false,
+      false,
+      true,
+    );
+
+  const quoteOnly = project([quote]);
+  assert.equal(quoteOnly.unsupportedFeatures, false);
+  assert.equal('unsupported' in quoteOnly, false);
+  assert.equal('unsupportedAttachments' in quoteOnly, false);
+  assert.doesNotThrow(() => assertPortableMemberAccess(role, ref, { nativeLaunch: quoteOnly }, native));
+
+  const quoteWithText = project([{ type: 'text', text: 'follow up' }, quote]);
+  assert.equal(quoteWithText.unsupportedFeatures, false);
+  assert.doesNotThrow(() => assertPortableMemberAccess(role, ref, { nativeLaunch: quoteWithText }, native));
+
+  const quoteWithImageAllowed = project([quote, image], true);
+  assert.equal(quoteWithImageAllowed.unsupportedFeatures, false);
+
+  const quoteWithFile = refusal(role, { nativeLaunch: project([quote, file]) }, native);
+  assert.equal(quoteWithFile.reason, 'attachments_unsupported');
+  assert.deepEqual(project([quote, file]).unsupportedAttachments, ['file']);
+  assert.match(quoteWithFile.message, /未获准为当前成员的载体传入文件附件/);
+
+  const quoteWithUnsupportedImage = refusal(role, { nativeLaunch: project([quote, image], false) }, native);
+  assert.equal(quoteWithUnsupportedImage.reason, 'attachments_unsupported');
+  assert.deepEqual(project([quote, image], false).unsupportedAttachments, ['image']);
+
+  assert.equal(hasNativeAttachmentBlocks(undefined), false);
+  assert.equal(hasNativeAttachmentBlocks([{ type: 'text', text: 'hi' }]), false);
+  assert.equal(hasNativeAttachmentBlocks([quote]), false);
+  assert.equal(hasNativeAttachmentBlocks([{ type: 'text', text: 'hi' }, quote]), false);
+  assert.equal(hasNativeAttachmentBlocks([quote, file]), true);
+  assert.equal(hasNativeAttachmentBlocks([quote, image]), true);
+  assert.equal(hasNativeAttachmentBlocks([{ type: 'code', code: 'x' }]), true);
 });
 
 test('each other launch refusal names one cause and keeps its reviewable wording', () => {

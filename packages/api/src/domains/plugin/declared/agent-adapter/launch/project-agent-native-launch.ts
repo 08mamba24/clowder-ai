@@ -15,6 +15,19 @@ export type NativeLaunchUnsupportedFeature =
   | 'cli_config_args'
   | 'attachments';
 
+/**
+ * Blocks the Host already serializes into the text prompt (never sent as native carrier attachments).
+ * `context_attachment` covers quote/thread/work/workspace_file/asset/media/project-screening references
+ * formatted as `<context_attachments>...</context_attachments>` by `appendContextAttachmentsToPrompt`.
+ */
+export function isHostPromptSerializedBlock(block: { readonly type: string }): boolean {
+  return block.type === 'text' || block.type === 'context_attachment';
+}
+
+export function hasNativeAttachmentBlocks(blocks?: readonly { readonly type: string }[]): boolean {
+  return Boolean(blocks?.some((block) => !isHostPromptSerializedBlock(block)));
+}
+
 export function projectNativeLaunch(
   catId: string,
   options: HostOptions | undefined,
@@ -49,11 +62,12 @@ export function projectNativeLaunch(
           callbackEnv: options.callbackEnv,
         } as const)
       : undefined;
-  // Message block types the carrier cannot take natively; images count only once the plan declares them.
+  // Message block types the carrier cannot take natively; host-serialized context_attachment blocks travel in prompt text,
+  // and images count only once the plan declares them.
   const unsupportedAttachments = [
     ...new Set(
       (options.contentBlocks ?? [])
-        .filter((block) => block.type !== 'text' && !(acceptsNativeImages && block.type === 'image'))
+        .filter((block) => !isHostPromptSerializedBlock(block) && !(acceptsNativeImages && block.type === 'image'))
         .map((block) => block.type),
     ),
   ];
