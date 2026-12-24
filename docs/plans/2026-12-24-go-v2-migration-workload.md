@@ -661,7 +661,7 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 1. **拓扑定通道**（双原语分离成立，但跨话题没有公屏 handoff）：同话题 = `handoff` 派出、`handoff` 交回（全公屏、各唤醒一次；`thenMode=none` 不回传，正好防双叫醒）；跨话题 = `peer send` 显式回传（私聊即回执，S1a/S2 有排队兜底）或 `topic spawn --to --prompt --then`（回传是派单话题的系统消息，留痕可审计，S3）。
 2. **回执纪律**：DM 回执只作补充，不承担「叫醒作者」的职责——实测双通道（公屏回复 + DM 回执）会让作者被 DM 提前叫走、回报落进私聊折叠区（S4）。纯文字回复不排队不唤醒（mcode ACP 不声明 steer 能力，`mirrorQuietDMReply` 只试 steer 不兜底，execute_finalize.go:726）= 掉球路径；评审结论必须走显式回传原语。
 3. **并行互审验收**（M-B 已证原语）：两成员同毫秒 `turn.start` 不串行 + 各自档位按 §10.1 解析顺序正确；「评审人带不同话题覆盖」的并行用例沿用 §9.11 L4 做法。
-4. **审批流试点前置**：`ask_user` 在 v2 客户端被自动应答（`session/request_permission` → auto-approve，acp_session.go:94），到不了人。「需要人拍板」的环节必须走 v2 审批面；审批流用例单独成例，不与跨话题混。
+4. **审批流口径（已实测闭环，§9.13）**：`ask_user` 在 v2 客户端被自动应答（`session/request_permission` → auto-approve，acp_session.go:94），到不了人——「需要人拍板」的环节必须走 v2 审批面。已验证形态：① `clowder ask` 拍板卡（话题转待拍板 + 进收件箱 → 人选项带附言 → 公屏回执唤醒成员按方案实现）；② `clowder schedule propose`（批准后服务端执行，execStatus/execSummary 齐全；拒绝带原因 → 成员收手不重提）。⚠ 家里的合并闸映射 = 评审人收尾发拍板卡（合并 / 打回修改 / 先放着），人选完回执自动叫醒对应成员；**不要走 `handoff --then human`**——单棒交接里它被 `engine/post_handoff.go:306` 归一成空，且「停给人看」没有专门话题状态（只是 idle + 未读）。
 
 ### 10.3 与 M-D 的边界
 
