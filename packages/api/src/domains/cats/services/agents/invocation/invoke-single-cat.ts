@@ -1168,7 +1168,7 @@ export async function prepareInvocationExecutionBinding(
       allowDefaultWorkspace: Boolean(declaredImplementation?.key.startsWith('plugin:')),
     });
     input.signal?.throwIfAborted();
-    const [effort, speed] = await Promise.allSettled([
+    const [effort, speed, applied] = await Promise.allSettled([
       preflightRace(
         Promise.resolve().then(() => deps.threadStore?.getMemberEffort?.(input.threadId, input.catId, input.userId)),
         'threadStore.getMemberEffort:execution-binding',
@@ -1183,6 +1183,14 @@ export async function prepareInvocationExecutionBinding(
         'threadStore.getMemberSpeed:execution-binding',
         input.signal,
       ),
+      // F262: read with the override. An unreadable record only means "no credential to undo with".
+      preflightRace(
+        Promise.resolve().then(() =>
+          deps.threadStore?.getMemberEffortApplied?.(input.threadId, input.catId, input.userId),
+        ),
+        'threadStore.getMemberEffortApplied:execution-binding',
+        input.signal,
+      ),
     ] as const);
     input.signal?.throwIfAborted();
     return {
@@ -1190,6 +1198,7 @@ export async function prepareInvocationExecutionBinding(
       threadPreferences: Object.freeze({
         reasoningEffortOverride: effort.status === 'fulfilled' ? effort.value : undefined,
         speedOverride: speed.status === 'fulfilled' ? speed.value : undefined,
+        hostAppliedEffort: applied.status === 'fulfilled' ? applied.value : undefined,
         effortReadFailed: effort.status === 'rejected',
         speedReadFailed: speed.status === 'rejected',
       }),
@@ -3765,6 +3774,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
     }
 
     const reasoningEffortOverride = frozenExecutionBinding.threadPreferences?.reasoningEffortOverride;
+    const hostAppliedEffort = frozenExecutionBinding.threadPreferences?.hostAppliedEffort;
     if (frozenExecutionBinding.threadPreferences?.effortReadFailed) {
       yield {
         type: 'system_info' as const,
@@ -3889,6 +3899,16 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
           }
         : {}),
       ...(reasoningEffortOverride ? { reasoningEffortOverride } : {}),
+      ...(hostAppliedEffort ? { hostAppliedEffort } : {}),
+      // F262: the provider's confirmation of what it wrote to the native session is persisted with the
+      // thread, so a later process can still undo it. A failed write only costs that undo, never the turn.
+      recordHostEffortApplied: (applied) => {
+        void Promise.resolve()
+          .then(() => deps.threadStore?.updateMemberEffortApplied(threadId, catId, applied))
+          .catch((error) => {
+            log.warn({ err: error, threadId, catId }, 'recordHostEffortApplied: thread store update failed');
+          });
+      },
       ...(requestedServiceTier ? { requestedServiceTier } : {}),
       ...(accountEnv ? { accountEnv } : {}),
       ...(resolvedAccount?.claude ? { claudeTokenAccount: true } : {}),
