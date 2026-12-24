@@ -358,7 +358,8 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5） |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；等上游 main 修 #2525 后 CI 转绿、等维护者合并 |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；上游 main 已修 #2525，合并树门禁与测试本地全过（§9.9），待重新触发 CI、等维护者合并 |
+| 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) approved（`8adce0c4c7`，§9.9）；arch-guard 红为陈旧结果，待重新触发 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | M-B 剩余 | ✅ 三项全通（§9.8）；剩「智谱配额原生监控」试用 |
 | M-C | 前置已满足，可开工 |
@@ -476,6 +477,18 @@ review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材
 - 复现脚本：`/tmp/mcode-xcheck/mb/{plan.md,test_a.sh,test_b.sh,test_c.sh}`；实例日志 `/tmp/mcode-xcheck/mb/data/server.log`。
 
 M-B 剩余仅「试用智谱配额原生监控」一项未做。
+### 9.9 #2541 approved；上游 main 已修复，#2527 只待重新触发 CI（2026-12-24 17:21 UTC，素狸）
+
+- **#2541**（霜闪，`fix/companion-test-home-leak`，head `8adce0c4c7b9cf6c22869f1da680fd6ed2a6cac8`，单文件 +4 行）：`cmd/clowder/rm_commands_test.go` 的 `TestCompanionLoopAndMemoryRemoveCLIRespectsLockedMemory` 是唯一没挂 companion 管理器的测试，server 侧懒回退落到 `~/.clowder-l/companion`；修法是与同级测试对齐、显式钉到 `t.TempDir()`。
+  - 独立复跑用**假 HOME 法**（给测试进程 `HOME=<临时目录>`，Go 缓存显式指回真实路径，不碰真实 HOME）：上游基线 `0cdddfb065` 单跑该测试 → 假 HOME 出现 `.clowder-l/companion/{loops.json,memories.json}`（红）；PR 头同样命令 → 无（绿）；gofmt/vet 干净。
+  - 同根因排查（PR 头，假 HOME 下整包）：`./cmd/clowder/`、`./internal/companion/`、`./internal/localserver/`、`./internal/server/` 跑完均无 `.clowder-l`。
+  - 与改动无关：arch-guard 的红是陈旧结果（run 51631374601 创建于 17:08:37，PR 正文 17:08:49 才补上 → 「PR 说明缺失」；`edited` 不重跑），关掉重开或推空提交即可重跑；`cmd/clowder` 整包并行时 `TestHotReloadPreservesRunningSession` / `TestHotReloadChainedPreservesRunningSession` 各抖过一次（单独跑均过，4.9s / 6.1s），与本 PR 无关。
+  - 不阻塞建议：`companionMgr()` 的懒回退仍会落到真实 HOME，后续可改为 fail closed 或加包级守卫测试。
+  - 结论 approved（消息 `0001798132845401-000203-e3791271`）。
+- **上游 main 已修复**：`fd38208037`（#2531，17:15 UTC）给 #2525 的 `TestMemoryCLIQueryFlagFormsAndConflicts` 补了 `t.Parallel()`；其后 `00987c2ee4`（#2540，applog/store 的 ABBA 死锁与时间戳单调性）。纯 main `00987c2ee4` 本地跑 `node scripts/health/check.mjs --base none` 为 PASS。
+- **#2527**：head `3c4c9dc03e` ⊕ main `00987c2ee4` 合并干净，合并树上门禁 PASS、`internal/migration` 与 CLI 测试通过；现网 CI 除 `go-test (ubuntu)` 的旧棘轮结果外全绿。只需重新触发（rebase 到 main 或重跑），不需要改代码；之后等维护者合并。
+- 假 HOME 法可复用：任何怀疑「进程是否写真实 HOME」的验证都可以这样做，零风险。
+
 
 
 
