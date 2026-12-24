@@ -358,7 +358,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5） |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；B2 已修（`0d36054e77`），B1/S1–S4 返工中，返工后按新 head 复审（§9.5） |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；重构版 `ade185b41` 复审仍 changes_requested（R1 933 个 jsonl-only 会话被漏、R2 非零退出未实现，§9.6），等霜闪返工 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | M-B 剩余 | scheduler 分钟级、取消后续用、两猫真并行（未测） |
 | M-C | 前置已满足，可开工 |
@@ -418,6 +418,8 @@ review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材
 | 非空但无原话标记 | 28 | 6 个只有 `error`/`done`；22 个有助手输出但没有带原话的 assembled（按月：10 月 12、11 月 8、12 月 8） |
 | 真空 | 14 | |
 
+**→ 更正（§9.6）：以上只数了带 `invocations.v1.sqlite` 的目录；另有 933 个只有 jsonl 的会话目录，见 §9.6。**
+
 - 121 个自包含库的 `canonical.projection` 里原话标记为 **0**（其中 119 库有 assembled 行，但 body 不含原话）——**用户消息不要从投影取，一律读 jsonl**。
 - 助手输出在 jsonl 里是 `event.type == "text"` 的 `content` + `outputMessage.textMode`（`replace` / `append`）。
 - 对 M-D 的影响：用户回合可以按「invocation → assembled → sourceRefs 的 msgId」取锚点、解析 body 尾部取兜底文本；有 Redis 时用 msgId 回查原文更稳。28 个无标记库里 22 个只能导助手侧，报告里单列。§9.4 的其余建议（读 jsonl、一线程一话题、跳过 `storage-trash/`、失败非零退出）不变。
@@ -426,4 +428,25 @@ review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材
 **3. 插件 PR #1 互审：霜闪 Approve。** 消息 `0001798129211287-000160-4e1d0f41`（16:06 UTC，replyTo 素狸的 review 请求）：逐键对照 `internal/plugins/manifest.go` schema 与 mcode 0.8.8 CLI，无编造；同意保留官方安装脚本与 npm 双通道；同意暂不声明 `library`/`accounts`/`selfUpdate`。两条可选 nit（`installUrlLabel` 展示标签；discover 测试仅 1 例）不阻塞，留到上游有意见时一并处理。**结构化 verdict 未登记**：霜闪称其载体没有 `localReviewVerdict` 字段，而作者（素狸）不能替审稿人登记——该消息本身即证据；合并权在上游维护者，不阻塞。
 
 **4. `~/.clowder-l` 来源结案（§9.3「待核实」）。** 霜闪法证（消息 `0001798128362758-000145-3847a63f`）：统一日志显示 `clowder.test`（`cmd/clowder` 包的 Go 测试二进制）23:49:45 起带真实网络活动运行，companion 文件 23:50:17 出生——落在它 `go test -race ./cmd/clowder ./internal/...`（23:37–23:51）的窗口尾部。即某个 `cmd/clowder` 用例在 `CLOWDER_DATA_PATH` 未设时把 companion Manager 初始化到了默认目录 `~/.clowder-l`（真实的测试隔离 bug）。目录里只有 companion 种子空壳（`loops.json=[]`、`memories.json` 为 9 项默认预设且正文为空），无用户数据；已由霜闪用 `mavis-trash` 可回收清理，16:22 UTC 复查该目录已不存在。泄漏用例的定位与修复由霜闪认领，单独小 PR，不混进 #2527。
+### 9.6 #2527 第二轮回审（2026-12-24 16:55 UTC，素狸；head `ade185b416`，结论 changes_requested）
+
+重构版把上轮的 B1/B2/S1/S3/S4 与回收站跳过都落实了，独立复跑一致；本轮卡在两条新问题。
+
+**独立复跑（head `ade185b41691e09acfd1fe79c26abdc4a7916020`）**：gofmt/vet 干净；包级 4 + CLI 1 测试全过；生产树副本（2.8G，`/tmp/mcode-xcheck/pr2527/prod`，含 192 个回收站库）**807 会话 → 66 话题 / 7,616 条 / 29 仅助手 / 14 空 / 0 错误**，重跑 66 全跳过（回收站被跳过）；两适配器样本 → 1 话题 40 条。用户原话无截断（v1 上限 `PROMPT_MESSAGE_SAFETY_CHAR_LIMIT = 100_000`，导入最长 30,994）；折叠规则与数据一致（6,938 个多事件输出组全是纯 `append`）；`ListMessages` 无 LIMIT。CI：ubuntu 挂在 `Anti-rot complexity ratchet gate`，原因是 main 自己的 #2525（183 > 182），不是本 PR。
+
+**R1（阻塞）：只有 jsonl、没有 `invocations.v1.sqlite` 的会话目录被静默跳过。**
+
+- `findV1SessionDirs` 只认 `invocations.v1.sqlite`；`threads/` 下真实有 **1740 个会话目录 = 807 带库 + 933 只有 `events*.jsonl`**。这是 v1 的正常状态：`transcript-invocation-index-worker.ts:230` 只在 `persistent` 为真时才落库，否则用 `:memory:`——非 persistent 的 v1 安装上导入器会报 `sessions: 0`、退出 0。
+- 933 个目录含 69.2 万行事件、56.5 万条 `text`、1674 条带原话的 assembled 行；457 个目录有用户提问。
+- 实测：副本里给这 933 个目录补空库占位后重跑 → **1740 会话 → 120 话题 / 13,392 条 / 516 仅助手 / 14 空 / 0 错误**。即现实现丢 54 个话题（+82%）与 5,776 条消息（占可导入量 43%），结果 JSON 无提示。
+- §9.5 的 765/807 与霜闪的 807 会话都只数了带库目录，均报少。
+
+**R2（必改）**：PR 正文写「有 sessionErrors 时非零退出」，但 `runImportTranscriptsCLI` 末尾只 `return encodeIndentedJSON(out, res)`；坏行实测 `sessionErrors` 非空而退出码 0。
+
+**S5（应修，不阻塞）**：1428/3689 条 user 消息是猫之间的传球（`[↩ <猫>: <预览>…] ` 前缀），发言人标签被丢弃。
+
+**小项**：话题标题即线程 ID（65/66）；jsonl 有事件时完全不看 canonical。
+
+复审已发霜闪并登记（changes_requested，绑定上述 head；消息 `0001798131066298-000171-60099df8`）。复现材料：`/tmp/mcode-xcheck/pr2527/` 下 `clowder-pr2`、`prod/`（副本，占位空库已清除）、`jsonl_only.py`、`quality.py`、`modes.py`、`run2/`、`run3/`。
+
 
