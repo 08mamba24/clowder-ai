@@ -227,7 +227,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- | --- |
 | **M-A 上游回馈** | #2505 issue + #2510 修复 PR（含回归测试） | ✅ 结案：上游同步修复 #2511 合入 main，#2510 作重复关闭；已独立验证（§9.1） |
 | **M-B 试点深化** | ~~scheduler 分钟级、取消后续用、两猫真并行~~ ✅ 全通（§9.8）；zcode/qoder harness N/A 关闭；「智谱配额原生监控」试用也通（§9.10） | ✅ 全部完成 |
-| **M-C 家族高频试点** | effort 修复落地后 M4/M3.1 在 v2 跑真实任务 → 跨话题协作 → 审批流 | M；前置已在 main 满足（§9.1） |
+| **M-C 家族高频试点** | ~~effort 修复落地后 M4/M3.1 在 v2 跑真实任务~~ ✅ 档位回归全通（§9.11）→ 跨话题协作（素狸，下一项）→ 审批流 | 进行中；分工：素狸做执行项，霜闪做设计与 M-D |
 | **M-D 数据迁移设计** | Redis 四类活数据 + 记忆三库 + 线程历史（迁移器不导，先设计后动手） | L（设计先行） |
 
 ### 7.4 K3 决策项（需铲屎官逐个拍；不拍默认「不搬，v1 fork 兜底」，随时可改）
@@ -362,7 +362,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | M-B 试点深化 | ✅ 全部完成：三项真机全通（§9.8），智谱配额原生监控试用也通（§9.10；key 需经环境变量供给） |
-| M-C | 前置已满足，可开工 |
+| M-C 家族高频试点 | 进行中：第一项「M4 / M3.1-Flash 真实任务 + 档位回归」✅ 全通（§9.11）；第二项「跨话题协作」待做（素狸） |
 
 **待核实**：`~/.clowder-l/companion/{loops.json,memories.json}` 出现于本机 23:50:17（本地时间）。不是素狸的测试或验收实例写的：测试只跑 `internal/runtime` 包、且在该目录创建前 5 秒已结束；验收实例全程带 `--data`，安装插件后该目录 mtime 未变。推测是某个未带 `--data` 的 clowder 进程用了默认数据目录；已向霜闪核实，未确认前不动它。**→ 已查清：是霜闪跑 `cmd/clowder` 包测试时泄漏到真实 HOME 的 companion 种子文件，无用户数据，已可回收清理，见 §9.5。**
 
@@ -513,6 +513,40 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
   - 卫生检查：服务日志、各响应文件、SQLite 全表均未出现 key；实例停后端口释放、真实 HOME 无 `.clowder-l`。
   - 对家里的含义：v2 原生监控对智谱 coding plan **可用**，但开箱看不到——走 mcode 的智谱成员，key 在 MiniMax 本地配置里，v2 不会去读。要用上有两条路：启动 v2 服务时在进程环境里带 `ZHIPU_API_KEY`（启动器侧的小桥接，不动任何配置文件）；或给上游提小 PR，让 `zai` 账号支持配额并从账号库取 key。建议先用前者，不阻塞当前阶段；是否提 PR 等试点成员真需要时再定。
 - 现状：#2527、#2541 家内闭环，都只剩上游维护者；mcode 插件 PR #1 仍零评论。M-B 全部完成。工具目录里没有可调用的 PR 跟踪注册工具，等上游仍靠定时回看。
+
+### 9.11 M-C 第一项：M4 / M3.1-Flash 在 v2 跑真实任务的档位回归（F262 对照）✅（2026-12-24 17:47–17:55 UTC，素狸）
+
+- **口径**：v1 的 F262 契约是「话题覆盖 > 成员默认 > 服务商默认；每次调用重新解析，下一回合生效；非法值 fail-closed 并明确告知」。v2 的对应实现是 `engine.resolveTurnEffort`（单回合覆盖 > 话题 `agentEfforts` > 成员默认 > 适配器默认）加 `applyACPEffortOption`（写入后拿 mcode 回包的当前值核对）。本轮用真实成员、真实任务逐条对照，并取线级证据。
+- **线级证据怎么拿（可复用）**：正式 mcode 插件解析二进制时先看插件声明的 `extraDirs` 再看 PATH（`internal/runtime/detect_path.go:86`），所以旧的 PATH 追踪器会被绕开——这就是 §9.2 里「追踪器日志零增长」的原因。做法：给临时实例装一个只差二进制名的追踪插件 `mcode-xcheck-trace`（manifest 与正式插件逐字段相同，仅 `id` / `binary.name` / `binary.extraDirs` 不同，指向一个把 stdin/stdout 原样转发并留底本的包装脚本）。不碰正式插件、不碰 mcode 本体、不改 PATH；v2 侧档位代码路径与正式插件相同。mcode 自身的会话文件与 observability 记录里没有逐请求档位，不能当证据。
+- **环境**：上游 main `6bd9f463cc` 构建；临时实例 `127.0.0.1:39753`，复用 `/tmp/mcode-xcheck/mb/data`；成员 `mc-m4`（`minimax/MiniMax-M4`，默认 low）、`mc-m31`（`minimax/MiniMax-M3.1-Flash`，默认 low），适配器 `mcode-xcheck-trace`；mcode 0.8.8。
+- **结果（12 个回合，账面与线级逐条一致）**：
+
+| 用例 | 会话 | v2 下发（线级） | mcode 回包 | v2 账面 |
+| --- | --- | --- | --- | --- |
+| M4 成员默认 | 新会话 | 切模型→M4，再写 `thinkingEffort=low` | `cur=low` | low / agent |
+| M4 话题覆盖 high | 新会话 | 切模型→M4，写 `high` | `cur=high` | high / topic |
+| 同上，续会话 | `session/resume`（回包已是 high）后直接提问 | 无需写入 | `cur=high` | high / topic |
+| 覆盖改为 max | `session/resume`（回包 high）后写 `max` | 1 次写入 | `cur=max` | max / topic |
+| 清除覆盖 | `session/resume`（回包 max）后写 `low` | 1 次写入 | `cur=low` | low / agent |
+| M3.1-Flash 话题覆盖 xhigh | 新会话 | 切模型→M3.1-Flash，写 `xhigh` | `cur=xhigh` | xhigh / topic |
+| 同上，续会话 | `session/resume`（回包已是 xhigh）后直接提问 | 无需写入 | `cur=xhigh` | xhigh / topic |
+| M4 话题覆盖 medium | 新会话 | 切模型→M4，写 `medium` | `cur=medium` | medium / topic |
+| 只读工具任务（M4，覆盖 xhigh） | `session/resume` 后写 `xhigh` | 1 次写入，随后 4 次工具调用 | `cur=xhigh` | xhigh / topic |
+| 成员回合内交接 `--effort max`（M4 → M3.1-Flash） | mc-m31 新会话：切模型→M3.1-Flash，写 `max` | 2 次写入 | `cur=max` | max / **turn**（压过话题覆盖 high） |
+
+- **任务与答案**：1–200 内被 3 整除不被 5 整除之和 = 5268（对）；浮点说明；周长 46 的长方形 15×8（对）；数列 n(n+1)（对）；17×23、19×21=399（对，后者由交接目标回答）；只读目录任务正确列出 3 个文件并数出 `test.txt` 40 行，目录校验和前后一致。
+- **F262 契约逐条**：
+  - 解析顺序 turn > topic > agent > default：账面 `effortSource` 与线级一致 ✅
+  - 每次调用重新解析、下一回合生效：改覆盖 / 清除后下一回合即变，不需要重建话题或会话 ✅
+  - 续会话保留上次状态：mcode `session/resume` 回报上次模型与档位，v2 只在请求值不同才写 ✅
+  - 非法值 fail-closed 并明确告知：`agentEfforts` 写 `ultra` → HTTP 400「allowed values are low, medium, high, xhigh, max」✅
+  - 为尚未参与话题的成员预先配置：对话题外成员写覆盖返回 200，与 F262「提前配置稍后会被 @ 的猫」同义 ✅
+  - 整轮 `acp.effort_*` 警告 0 条。
+- **M-A 修复在插件路径上的回归**：每个新会话都从 mcode 默认模型（glm-5.4，档位表 low/high/max）起步，v2 先切模型，mcode 回包把档位表刷新为 M4 / M3.1-Flash 的 `default/low/medium/high/xhigh/max`（上下文窗口 400000 / 512000），v2 随后才写档位。修复前这一步会被旧档位表吞掉。
+- **两个设计事实（非缺陷）**：① 宿主侧不能代成员登记交接——`POST /topics/{id}/handoff` 不带 `fromAgentId` 报 `unknown sender agent`，带了但该成员不在运行回合中报「当前成员不在运行回合中，无法登记交接」；单回合档位覆盖只能由运行中的成员自己发起。② 插件 manifest 的 `defaultEffortLevels = low/medium/high/xhigh/max` 与两个模型在 mcode 上的实时档位表完全吻合。
+- **消耗**：12 个回合，输入约 14.9 万 token（其中缓存读约 13 万），输出约 2.1 千。无残留进程，实例已停。
+- **未覆盖**：成员改到缺某档位的模型后旧覆盖的运行时回退（需要天然缺档位的模型才能触发；glm-5.4 的表只有 low/high/max，可排进后续用例）；两个成员各自带覆盖并行（可与 M-B 的并行用例合并）；成员默认清空后的 `default` 行为。
+- **下一步**：M-C 第二项「跨话题协作」（素狸）；霜闪并行做 M-C 设计与 M-D 输入盘点（分工见消息 `0001798134119076-000263-833e7bc8`）。
 
 
 
