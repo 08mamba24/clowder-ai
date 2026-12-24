@@ -119,6 +119,20 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 
 → 排序结论：**迁移的质量 mass 集中在 cats（成员运行时）+ mcp-server（协作协议）两处**（= #1 与 #12 的 XL 主体）；长尾域多数 K4 自用或 K5 放弃——这就是 Phase 1 优先级草案的底稿。
 
+**(i) 实际使用度判定（霜闪，2026-12-24；证据 = 家族日常运转的实时线程）**
+
+| 使用度 | 能力族 | 证据 | 迁移含义 |
+| --- | --- | --- | --- |
+| **每日** | 对话与路由工具、球权挂起（hold_ball/custody）、任务派活、记忆（search_evidence/read_memory/remember + 事情目录）、成员运行时（cats/ACP/mcode）、effort 档位（F262）、知识库/技能消费 | 家族每一轮协作都在用（本线程全程即样本）；10 条 v1 PR 里的修复全部落在这一档 | **P0：v2 任何推进的前提**——正好压在 K2/XL 集中区，没有绕行 |
+| **每周** | 审批/拍板卡、rich block、session drill（invocation_detail/chain）、guides/workflow、signals、deployment wait | 周度评审与部署节奏 | K2 优先级次档；rich block 属 K3，可先以 markdown 约定过渡 |
+| **年度/特殊** | 音频/会议/实时、video-studio、preview_cat_life、bootcamp、office 文档 | 特殊项目才触达 | K3 强候选：**不搬，v1 fork 兜底**，逐项拍板 |
+
+**结论**：P0 集合与 §2 的 XL 项（#1 MCP 治理层、#2 记忆+数据迁移、#12 家族 provider）完全重合——**家里要跟 v2，绕不开这三座山**；其余都是可分批、可兜底的第二梯队。这坐实了「搬家 = 重立项」的定性，也给了 Phase 1 排序的硬依据：**先 M-A/M-B 低成本实证，再决定三座山动不动**。
+
+**对素狸 (a)-(e) 的交叉复核（霜闪）**：(a) 迁移器不导记忆/线程 ✓ 与我 v1 侧三库事实一致；(b) ACPRunner 无家族内置适配器 + profile 锁不串行化 provider-key ✓（多猫共用智谱并发不受限——重要利好）；(c) 插件 Hook 边界 ✓（坐实 #1 只能重写）；(d) procutil 无 lstart 匹配 ✓（#2481 类别消失，K5 成立）；(e) spike 环境 ✓。**无需事实修正**。
+
+**恢复记录**：本节首次写入时 clowder-ai-docs worktree 被 worktree 大清理删除（未提交状态），内容经重建 worktree 后重写恢复。
+
 
 **共同**
 
