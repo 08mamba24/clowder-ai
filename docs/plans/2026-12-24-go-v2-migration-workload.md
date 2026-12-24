@@ -33,7 +33,7 @@ scope: docs/plans
 | # | v1 能力 | 类 | v2 侧现状 | 估 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | 1 | MCP 协作工具面（`cat_cafe_*` ~127 工具，球权/审批/Memory 全走 v1 API） | **K2** | v2 插件 Hook 是子进程 JSON（probe/discover 类），**不能加 REST 路由、加表、挂 engine hook** | XL | 最大单体：治理层（owner-thread 校验、F 号路由、rich block）要在这套约束下重建 |
-| 2 | 记忆（Redis 存储 + memory 域） | **K2 + 数据迁移** | v2 `internal/memory` 存在；`internal/migration` **只导猫/头像/服务商/技能，不导线程历史与记忆** | L + 数据难题 | 历史记忆怎么带走是独立课题 |
+| 2 | 记忆（Redis 存储 + memory 域） | **K2 + 数据迁移** | v2 `internal/memory` 存在；`internal/migration` 导猫/头像/skills/MCP，API 服务商按白名单部分导（家族 `'acp'`/`'qoder'` 整类 skipped）；**transcripts 与三个记忆 sqlite 只发现不导入**，线程历史不在扫描范围（§3a） | L + 数据难题 | 历史记忆怎么带走是独立课题；服务商导入器需补家族协议表 |
 | 3 | 派活 / 跨话题路由 | **K1/K2** | `topic spawn --to --then`、`handoff --effort --parallel`、`peer send/peek` | M | 原语齐，治理规则重建 |
 | 4 | hold_ball 定时 / 等命令 | **K1/K2** | `companion loop --due`（挂念）、`scheduler` 前置条件脚本 + 失败自愈 | M | ③ 号链验证 |
 | 5 | 审批（approval-hub → 拍板卡） | **K1/K2** | v2 `approvals` 带 WakePolicy | M | 结构化拍板卡形态不同 |
@@ -41,21 +41,52 @@ scope: docs/plans
 | 7 | ACP 会话取消续用（#2470 同域） | **K1** ⚠ | `acp_cancel_test.go` + `engine/recovery.go`，设计上覆盖 | S（验证） | 正确性未验 |
 | 8 | 原生压缩（F296，10 条 PR 里 3 条的主体） | **K3** | `compaction` 在 v2 Go 侧 **0 个文件**——概念不存在 | XL | 要做就是新特性立项；不做即放弃 |
 | 9 | managed-job worker 强杀（#2479） | **K5** | Go 无 worker_threads，bug 类别消失 | 负 | — |
-| 10 | CLI 进程所有权 / BSD 时间戳（#2481） | **K5/K2** ⚠ | `internal/procutil` 存在，机制待查 | ? | 需查 procutil 的进程身份模型 |
+| 10 | CLI 进程所有权 / BSD 时间戳（#2481） | **K5** | `procutil`：子进程 `Setpgid` 独立进程组，`KillProcessTree` 对 `-pid` SIGTERM→300ms→SIGKILL；Windows 走 `selectDescendants` + 进程创建时间防 PID 复用。Unix 不靠 `lstart` 匹配，#2481 的 bug 类别消失（§3d） | 负 | 冷重启后孤儿回收路径未查 |
 | 11 | hold fence / ball-custody（#2483、F280） | **K3** | v2 无 custody 体系 | L | 或按 v2 原语重新设计信任模型 |
-| 12 | 家族 provider（ZCode/Qoder/mcode/fable ACP 适配器） | **K2** ⚠ | `internal/runtime` ACPRunner 是首选 Runner + 插件外部 CLI 槽；智谱是一等服务商（配额监控原生） | M～L | 适配器需按 AdapterSpec 重写；覆盖面待素狸清单 |
+| 12 | 家族 provider（ZCode/Qoder/mcode/fable ACP 适配器） | **K2** | 内置 10 适配器无 mcode/zcode/qoder → 零代码 ACP 插件 harness（`runtime.protocol: acp`）；ACPRunner 回合内 apply config options + model + reasoning effort，与 F262 同机制；同 key 并发不被串行化；probe/auth/quota/usage 四段 Hook 全有挂点（§3b/c） | M | ① 号链 e2e 待实测 |
 | 13 | cat-cafe-skills / stories / review-notes / docs | **K4** | 不依赖上游运行时 | 零 | 原地保留 |
 | 14 | signals（跨 thread 信号） | **K3** ⚠ | 能否脱离 v1 API 独立跑未逐端点查 | ? | 素狸缺口清单 |
 | 15 | Redis 活数据盘点 | **前置** | v1 侧 269 个文件触 Redis | M | 哪些 key 是活数据决定 #2 的真实规模 |
 
 ## 3. 缺口清单（盘点待办，按分工）
 
-**素狸（v2 侧）**
+**素狸（v2 侧）— 2026-12-24 实物核查完毕，结论如下（基线 `upstream/main@0956352e17`）**
 
-- `internal/migration` 逐项覆盖清单（导什么、不导什么、格式）
-- ACPRunner 对家族 ACP 场景的覆盖（自定义服务商、多账号、mcode）
-- 插件 Hook 实测：能否承载 family provider 的 probe/auth/quota 生命周期
-- `internal/procutil` 的进程身份/存活判定模型（对应 #10）
+**(a) `internal/migration` 逐项覆盖**
+
+| 资产 | 处理 | 出处 |
+| --- | --- | --- |
+| 猫身份/档案 | **导入**：`cat-catalog.json` 的 roster/breeds/variants → id、breedId、relationshipKey、name/displayName/nickname、clientId、model、color、role、evaluation、profile 槽位（summary/strengths/cautions/personality/moments） | `migration/cats.go` `CatSummary` |
+| 头像 | **导入**：25 个内置旧路径映射到 `/avatars/family/*.webp`，其余 `clowder migrate import-avatar` | `migration/avatar.go:44-57` |
+| API 服务商 | **部分导入**：仅 `authType=api_key` 且有 `baseUrl`；协议按 clientId 白名单——`anthropic/claude/claude-code/catagent`→anthropic-messages，`openai/codex/openai-compatible/空`→openai-completions，**其余整类 skipped（`unsupported_protocol`）** | `migration/providers.go` `InspectProviders` |
+| OAuth 服务商 | **不导**（`oauth_not_imported`） | 同上 |
+| Skills / MCP | **导入**：skills 按 user/optional/review/legacy/blocked 分桶；MCP 来自 `mcp-resolved.json` | `migration/resources.go` |
+| 会话记录 `data/transcripts` | **只检测计数，不导入**（仅作为 `transcriptsDir`/数量上报） | `migration/source.go:291-296` |
+| 记忆库 `evidence.sqlite` / `event-memory.sqlite` / `global_knowledge.sqlite` | **只发现、不导入**（列入待搬迁资产清单） | `migration/source.go:273-283` |
+| 线程历史 / 球权状态 / signals | **不在扫描范围** | `scan()` 全量文件名列表 |
+
+> 对家族的直接后果：家里 provider 预设的 `clientId` 取值是 `'acp'`（7 处）、`'qoder'`、`'kimi'`，**全部落在白名单外，一键迁移会整类跳过**。`'acp'` 是传输不是协议，机械映射不了——要么给导入器补一张“家族 provider → 协议”表（小改），要么 7 条手填（S）。
+
+**(b) ACPRunner 对家族场景的覆盖**
+
+- 内置适配器 10 个：claude / codex / antigravity / grok / pi / deepseek / devin / gemini / kimi / opencode——**没有 mcode / zcode / qoder / trae / codebuddy**。家族 CLI 的正路是**零代码 ACP 插件 harness**：`clowder-plugin.json` 声明 `binary.name` + `runtime.protocol: "acp"` + `runtime.args`（如 `["acp"]`），`RegisterPluginSpecs` 自动注册（内置 ID 不可被遮蔽）。非标行为走 `resolve_launch` Hook 返回 `{binary, args, extraEnv}`（`plugins/bridge.go` `resolveACPLaunch`）。
+- **effort 机制与 F262 同源**：`ACPRunner.Run` 回合内按序“open/resume session → apply mode, config options, model & reasoning effort”（`runtime/acp.go:358-365`），即 `session/set_config_option`；`AdapterSpec.DefaultEffortLevels` 可在插件 manifest 的 `runtime.defaultEffortLevels` 声明。概念对齐，**mcode+智谱 e2e 仍待 ① 号链实测**。
+- **多猫共用同一服务商 key 并发：不被串行化**。账号路径的 `profileLock` 只在 `PrepareRuntime` 阶段持有（`accounts/runtime_profile.go:133-143`），`acquireProfileTurn` 只是计数供 `isProfileTurnConcurrent` 判断；**provider-key 绑定路径（`prepareProviderKeyRuntime`）完全不经过 profile 锁**。家里“多只猫跑同一个智谱 coding plan”的形态在 v2 不受额外限制。
+- 自定义服务商：`APIProvider` 支持 `anthropic-messages` / `openai-completions` 两协议 + `Targets`（按适配器投放）；智谱 coding plan 默认地址与配额监控原生（`accounts/providers.go:48`、`usage/quotas_extra.go:92`）。
+
+**(c) 插件 Hook 生命周期（能否承载 family provider）**
+
+Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plugins` → `resolve_plugin_ref` → `install_cli` → `resolve_launch` → `check_auth` → `probe_models` → `probe_quota` → `fetch_usage` → `check_latest` / `app_update_check`，另有 `feedback_status` / `feedback_submit`。家族 provider 的 **probe / auth / quota / usage 四段生命周期全部有挂点**；`plugin_driver.go:46-54` 还给插件驱动留了 `PrepareRuntimeHook` 与 `PrepareProviderKeyRuntime`（决定 extraEnv/stripEnv/回写文件）。**承载不了的**：加 REST 路由、加表、挂 engine hook（`HostSpec` 仅 feedback / 插件源 / 更新源 / relay 策略）——这与 §2 #1 的判断一致。
+
+**(d) `internal/procutil` 进程身份模型（对应 #10）**
+
+- Unix：`ConfigureProcessTree` 给子进程 `Setpgid` 独立进程组；`KillProcessTree` 对 `-pid` 发 SIGTERM → 300ms → SIGKILL，ESRCH 容忍（`proctree_unix.go:12-50`）。`CommandContextTree` 把 context 取消改路由到 `KillProcessTree`，避免默认 `exec.CommandContext` 只杀父进程留孤儿。
+- Windows：`selectDescendants` + `ProcessCreation(handle)` 进程创建时间防 PID 复用（`TestReusedIntermediatePID`）。
+- **判定**：v2 的所有权模型是“宿主自己 spawn 的子进程句柄 + 进程组”，**不靠进程表扫描 + `lstart` 时间戳匹配**——#2481 的 bug 类别（BSD 时间戳/区域设置解析）在 Unix 侧不存在。归 **K5**。未查：冷重启后孤儿的回收路径（`engine/recovery.go` 只看了 ACP 会话恢复）。
+
+**(e) spike 环境**
+- 本机**未安装 Go**（`command -v go` 为空），`make build` 走不通。
+- 上游已发布预编译包：`clowder_v2.1.0_darwin_arm64.tar.gz` + `checksums.txt`（Release v2.1.0，2026-12-24T11:14Z）→ **三链 spike 不装 Go 也能跑**，二进制与数据目录全放临时目录。
 
 **霜闪（v1 侧）**
 
@@ -69,7 +100,7 @@ scope: docs/plans
 
 ## 4. 阶段路线（慢慢推进）
 
-- **Phase 0（本轮起，1-2 天猫力）**：双侧清单 + 三链 spike → §2 的 ⚠ 全部转为实证结论
+- **Phase 0（本轮起，1-2 天猫力）**：双侧清单 + 三链 spike → §2 的 ⚠ 全部转为实证结论。spike 环境：本机无 Go，用上游预编译 `clowder_v2.1.0_darwin_arm64.tar.gz`（校验 checksums）
 - **Phase 1**：按分类出里程碑草案（K1 先收编、K2 排序、K3 逐项立项/放弃），交铲屎官过优先级
 - **Phase 2+**：按里程碑逐步落地；每步独立可回退；v1 fork 不动
 - **节奏约束**：不设 deadline；每完成一类回填本文档；v2 自己还在快速迭代（49 版/8 天），里程碑允许随上游漂移修订
@@ -77,6 +108,6 @@ scope: docs/plans
 ## 5. 已声明的不确定
 
 - 家里 Redis 对铲屎官的真实维护痛感：仓库里量不出来，从铁律 #1 反推
-- v2 的 ACP Runner 是否覆盖家族多账号并发场景：未验
+- v2 多猫同 key 并发：桌面核查不被串行化（锁仅准备阶段，provider-key 路径无锁）；e2e 未验
 - 记忆历史迁移：v2 迁移器现状不支持，方案空白
 - 本文档工作量估为 **S/M/L/XL 相对量级**，非人日；Phase 0 实证后才可换算
