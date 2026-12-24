@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { CatConfig } from '@cat-cafe/shared';
+import { type CatConfig, getCliEffortOptionsForProvider } from '@cat-cafe/shared';
 import {
   currentAcpMcpServers,
   materializeSessionMcpServers,
@@ -27,6 +27,7 @@ import {
 import { REBUILD_REPLAY_HEADER } from '../../context/ContextAssembler.js';
 import type { AgentService, MessageMetadata, PreparedProviderRequestV1 } from '../../types.js';
 import { isUserCancelReason } from '../invocation/abort-reason.js';
+import { awaitHostEffortWrite } from '../invocation/host-effort-write.js';
 import {
   type AcpClient,
   AcpProtocolError,
@@ -43,6 +44,7 @@ import {
   applySessionConfiguration,
   captureNativeDefaults,
   defaultsForNativeResume,
+  replayableSessionPreferences,
   reportedSessionModel,
   resolveSessionOption,
 } from '../providers/acp/session-configuration.js';
@@ -79,7 +81,13 @@ export function createAcpStdioSessionProvider({
 }) {
   const sessions = new Map<
     string,
-    { nativeId?: string; resume?: Resume; active?: { controller: AbortController; invocationId: string } }
+    {
+      nativeId?: string;
+      resume?: Resume;
+      active?: { controller: AbortController; invocationId: string };
+      /** Said once: the resumed session carries a tier no Host run has on record. */
+      foreignEffortNoted?: boolean;
+    }
   >();
   let observedUsage = false;
   const contextCapability: NonNullable<AgentService['contextCapability']> = () => ({
@@ -240,6 +248,11 @@ export function createAcpStdioSessionProvider({
 
       const preferences = options?.executionPreferences;
       const native = (preferences?.configurationSource ?? config.configurationSource) === 'native_tool';
+      const threadEffortOverride = options?.reasoningEffortOverride?.trim() || undefined;
+      // A configured agent owns its defaults: only an explicit member value or a thread override is
+      // ever written to it, never the Host-side placeholder effort.
+      const configuredEffort = threadEffortOverride ?? (config.cli?.effort?.trim() || undefined);
+      let effortNotice: string | undefined;
       const desired = {
         model: (preferences ? preferences.model : sessionModel) || undefined,
         effort:
@@ -254,6 +267,97 @@ export function createAcpStdioSessionProvider({
         model,
         ...(rebuild && { sessionRebuild: rebuild }),
       };
+      // Same gate as the Hub roster (thread-member-effort): a configured ACP session takes a Host tier
+      // only when its member launches MiniMax Code's ACP server on a model that declares tiers. Every
+      // other configured ACP member keeps whatever its own client holds; the Host neither writes nor
+      // resets it.
+      const takesEffort = getCliEffortOptionsForProvider(config.clientId, desired.model, acpConfig()) !== null;
+      // A configured agent decides per model whether it offers a thinking-effort option and which
+      // values are legal. Only an explicit tier is ever written, resolved against what this turn's
+      // session advertises: a thread override applies from the next reply, and a tier changed behind the
+      // Host is corrected. ACP has no "clear", so the Host undoes only a tier it wrote itself, and only
+      // while the session still carries it: the credential is the thread's persisted record of the last
+      // tier the Host actually wrote to each native session, read here for the one this turn runs, and
+      // the agent's default is read from a probe session set to the resumed session's model.
+      const applyConfiguredEffort = async (
+        session: AcpNewSessionResult,
+        resumed: boolean,
+      ): Promise<string | undefined> => {
+        if (!takesEffort) return;
+        // The store's answer is worth waiting for, but not past the turn's own boundaries: a stop must
+        // end the reply, and a store that does not answer costs only the later undo.
+        const confirm = async (effort: string | null) => {
+          const confirmation = options?.recordHostEffortApplied?.(session.sessionId, effort);
+          if (confirmation) await awaitHostEffortWrite(confirmation, active);
+        };
+        const recorded = options?.hostAppliedEffort?.[session.sessionId];
+        if (configuredEffort) {
+          let wrote = false;
+          try {
+            await applySessionConfiguration(
+              wire,
+              session,
+              { effort: configuredEffort },
+              {
+                // A tier the session already carried was not written here: matching it is not authorship.
+                beforeSend: (kind) => {
+                  if (kind === 'thought_level') wrote = true;
+                },
+              },
+            );
+            if (wrote) await confirm(configuredEffort);
+          } catch (error) {
+            if (!threadEffortOverride) return;
+            const reason = error instanceof Error ? error.message : String(error);
+            // Surfaced through the session `warning` channel: the thread setting must not fail the reply,
+            // but it must not silently look applied either (F262).
+            return `Thread effort override "${threadEffortOverride}" was not applied: this session's agent offers no matching thinking-effort option, so its own default stays in effect for this reply. (${reason})`;
+          }
+          return;
+        }
+        // A session this instance opened never received a tier from the Host.
+        if (!resumed) return;
+        const current = replayableSessionPreferences(session).effort;
+        // Nothing advertised is nothing to compare or undo; the record stays for when the option is back.
+        if (!current) return;
+        const agentDefault = async () => {
+          const { effort } = await defaultsForNativeResume(
+            wire,
+            cwd,
+            { model: reportedSessionModel(session) ?? desired.model },
+            () => wire.newSession(cwd, []),
+          );
+          if (!effort) throw new Error('the agent reported no default thinking effort for this model');
+          return effort;
+        };
+        // The credential must name this native session and the tier it still carries. Anything else is
+        // the agent's own or someone else's setting: reported once, never rewritten. A stale record is
+        // dropped here, since the Host's tier is no longer what the session runs.
+        const own = recorded !== undefined && recorded === current ? recorded : undefined;
+        if (recorded !== undefined && !own) await confirm(null);
+        if (!own) {
+          if (saved.foreignEffortNoted) return;
+          let differs = false;
+          try {
+            differs = (await agentDefault()) !== current;
+          } catch {
+            return;
+          }
+          if (!differs) return;
+          saved.foreignEffortNoted = true;
+          return `This session still runs thinking effort "${current}", which the Host did not set, so clearing the override leaves it untouched. Pick a tier to replace it, or start a new session for the agent default.`;
+        }
+        try {
+          const effort = await agentDefault();
+          if (effort !== current) await applySessionConfiguration(wire, session, { effort });
+          // Only a confirmed restore ends the Host's authorship; otherwise the record keeps the next
+          // reply retrying.
+          await confirm(null);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          return `The cleared thinking-effort override could not be undone on this session, which still runs "${current}": ${reason} The next reply retries.`;
+        }
+      };
       const configure = async (session: AcpNewSessionResult, resumed: boolean) => {
         if (native) {
           const defaults = resumed ? nativeDefaults : await captureNativeDefaults(wire, session, cwd, desired.model);
@@ -262,14 +366,32 @@ export function createAcpStdioSessionProvider({
             effort: desired.effort || defaults.effort,
           });
           metadata.model = reportedSessionModel(configured) ?? metadata.model;
-        } else if (!resumed && sessionModel) {
-          try {
-            const option = resolveSessionOption(session, 'model', sessionModel);
-            if (!option.unchanged && !active.aborted)
-              await wire.setSessionConfigOption(session.sessionId, option.configId, option.value);
-          } catch {
-            // The selected model is optional for legacy managed ACP profiles.
+        } else {
+          let latest = session;
+          if (!resumed && sessionModel) {
+            try {
+              const option = resolveSessionOption(latest, 'model', sessionModel);
+              if (!option.unchanged && !active.aborted) {
+                const response: unknown = await wire.setSessionConfigOption(
+                  session.sessionId,
+                  option.configId,
+                  option.value,
+                );
+                // mcode advertises the thinking-effort option only while an effort-capable model is
+                // selected: the reply to the model write is where this turn's tier has to be resolved.
+                if (
+                  response &&
+                  typeof response === 'object' &&
+                  'configOptions' in response &&
+                  Array.isArray(response.configOptions)
+                )
+                  latest = { ...session, configOptions: response.configOptions };
+              }
+            } catch {
+              // The selected model is optional for legacy managed ACP profiles.
+            }
           }
+          effortNotice = await applyConfiguredEffort(latest, resumed);
         }
       };
 
@@ -292,6 +414,10 @@ export function createAcpStdioSessionProvider({
       await configure(setup.session, resuming);
       sessionPrepared = true;
       yield { type: 'native_bound', nativeSessionId: nativeId };
+      if (effortNotice) {
+        yield { type: 'warning', message: effortNotice };
+        effortNotice = undefined;
+      }
 
       const promptFor = (freshReplacement: boolean) => {
         const instructions =
@@ -466,6 +592,10 @@ export function createAcpStdioSessionProvider({
         await configure(setup.session, false);
         scope.recordAcpResumeFallback?.(replaced, nativeId);
         yield { type: 'native_bound', nativeSessionId: nativeId };
+        if (effortNotice) {
+          yield { type: 'warning', message: effortNotice };
+          effortNotice = undefined;
+        }
         wire.setSessionPermissionHandler(nativeId, approval(nativeId));
         result = yield* streamPrompt(nativeId, decorate(promptFor(true)), setup.tools, true);
       }

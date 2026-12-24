@@ -674,6 +674,299 @@ describe('invokeSingleCat audit events (P1 fix)', () => {
     assert.equal(optionsSeen[1]?.reasoningEffortOverride, 'low');
   });
 
+  it('F262 carries the Host-written tier with the override and persists the provider’s confirmation', async () => {
+    const updates = [];
+    let applied = { 'native-7': 'high' };
+    const deps = {
+      ...makeDeps(),
+      threadStore: {
+        get: () => null,
+        getMemberEffort: () => undefined,
+        getMemberEffortApplied() {
+          return applied;
+        },
+        updateMemberEffortApplied(threadId, catId, nativeSessionId, effort) {
+          updates.push({ threadId, catId, nativeSessionId, effort });
+          const next = { ...applied };
+          if (effort === null) delete next[nativeSessionId];
+          else next[nativeSessionId] = effort;
+          applied = next;
+        },
+      },
+    };
+    const seen = [];
+    const service = {
+      l0CompilerFn: dummyL0CompilerFn,
+      async *invoke(_prompt, options) {
+        seen.push(options ?? {});
+        options.recordHostEffortApplied('native-7', null);
+        yield { type: 'done', catId: 'codex', timestamp: Date.now() };
+      },
+    };
+    await collect(
+      invokeSingleCat(deps, {
+        catId: 'codex',
+        service,
+        prompt: 'test',
+        userId: 'user-thread-effort',
+        threadId: 'thread-effort-applied',
+        isLastCat: true,
+      }),
+    );
+    assert.deepEqual(seen[0]?.hostAppliedEffort, { 'native-7': 'high' });
+    assert.deepEqual(updates, [
+      { threadId: 'thread-effort-applied', catId: 'codex', nativeSessionId: 'native-7', effort: null },
+    ]);
+
+    // A store that cannot read or write the record costs only the undo, never the turn.
+    const broken = {
+      get: () => null,
+      getMemberEffort: () => undefined,
+      getMemberEffortApplied() {
+        throw new Error('redis unavailable');
+      },
+      updateMemberEffortApplied() {
+        throw new Error('redis unavailable');
+      },
+    };
+    const degraded = [];
+    const degradedService = {
+      l0CompilerFn: dummyL0CompilerFn,
+      async *invoke(_prompt, options) {
+        degraded.push(options ?? {});
+        yield { type: 'done', catId: 'codex', timestamp: Date.now() };
+      },
+    };
+    const messages = await collect(
+      invokeSingleCat(
+        { ...makeDeps(), threadStore: broken },
+        {
+          catId: 'codex',
+          service: degradedService,
+          prompt: 'test',
+          userId: 'user-thread-effort',
+          threadId: 'thread-effort-broken',
+          isLastCat: true,
+        },
+      ),
+    );
+    assert.equal(degraded[0]?.hostAppliedEffort, undefined);
+    assert.equal(typeof degraded[0]?.recordHostEffortApplied, 'function');
+    assert.doesNotThrow(() => degraded[0].recordHostEffortApplied('native-1', 'high'));
+    assert.equal(
+      messages.some((message) => message.type === 'error'),
+      false,
+    );
+  });
+
+  // The store write the provider confirmed may be slow (Redis round trip, or a pause before one). The
+  // reply must not count as complete while it is still pending: a Host restart right after the reply
+  // would otherwise lose the only record of what to undo.
+  it('F262 does not complete the reply before a confirmed native write the provider waited for is stored', async () => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let stored;
+    const deps = {
+      ...makeDeps(),
+      threadStore: {
+        get: () => null,
+        getMemberEffort: () => 'high',
+        getMemberEffortApplied: () => stored,
+        async updateMemberEffortApplied(_threadId, _catId, nativeSessionId, effort) {
+          started.resolve();
+          await release.promise;
+          stored = { ...(stored ?? {}), [nativeSessionId]: effort };
+        },
+      },
+    };
+    const service = {
+      l0CompilerFn: dummyL0CompilerFn,
+      async *invoke(_prompt, options) {
+        await options.recordHostEffortApplied('native-r3-review', 'high');
+        yield { type: 'done', catId: 'codex', timestamp: Date.now() };
+      },
+    };
+    const finished = collect(
+      invokeSingleCat(deps, {
+        catId: 'codex',
+        service,
+        prompt: 'test',
+        userId: 'user-thread-effort',
+        threadId: 'thread-effort-review-durable',
+        isLastCat: true,
+      }),
+    );
+    const guard = setTimeout(() => release.resolve(), 250);
+    try {
+      await started.promise;
+      const events = await finished;
+      assert.ok(events.some((event) => event.type === 'done'));
+      assert.deepEqual(
+        stored,
+        { 'native-r3-review': 'high' },
+        'reply was marked done before the pending persistence finished',
+      );
+    } finally {
+      clearTimeout(guard);
+      release.resolve();
+    }
+  });
+
+  it('F262 a confirmation the provider did not wait for is still stored before the reply completes', async () => {
+    const release = Promise.withResolvers();
+    let stored;
+    const deps = {
+      ...makeDeps(),
+      threadStore: {
+        get: () => null,
+        getMemberEffort: () => undefined,
+        getMemberEffortApplied: () => stored,
+        async updateMemberEffortApplied(_threadId, _catId, nativeSessionId, effort) {
+          await release.promise;
+          stored = { [nativeSessionId]: effort };
+        },
+      },
+    };
+    const service = {
+      l0CompilerFn: dummyL0CompilerFn,
+      async *invoke(_prompt, options) {
+        void options.recordHostEffortApplied('native-r4', 'max');
+        yield { type: 'done', catId: 'codex', timestamp: Date.now() };
+      },
+    };
+    const events = [];
+    let doneArrived;
+    const done = new Promise((resolve) => {
+      doneArrived = resolve;
+    });
+    const finished = (async () => {
+      for await (const event of invokeSingleCat(deps, {
+        catId: 'codex',
+        service,
+        prompt: 'test',
+        userId: 'user-thread-effort',
+        threadId: 'thread-effort-review-unawaited',
+        isLastCat: true,
+      })) {
+        events.push(event);
+        if (event.type === 'done') doneArrived();
+      }
+      return events;
+    })();
+    // The write is pending; the pipeline reaches its done boundary and must stop there.
+    const outcome = await Promise.race([
+      done.then(() => 'done'),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 150)),
+    ]);
+    assert.equal(outcome, 'pending', 'the reply completed while the credential write was still pending');
+    release.resolve();
+    await finished;
+    assert.ok(events.some((event) => event.type === 'done'));
+    assert.deepEqual(stored, { 'native-r4': 'max' });
+  });
+
+  it('F262 stop completes while a confirmed effort write is stalled', async () => {
+    const pending = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    const doneGenerated = Promise.withResolvers();
+    const controller = new AbortController();
+    const deps = {
+      ...makeDeps(),
+      threadStore: {
+        get: () => null,
+        getMemberEffort: () => 'high',
+        getMemberEffortApplied: () => undefined,
+        async updateMemberEffortApplied() {
+          entered.resolve();
+          await pending.promise;
+        },
+      },
+    };
+    const service = {
+      l0CompilerFn: dummyL0CompilerFn,
+      async *invoke(_prompt, options) {
+        void options.recordHostEffortApplied('native-store-stop-review', 'high');
+        doneGenerated.resolve();
+        yield { type: 'done', catId: 'codex', timestamp: Date.now() };
+      },
+    };
+    const finished = collect(
+      invokeSingleCat(deps, {
+        catId: 'codex',
+        service,
+        prompt: 'test',
+        userId: 'user-thread-effort',
+        threadId: 'thread-effort-stop-review',
+        isLastCat: true,
+        signal: controller.signal,
+      }),
+    );
+    try {
+      await Promise.all([entered.promise, doneGenerated.promise]);
+      // The pipeline has consumed the provider's done and sits at the settlement boundary.
+      await new Promise((resolve) => setImmediate(resolve));
+      controller.abort('user_cancel');
+      const outcome = await Promise.race([
+        finished.then(() => 'stopped'),
+        new Promise((resolve) => setTimeout(() => resolve('waiting'), 500)),
+      ]);
+      assert.equal(outcome, 'stopped', 'terminal settlement is stuck on a pending credential write after stop');
+    } finally {
+      pending.resolve();
+      await finished;
+    }
+  });
+
+  it('F262 a credential write the store never answers does not hold the reply past its deadline', async () => {
+    const { HOST_EFFORT_WRITE_DEADLINE_MS } = await import(
+      '../dist/domains/cats/services/agents/invocation/host-effort-write.js'
+    );
+    const entered = Promise.withResolvers();
+    const deps = {
+      ...makeDeps(),
+      threadStore: {
+        get: () => null,
+        getMemberEffort: () => 'high',
+        getMemberEffortApplied: () => undefined,
+        async updateMemberEffortApplied() {
+          entered.resolve();
+          await new Promise(() => {});
+        },
+      },
+    };
+    const service = {
+      l0CompilerFn: dummyL0CompilerFn,
+      async *invoke(_prompt, options) {
+        await options.recordHostEffortApplied('native-store-stalled', 'high');
+        yield { type: 'done', catId: 'codex', timestamp: Date.now() };
+      },
+    };
+    const startedAt = Date.now();
+    const events = await collect(
+      invokeSingleCat(deps, {
+        catId: 'codex',
+        service,
+        prompt: 'test',
+        userId: 'user-thread-effort',
+        threadId: 'thread-effort-store-stalled',
+        isLastCat: true,
+      }),
+    );
+    assert.ok(
+      entered.promise && Date.now() - startedAt >= HOST_EFFORT_WRITE_DEADLINE_MS - 50,
+      'did not wait for the store',
+    );
+    assert.ok(
+      events.some((event) => event.type === 'done'),
+      'the reply never completed',
+    );
+    assert.equal(
+      events.some((event) => event.type === 'error'),
+      false,
+      JSON.stringify(events.filter((event) => event.type === 'error')),
+    );
+  });
+
   it('F262 fails open to inherited effort and emits visible diagnostics when the override read fails', async () => {
     const optionsSeen = [];
     const deps = {

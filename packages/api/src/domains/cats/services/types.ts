@@ -8,6 +8,7 @@ import type {
   AcpProviderTeardownEvidence,
   CatId,
   CliEffortPreset,
+  CliEffortValue,
   ClientId,
   CodexSpeedValue,
   CrossThreadCoordination,
@@ -32,6 +33,7 @@ import type { CliSpawnOptions } from '../../../utils/cli-types.js';
 import type { QoderBillingMetadata } from './agents/providers/qoder-ndjson-parser.js';
 import type { CodexSessionReplacementProvenance } from './runtime-session/CodexSessionReplacementProvenance.js';
 import type { AntigravitySessionLifecycle } from './runtime-session/LegacyAntigravityLifecycle.js';
+import type { HostAppliedEfforts } from './stores/ports/ThreadStore.js';
 import type { TurnExecutionMessageProjection } from './stores/ports/TurnExecutionStore.js';
 
 /** F8: Unified token usage type across all three cats.
@@ -1187,6 +1189,19 @@ export interface AgentServiceOptions {
   contextNativeWindowTokens?: number | null;
   /** F262: Raw per-thread member effort. Providers validate against the effective model before applying it. */
   reasoningEffortOverride?: CliEffortPreset;
+  /**
+   * F262: Per native session (keyed by id), the tier the Host last wrote for this thread × cat,
+   * persisted with the thread. A provider reads the entry of the session it resumes and undoes it only
+   * while that session still carries that tier.
+   */
+  hostAppliedEffort?: HostAppliedEfforts;
+  /**
+   * F262: A provider confirms the tier it wrote to one native session, or `null` once the agent's own
+   * default is back. The Host persists it with the thread before the reply completes, so it outlives a
+   * process restart; the returned promise settles once that is done and never rejects. A provider waits
+   * for it only within the turn's deadline and abort signal (awaitHostEffortWrite).
+   */
+  recordHostEffortApplied?: (nativeSessionId: string, effort: CliEffortValue | null) => Promise<void> | void;
   /** F291: Resolved Codex OAuth requested tier. Undefined means inherit Codex user config. */
   requestedServiceTier?: CodexSpeedValue;
   /** Working directory for the agent */
