@@ -105,6 +105,12 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 - **干净合并的 hunk 会夹带未合并 PR 的 import**：fork 上下文行里的 `abort-reason` import（来自未合并的 #2470）被自动合并带进来且无使用点——逐文件核对新增 import 的模块在上游是否真实存在。
 - **新文件落位前数目录**：`host-effort-write.ts` 按唯一消费方改放 `session-contract/`（17 → 18；#2470 合入后 19，仍低于 25）。
 
+
+第二批（霜闪）补三条：
+- **fork 系列往演进过的上游 cherry-pick，先量三方分歧**：上游 ThreadStore/RedisThreadStore 与 fork 系列起点零分歧时整段干净套用；但 thread-member-effort 被 #2472 重构成 GET/PATCH 两处校验，fork 的单点能力判定必须拆成共享 helper 落到两处（漏一处 = 名册绿、写入仍 400，被本方回归当场抓住）。
+- **干净合并的 hunk 会夹带未合并 PR 的 import**：fork 上下文行里的 `abort-reason` import（来自未合并的 #2470）被自动合并带进来且无使用点——逐文件核对新增 import 的模块在上游是否真实存在。
+- **新文件落位前数目录**：`host-effort-write.ts` 按唯一消费方改放 `session-contract/`（17 → 18；#2470 合入后 19，仍低于 25）。
+
 另有一条流程教训：**改动提交内容后必须验远端分支的真实内容**，不能只看工作区。#2470 在 `--amend` 时漏带 import 改写，工作区编译与 65/65 回归全绿，但推上去的那一版 import 仍指向旧路径（会编译失败）。复核方式：
 
 ```bash
