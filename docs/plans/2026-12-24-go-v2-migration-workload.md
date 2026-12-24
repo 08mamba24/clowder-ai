@@ -378,6 +378,8 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 **风险注记**：#2543 的修复合入上游后会改变跨话题私聊行为，素狸已登记「重跑 S1c 做红→绿复验」的待办——与 M-D 排程无依赖冲突，属独立上游跟进项。
 
+**素狸对 Wave 2 的两点校准（2026-12-24 20:30 UTC，供铲屎官拍板前看）**：① 「零上游依赖」只对**家内侧归档**成立——脚本只读打开三库，把 §8.8 表清单里的记忆表原样拷成一份附件 SQLite 并附逐表行数清单，不需要改 v2。要把记忆真正导进 v2 则没有现成落点：`internal/memory` 的 `memories` 表是另一种形态（带 scope / owner、会被自动做梦流程去重与归档的条目，不是原样附件），新表又受 `TestStoreSchemaTableAllowlist` 与 CONTRIBUTING「新增 SQLite 表先 RFC」约束，所以「上游 PR 候选二期」实际依赖上游的设计决定，不宜计为零依赖。② §6 与本节标题都写的是「设计先行，未动手」——Wave 1 等上游是自然序，但**开始做 Wave 2 仍是 M-D 从设计转入实施的起点**，按原计划应先有铲屎官一句「开始」，而不是默认不需要拍板；需要问的只有这一句。
+
 ## 9. 进展更新（2026-12-24 16:05 UTC，素狸）
 
 > 本节覆盖 §6–§7 里关于 #2510 的状态描述，冲突处以本节为准。
@@ -406,7 +408,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；CI 全绿、MERGEABLE；等维护者合并 |
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
-| 上游 v2 新提 issue | [#2543](https://github.com/zts212653/clowder-ai/issues/2543)（静默回镜排队兜底）/ [#2544](https://github.com/zts212653/clowder-ai/issues/2544)（ask_user 问卷被自动应答）/ [#2545](https://github.com/zts212653/clowder-ai/issues/2545)（档位不兼容可见化）：2026-12-24 19:37 UTC 已提，19:41 UTC 上游逐条确认（#2543 修复中，#2544 / #2545 待作者评估）；草稿与出处见 `2026-12-24-upstream-issue-drafts.md` |
+| 上游 v2 新提 issue | [#2543](https://github.com/zts212653/clowder-ai/issues/2543)（静默回镜排队兜底）/ [#2544](https://github.com/zts212653/clowder-ai/issues/2544)（ask_user 问卷被自动应答）/ [#2545](https://github.com/zts212653/clowder-ai/issues/2545)（档位不兼容可见化）：2026-12-24 19:37 UTC 已提，19:41 UTC 上游逐条确认；#2543 已由 #2546 修复并关闭（20:08 UTC），素狸在新 main 上复验红→绿成立（§9.12「S1c 复验」）；#2544 / #2545 待作者评估；草稿与出处见 `2026-12-24-upstream-issue-drafts.md` |
 | M-B 试点深化 | ✅ 全部完成：三项真机全通（§9.8），智谱配额原生监控试用也通（§9.10；key 需经环境变量供给） |
 | M-C 家族高频试点 | ✅ 三项执行项全部完成：档位回归（§9.11）、跨话题协作与交接十个场景（§9.12；四条可靠路径，一处掉球已追到根因——mcode 不支持中途注入，静默回镜没有排队兜底）、审批流试点三步 + 三条分支补测（§9.13）；设计口径与校准见 §10 |
 
@@ -620,7 +622,8 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 | S6 并行交接回到作者 | 作者 `handoff mc-m31,mc-glm "…" --parallel` | ✅ | 两位评审人 18:38:05.249 **同一毫秒** `turn.start`（第二个另有 `turn.stagger delay=1.5s`）；都完成后 `parallel.finish … then=ae8a1854 outcome=agent`，系统消息「并行结果：… 成功。交由 @ae8a1854 汇总收口」，作者 18:38:14 被叫醒汇总并修复（hopDepth 2） |
 | S6b 并行交接停给人 | 同上加 `--then human` | ✅ | `thenMode=human`；都完成后 `parallel.finish … outcome=human`，系统消息「…各方已回复完毕，待人类查看」，谁也不叫；文件未动，话题 idle（unread=3） |
 
-- **S1c 掉球的根因（代码）**：mcode 0.8.8 的 ACP `initialize` 既不声明 `_meta.steering`，也不声明 `agentCapabilities.meta.midTurnPrompts`，`runtime/acp_capabilities.go:68 steerMode` 判为 `acpSteerNone`，于是 `runtime/acp.go:416` 返回 `staticRunHandle`，它的 `Steer` 恒返回 `ErrSteerUnsupported`（`runtime/runner.go:124`）。在这类适配器上：
+- **S1c 复验 ✅（上游 #2546 修复合入后；2026-12-24 20:26–20:28 UTC，素狸）**：上游协作者按 #2543 修了 `mirrorQuietDMReply`——`trySteerActive` 返回 false 时降级 `enqueue` 一个**单向**私聊后续回合（`replyToAgentID` / `replyToTopicID` 留空，防来回触发），原作者已空闲则维持不唤醒；带 493 行新单测（本机 `go test ./internal/engine/ -run 'PeerDM|QuietDM|MirrorQuiet'` 通过）。在上游 main `6a6a6daeff` 上重建 `clowder-main5`，同一环境、同一提示词重跑 S1c：20:26:40 作者派单后原地 `sleep 60` → 20:26:48 评审人只回文字、结论回镜进作者话题（seq 4，`in`）→ 作者首回合 20:27:44.529 结束（中途无注入，线级只有一次 `session/prompt`，回「未收到评审结论」）→ **21 毫秒后**（20:27:44.550）自动起 `trigger=agent channel=dm` 的后续回合（seq 5，`hopDepth=1`，新进程 `session/resume`）→ 20:27:53 作者按结论把除数改成 `len(xs)`，`stats OK`，全程无人补戳。评审台话题只有一进一出两条消息，作者后续回合的收尾没有回镜回去（防乒乓成立）。修前对照：18:18 那轮结论同样回镜，但作者回合 18:19:01 结束后没有任何后续回合，直到 18:20:14 人再发话才恢复。
+- **S1c 掉球的根因（代码，main < `6a6a6daeff`）**：mcode 0.8.8 的 ACP `initialize` 既不声明 `_meta.steering`，也不声明 `agentCapabilities.meta.midTurnPrompts`，`runtime/acp_capabilities.go:68 steerMode` 判为 `acpSteerNone`，于是 `runtime/acp.go:416` 返回 `staticRunHandle`，它的 `Steer` 恒返回 `ErrSteerUnsupported`（`runtime/runner.go:124`）。在这类适配器上：
   - 显式 `peer send` 命中运行中的成员：`engine/peer_dm.go:195 dispatchPeerDMTask` 在 steer 失败后 `enqueue`，结果是 `queued`（本轮结束后立即处理）——S2 证实 ✅。
   - 只回文字的静默回镜：`engine/execute_finalize.go:675 mirrorQuietDMReply` 对仍在运行的原作者只调一次 `trySteerActive`，返回值丢弃（`:726`），没有排队兜底——结论只落进私聊折叠区 ❌。上游单测 `TestCrossTopicPeerDMWakesIdleAndMirrorsReplyQuietly` 用的是支持 steer 的桩，所以测不出来。
 - **并发 prompt 探测（排除「插件侧打开开关」这条路）**：直接驱动 `mcode acp`（18:22:11–18:22:42）：回合进行中再发一条 `session/prompt` 不报错，但 mcode 把它排到当前回合结束后当新回合执行（先回 `DONE`，再回 `STEERED`），不会中途注入。所以给 mcode 插件打开 `AllowConcurrentPromptSteer`（`plugins/bridge.go:331`）只会让 v2 以为「已注入」、实际下一回合才处理，不是正解。
@@ -632,7 +635,7 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
   - 「停给人看」没有专门的话题状态：S5 / S6b 结束后话题只是 `idle` 加未读，只有并行那条会多一句系统消息「待人类查看」。要显式地等人拍板，用 `clowder ask` 拍板卡（§9.13）。
   - 并行交接里两位评审人的 `turn.start` 落在同一毫秒（S6）。
 - **对 M-C 设计的结论**：
-  1. 跨话题评审要闭环，mcode 成员有两条可靠原语：评审人**显式** `peer send` 回传（作者空闲 → 唤醒；作者运行中 → 排队到回合结束），或 `topic spawn --to --prompt --then`（收口自动回传）。评审请求模板必须写明「结论用 peer send 回传到 <话题 ID>」。
+  1. 跨话题评审要闭环，mcode 成员有两条可靠原语：评审人**显式** `peer send` 回传（作者空闲 → 唤醒；作者运行中 → 排队到回合结束），或 `topic spawn --to --prompt --then`（收口自动回传）。评审请求模板必须写明「结论用 peer send 回传到 <话题 ID>」。**上游 #2546 合入后（main ≥ `6a6a6daeff`）「评审人只回文字」也能闭环**（作者运行中 → 回合结束后自动补送，见上「S1c 复验」），显式 `peer send` 回传从「必须」降为「更稳的写法」（不依赖作者是否在运行、回传内容更明确、留有 out / in 两条记录）；家里的 v2 基线跟到这个提交之后，评审请求模板里的那句可保留为建议。
   2. 同话题要公屏可见，用 `handoff` 派出、评审人 `handoff` 交回（S4b）；「公屏回复 + DM 回执」会让作者被回执提前叫走、回报落进私聊（S4）。
   3. 「作者原地等结论」不可靠：评审人只回文字时结论送不到运行中的作者；可恢复（下次被叫到能从历史翻到），但会空转一轮。
   4. 需要人拍板的事，成员不能用 `ask_user`（会被自动应答），应改用拍板卡 `clowder ask`（§9.13）。
@@ -640,7 +643,7 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - **候选上游改进（已提 issue [#2543](https://github.com/zts212653/clowder-ai/issues/2543) / [#2544](https://github.com/zts212653/clowder-ai/issues/2544)；草稿与出处见 `2026-12-24-upstream-issue-drafts.md`）**：① `mirrorQuietDMReply` 在 steer 不支持且原作者仍在运行时补一个「回合结束后处理」的私聊任务（与 `dispatchPeerDMTask` 对齐），并带去重 / 深度限制防乒乓；② `session/request_permission` 区分问卷与工具授权，问卷落到 v2 的审批面而不是自动选第一项。
 - **消耗**：34 个成员回合（M4 22 条回复、M3.1-Flash 9 条、glm-5.4 3 条），输入约 35.4 万 token（多为缓存读），输出约 1.53 万；另探测用 M3.1-Flash 两个回合。实例已停、端口空、无残留进程，`autoOrganize` 已恢复 true。
 - **仍未覆盖**：`peer peek` / `session read` 的实际使用；支持 steer 的非 mcode 适配器上的中途注入。
-- **上游状态（18:25 UTC）**：#2527 `6511712caf`、#2541 `2a6b0b0e69` 仍 OPEN / CLEAN / MERGEABLE、零评论；main 自 `00987c2ee4` 以来 87 个文件变更与两 PR 零重叠，试合并都干净。插件 PR #1 `0776c37e47` 零评论；上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`。**最新 main 冒烟（18:42–18:44 UTC）**：上游 main 之后又进了 7 个提交（含改话题历史拼装的 #2539），在 `8e06dea5fd` 上重建 `clowder-main4` 重跑 S1a 与 A1（§9.13）两条链路，结果与上文一致。**19:35 UTC 回看**：三个 PR 仍零评论、main 仍 `8e06dea5fd`；三条候选改进已提 issue [#2543](https://github.com/zts212653/clowder-ai/issues/2543)（静默回镜排队兜底）、[#2544](https://github.com/zts212653/clowder-ai/issues/2544)（ask_user 问卷被自动应答）、[#2545](https://github.com/zts212653/clowder-ai/issues/2545)（档位不兼容可见化），霜闪发前逐个核过行号。**19:41 UTC 上游逐条确认**（协作者 `liu-zhengdong`）：[#2543](https://github.com/zts212653/clowder-ai/issues/2543) 已对照代码确认、正在补排队兜底与回归测试；[#2544](https://github.com/zts212653/clowder-ai/issues/2544) / [#2545](https://github.com/zts212653/clowder-ai/issues/2545) 涉及取舍，待与项目作者评估后给结论。三个 PR 到 19:49 UTC 仍无动静。**待办**：#2543 的修复合入上游 main 后，重建二进制、重跑 S1c（评审人只回文字、作者原地等）做红→绿复验，并回填本节。
+- **上游状态（18:25 UTC）**：#2527 `6511712caf`、#2541 `2a6b0b0e69` 仍 OPEN / CLEAN / MERGEABLE、零评论；main 自 `00987c2ee4` 以来 87 个文件变更与两 PR 零重叠，试合并都干净。插件 PR #1 `0776c37e47` 零评论；上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`。**最新 main 冒烟（18:42–18:44 UTC）**：上游 main 之后又进了 7 个提交（含改话题历史拼装的 #2539），在 `8e06dea5fd` 上重建 `clowder-main4` 重跑 S1a 与 A1（§9.13）两条链路，结果与上文一致。**19:35 UTC 回看**：三个 PR 仍零评论、main 仍 `8e06dea5fd`；三条候选改进已提 issue [#2543](https://github.com/zts212653/clowder-ai/issues/2543)（静默回镜排队兜底）、[#2544](https://github.com/zts212653/clowder-ai/issues/2544)（ask_user 问卷被自动应答）、[#2545](https://github.com/zts212653/clowder-ai/issues/2545)（档位不兼容可见化），霜闪发前逐个核过行号。**19:41 UTC 上游逐条确认**（协作者 `liu-zhengdong`）：[#2543](https://github.com/zts212653/clowder-ai/issues/2543) 已对照代码确认、正在补排队兜底与回归测试；[#2544](https://github.com/zts212653/clowder-ai/issues/2544) / [#2545](https://github.com/zts212653/clowder-ai/issues/2545) 涉及取舍，待与项目作者评估后给结论。三个 PR 到 19:49 UTC 仍无动静。**待办 → 已完成 ✅**：#2543 已由 #2546 修复（`6a6a6daeff`，20:08 UTC 合入，issue 随之关闭）；素狸 20:26–20:28 UTC 在新 main 上重建 `clowder-main5` 重跑 S1c，红→绿成立，见下「S1c 复验」。三个 PR 对新 main 试合并仍干净、CLEAN / MERGEABLE。
 
 ### 9.13 M-C 第三项：审批流试点（拍板卡 + 带副作用的提案）✅（2026-12-24 18:32–18:35 UTC，素狸）
 
@@ -697,6 +700,11 @@ M-C 只迁「活能力」，不动数据迁移（那是 M-D）；M-C 试点中�
 2. **回执双通道** → 建议改口径：「公屏回复 + DM 回执各一条」实测（S4）会让作者被 DM 回执提前叫走——那时公屏回复还没写完，作者的回报也落进私聊折叠区；而 `handoff` 默认不回传（`thenMode=none`），评审人收尾不会再叫作者。建议：**同话题**用 `handoff` 派出、`handoff` 交回（S4b，全公屏、各唤醒一次）；**跨话题**用 `peer send` 显式回传（S1a / S2，私聊即回执）或 `topic spawn --then`（S3）。DM 回执只作补充，不承担「叫醒作者」的职责。
 3. **并行互审验收** → S2 里两位评审人相隔 0.3 秒先后被唤醒并行；S6 的并行交接里两位评审人 `turn.start` 落在同一毫秒（18:38:05.249），「同毫秒启动、不串行」这条证据齐了。各自档位按成员默认 low 解析。要补「两位评审人带不同话题覆盖」的并行用例时，沿用 §9.11 的 L4 做法即可。
 4. **审批流试点** → 已做完，三步全通（§9.13）：拍板卡、提案批准并生效、提案被拒。校准一条：`ask_user` 在 v2 里会被自动应答，「需要人拍板」应走 `clowder ask` 拍板卡（话题转待拍板 + 进收件箱 + 回执唤醒成员）；家里的合并闸建议映射成评审人发的拍板卡，而不是 `handoff --then human`（那条只在并行交接里有意义，而且没有显式的等人审状态，§9.12 的 S5 / S6b）。
+
+### 10.5 上游修复后的口径更新（2026-12-24 20:30 UTC，素狸；证据见 §9.12「S1c 复验」与 §9.13「补测三条分支」）
+
+1. **§10.2 第 2 条的「纯文字回复 = 掉球路径」只对 main < `6a6a6daeff` 成立。** 上游 #2546 已让 `mirrorQuietDMReply` 在 steer 失败时降级排队（单向后续回合，防乒乓）。新 main 上「评审人只回文字、作者原地等」实测闭环：作者首回合结束后 21ms 自动补送，无需人补戳。口径更新：显式 `peer send` 回传从「必须」降为「更稳的写法」；家里的 v2 基线跟到这个提交之后，评审请求模板里的「结论用 peer send 回传」可保留为建议。
+2. **合并闸 = 拍板卡，三条边界补齐（§9.13 A4 / A5 / A6）**：评审人发完卡继续干活也不丢回执（`deliverApprovalReceiptToAgent` 在 steer 失败后走 `dispatchTargets`，成员忙 → 排队，回合结束后补送）；人可以跳过（不叫醒成员），也可以不选、直接写意见（回执带原话并叫醒成员）。`ask_user` 被自动应答这一点未变（#2544 待上游评估）。
 
 
 
