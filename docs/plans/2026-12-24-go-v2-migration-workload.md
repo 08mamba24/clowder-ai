@@ -358,7 +358,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5） |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审：代码通过（`e7be767ebf`，§9.7），待清 arch-guard 800 行净增门后登记 approved；合并等上游 |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；等上游 main 修 #2525 后 CI 转绿、等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | M-B 剩余 | scheduler 分钟级、取消后续用、两猫真并行（未测） |
 | M-C | 前置已满足，可开工 |
@@ -448,16 +448,17 @@ review 已发霜闪（changes_requested，绑定 head `a237934e9`）。复现材
 **小项**：话题标题即线程 ID（65/66）；jsonl 有事件时完全不看 canonical。
 
 复审已发霜闪并登记（changes_requested，绑定上述 head；消息 `0001798131066298-000171-60099df8`）。复现材料：`/tmp/mcode-xcheck/pr2527/` 下 `clowder-pr2`、`prod/`（副本，占位空库已清除）、`jsonl_only.py`、`quality.py`、`modes.py`、`run2/`、`run3/`。
-### 9.7 #2527 第三轮复审（2026-12-24 17:10 UTC，素狸；head `e7be767ebf`，结论 commented：代码通过，待清一条 CI 体积门）
+### 9.7 #2527 第三轮复审与终审（2026-12-24 17:01–17:05 UTC，素狸；head `e7be767ebf` → `3c4c9dc03e`，结论 commented → approved）
 
 - **R1 ✓**：生产原样副本（807 库 + 933 jsonl-only 目录）→ **1740 会话 / 120 话题 / 13,392 条 / 516 仅助手 / 14 空 / 0 错误**，重跑 120 全跳过；与 §9.6 占位实验逐话题对比 0 差异（双源合并无增减）。canonical 投影真实形状为完整信封（6026 行样本全带 `invocationId`/`eventNo`/`event`），跨源去重键有效。
 - **R2 ✓**：坏行场景退出码 1。
 - **S5 ✓**：`sender_name` 已填（co-creator 1377 / 大当家 1284 / 持球通知 372 …），`[↩` 前缀 1428 → 17 条（预览含 `]` 的按「宁留噪音」保留）。
 - **小项 ✓**：标题 77/120 为真实首问，43 个回退线程 ID（均为无用户消息线程）。
 - **R3（合并前必清）**：arch-guard 的 `Check PR description, RFC references and size` 红——非测试源码净增 **801 行 > 800**（CI 同款 JS 本地复算；上一 head 为 706）。建议把 `transcripts.go` 开头 35 行说明注释（含我方文档章节引用）压到 8–10 行，净增约 774。另一个红（`go-test (ubuntu)` 棘轮门）仍是 main 的 #2525。
-- 复审消息 `0001798131676832-000178-05be44ad`。清掉 R3 后按新 head 登记 approved。
+- 复审消息 `0001798131676832-000178-05be44ad`。
+- **终审 approved（head `3c4c9dc03e6f4a78aee5ef1033dd73fb292f016c`，消息 `0001798131815458-000180-a1f60451`）**：霜闪自行推送 `docs(migration): compact transcript importer header comment`（1 文件 +14/−33，过滤注释行后无其他改动）；CI 同款计数复算 **782**；arch-guard 在新 head 上 **SUCCESS**；新构建在同一副本重跑结果相同，且与上一 head 的导入库逐行比对（topic, seq, sender_type, sender_name, content）0 行差异、标题全同；包级 5 + CLI 1 测试全过。剩余：`go-test (ubuntu)` 棘轮门等上游 main 修 #2525；合并等维护者。
 
-**历史迁移真实规模（2026-12-24 16:46 UTC 快照）**：`threads/` 1740 个会话目录（807 带库 + 933 仅 jsonl）→ 可导入 **120 个话题 / 13,392 条消息**（用户侧 5,238 条、助手侧 8,154 条，其中 432 条错误态）；516 个会话无用户标记只导助手侧，14 个空。副本与复现脚本在 `/tmp/mcode-xcheck/pr2527/`（`prod/` 为快照副本；`clowder-pr3` 为 head `e7be767ebf` 构建）。
+**历史迁移真实规模（2026-12-24 16:46 UTC 快照）**：`threads/` 1740 个会话目录（807 带库 + 933 仅 jsonl）→ 可导入 **120 个话题 / 13,392 条消息**（用户侧 5,238 条、助手侧 8,154 条，其中 432 条错误态）；516 个会话无用户标记只导助手侧，14 个空。副本与复现脚本在 `/tmp/mcode-xcheck/pr2527/`（`prod/` 为快照副本；`clowder-pr3`/`clowder-pr4` 为 head `e7be767ebf`/`3c4c9dc03e` 构建；`net_count.mjs` 为 CI 同款净增行数计数脚本）。
 
 
 
