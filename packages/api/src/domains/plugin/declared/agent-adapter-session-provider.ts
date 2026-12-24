@@ -35,7 +35,10 @@ import type { AgentMessage, LocalSessionReadInput } from '../../cats/services/ty
 import { deferred } from '../external-runtime/runtime-execution.js';
 import { ExternalPluginRuntimeError } from '../external-runtime/types.js';
 import { createActiveWorkContinuationRecorder } from './agent-adapter/agent-continuation-recorder.js';
-import { projectNativeLaunch } from './agent-adapter/launch/project-agent-native-launch.js';
+import {
+  hasNativeAttachmentBlocks,
+  projectNativeLaunch,
+} from './agent-adapter/launch/project-agent-native-launch.js';
 import { createNativeLivenessStream, nativeLivenessSignal } from './agent-adapter-native-liveness.js';
 
 type SessionAction =
@@ -740,7 +743,7 @@ export function createAgentAdapterSessionProvider(
                   runtimeInteractionPort: hostOptions?.runtimeInteractionPort,
                   auditContext: hostOptions?.auditContext,
                 },
-                hasNonTextContent: hostOptions?.contentBlocks?.some((block) => block.type !== 'text'),
+                hasNonTextContent: hasNativeAttachmentBlocks(hostOptions?.contentBlocks),
                 toolExecutionPolicy: hostOptions?.toolExecutionPolicy,
                 ...(nativeLaunch ? { nativeLaunch } : {}),
               },
@@ -1085,7 +1088,7 @@ export function createAgentAdapterSessionProvider(
                 runtimeInteractionPort: hostOptions?.runtimeInteractionPort,
                 auditContext: hostOptions?.auditContext,
               },
-              hasNonTextContent: hostOptions?.contentBlocks?.some((block) => block.type !== 'text'),
+              hasNonTextContent: hasNativeAttachmentBlocks(hostOptions?.contentBlocks),
               toolExecutionPolicy: input.invocation.toolExecutionPolicy,
               recordNativeServedModel(facts) {
                 nativeServedModel = facts;
