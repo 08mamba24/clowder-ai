@@ -318,3 +318,17 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 **待实施时验证的一个未知**：text 增量是否有序拼接即可（还是需要按 event 内偏移合并）——实施时读一个完整 invocation 的增量序列即可确认，10 分钟事。
 
 **状态**：导入器设计至此完全闭环（结构 §8.6 + 词汇表与映射 §8.6.1），实施无未知；估 M 不变。
+
+### 8.6.2 事件字段映射（2026-12-24 实测闭环）——实施规格完成
+
+**事件类型 × 字段全量枚举**（sqlite json_each 实测）：
+
+| 类型 | 字段 | 语义 |
+| --- | --- | --- |
+| session_init / request_generation_assembled·observed·terminal / done | 仅 type | 生命周期标记（无载荷） |
+| text | type, **content**, **assistantOutputFragment** | content = 用户输入；assistantOutputFragment = 助手输出增量 |
+| error | type, error 等 | 回合错误 |
+
+**实施要点定稿**：projection 自包含——导入器只读 SQLite（sources → 源文件定位备用；source_events 按 (source,seq) 排序 → 解析 projection → 按 invocationId 分组 → content 归用户侧、assistantOutputFragment 按 seq 折叠归助手侧 → 生命周期事件定轮次边界）。零外部文件依赖。
+
+**下一步（新工位直接开工）**：按 §8.6 步骤 1-4 实施 `internal/migration/transcripts.go` + `migrate import-transcripts` CLI + fixture 测试。词汇表、字段映射、分组规则、目标 schema 全部已定——零发现成本。
