@@ -88,11 +88,37 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 - 本机**未安装 Go**（`command -v go` 为空），`make build` 走不通。
 - 上游已发布预编译包：`clowder_v2.1.0_darwin_arm64.tar.gz` + `checksums.txt`（Release v2.1.0，2026-12-24T11:14Z）→ **三链 spike 不装 Go 也能跑**，二进制与数据目录全放临时目录。
 
-**霜闪（v1 侧）**
+**霜闪（v1 侧）— 2026-12-24 使用面盘点完毕（全量实测可复现：`grep -rho "cat_cafe_[a-z_]*" packages/mcp-server/src/ | sort -u`）**
 
-- 「实际使用面」清单：34 domains × 铲屎官日常真实使用度 → 决定 K2/K3 优先级（不是所有 v1 能力都值得搬）
-- `cat_cafe_*` 127 工具逐个映射到 v2 原语（K2 的分解底稿）
-- Redis 活数据清单（#15 前置）
+**(f) `cat_cafe_*` 工具面全量实测：133 个**（此前 127 为估算）。按功能族分组并判读 v2 覆盖：
+
+| 功能族 | 数≈ | v2 覆盖判读 | 类 |
+| --- | --- | --- | --- |
+| 对话与路由（post/cross/multi/ack_mentions/pending_mentions/thread_context·cats·metadata·list/propose_thread·withdraw/get_message/search_messages/session_search/teleport/work） | 18 | 传输可映射到 `peer`/`topic`/`inbox` 原语；**F 号路由、owner-thread 语义、跨 thread 引用需重建** | K2 |
+| 球权与挂起（hold_ball/get_hold_status/get_custody_events/offer_custody/retry_custody_admission/settle_present_loop/watcher_nudge/propose_session_handoff） | 8 | 定时与等命令有 `companion loop`/`scheduler`；**custody 事件账本无对应** | K2/K3 |
+| 任务与派活（create·update·list_tasks/get_running_work/admit·close·read·update_entrusted_work/continue_approved_task/development_work·return·resolve/feat_index/scheduled_task 四件/deployment_wait） | 17 | `topic spawn`/`handoff`/`work` 原语齐 | K1/K2 |
+| 记忆与画像（search_evidence/read_memory/remember/record_memory_cue_outcome/prepare_memory_context/drill_person_memory/dispose·proposal·revise/recall_relationship/recall_metrics/list·read_diary） | 13 | `internal/memory`+`companion` 在；**API 面重建 + 数据迁移器不导三库** | K2+数据 |
+| 知识库/技能/指南（library_list·verify·rebuild/prepare·dismiss_skill_consumption/available_guides/start_guide/guide_control·resolve·update_state/workflow_sop·update/suggestion_facts） | 12 | `internal/library` 覆盖 Skills/MCP 托管 | K1/K2 |
+| 审批与拍板（pending_decisions/start_vote/artifact_review 五件/content_modification 三件/request_user_input） | 9 | v2 `approvals` + 拍板卡 | K1/K2 |
+| 富块/文档/作品（create_rich_block/get_rich_block_rules/generate_document/edit·inspect_office_document/publish_image/read_file_slice） | 6 | rich block 是家族发明，v2 无对应 | K3 |
+| 音频/会议/实时（audio 八件/meeting 五件/realtime_companion 三件） | 16 | 无对应 | K3/放弃 |
+| 预览与运维杂项（preview/home/page_action/shell_exec/workspace_navigate/video/capabilities/bootcamp/perspective/external_runtime_session 五件/backfill_events/list_events/invocation_detail/session_chain 三件） | ~24 | 逐个看；多数可弃或 K4 | 杂 |
+
+判读：**传输类约四成可映射到 v2 原语；约六成（记忆/治理/富块/音频）是家族语义层 → 素狸对 #1 的 K2/XL 判断成立且量更大**。
+
+**(g) Redis 活数据盘点：`stores/redis/` 92 个存储实现文件**，按数据类别四组：
+
+1. **会话与消息面**：invocation record/codec/owner-recovery、message append·artifact·evidence·page·frontier·recipient、thread-reply-projection、unread-summary、context-epoch
+2. **派发与球权面**：recent-mentions、recent-work-candidates、approval-publication、backlog-store、lifecycle append·wake·coverage、handoff lua、companion-acceptance、task-recovery、managed-work-attempt-binding
+3. **恢复与运维面**：deployment recovery·wait-index、owner-uncertainty、persist-dormant-cursors、visibility lua
+4. **快照存储**：RedisContextEpochStore、RedisDossierDistillationProposalStore 等 `Redis*Store` 类
+
+→ **四类 = 家族日常运转的真实活状态；v2 迁移器一个都不导**。数据迁移是搬家题里最大的隐藏工程（#2 的规模确认）。
+
+**(h) Domain 投入热度（fork 独有提交数/域，`upstream/next..origin/main`）**：cats **98**（绝对重心——成员/ACP/会话/线程机器全在此）、plugin 21、concierge 9、中段 routing-context/growing/ball-custody/signals/services/prompt-hooks/approval-hub 各 6-7、长尾 ≤5（managed-job 4、auto-dream 4、video-story 2 等）。
+
+→ 排序结论：**迁移的质量 mass 集中在 cats（成员运行时）+ mcp-server（协作协议）两处**（= #1 与 #12 的 XL 主体）；长尾域多数 K4 自用或 K5 放弃——这就是 Phase 1 优先级草案的底稿。
+
 
 **共同**
 
