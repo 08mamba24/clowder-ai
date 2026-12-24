@@ -156,4 +156,4 @@ gh api "repos/08mamba24/clowder-ai/contents/<path>?ref=<branch>" --jq '.content'
 
 **已排除的担心（查了，不是想当然）**：插件仓改名**没有**打断上游 v1 代码的目录拉取——`machine-catalog-provider.ts` 里硬编码的 `https://raw.githubusercontent.com/zts212653/clowder-ai-plugins/main/catalog/catalog.json` 实测仍返回 HTTP 200 与合法 JSON（改名后的新地址同样 200）。且时间线对不上：Windows CI 失败在 08:01 UTC，仓库改名约在 09:20 UTC——**改名在失败之后**，因此那两次 Windows 超时与改名无因果关系。
 
-**一个未完成的待办**：公告提醒「本机仍指向旧地址的贡献者请先 `git remote set-url`」，**家里的配置是否还指向旧插件仓地址尚未排查**（本轮只查了仓库源码里的引用，命中都在旧集成工作区副本里，未落到当前工作树）。
+**已处理的一项隐患**：公告提醒「本机仍指向旧地址的贡献者请先 `git remote set-url`」。本机确实有一处：`/Users/yuhan/cat-cafe/cat-cafe-plugins-upstream-20261021/`（及其两个共享 worktree）的 `origin` 指向旧的 `zts212653/clowder-ai-plugins.git`——而那个旧地址**已被 v2 轻量插件的新仓复用**（实测旧址只剩 `main`+`dist` 两个分支，改名后的 `cat-cafe-plugins` 有 191 个分支）。已按公告执行 `git remote set-url origin https://github.com/zts212653/cat-cafe-plugins.git`，改后 `origin` 恢复 191 个分支；**工作树与未提交改动（另一只猫在做的 personal-chrome-companion）零影响**。全盘扫描确认再无第二处指向旧地址；我们自己的 fork `08mamba24/clowder-ai-plugins` 未受改名影响，保持原样。
