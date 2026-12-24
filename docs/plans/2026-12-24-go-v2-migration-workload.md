@@ -288,3 +288,16 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 - 历史消息导入后的**可见性**：全量进 v2 话题（可能数万条）还是归档只读？建议：近期活跃话题全量迁，历史归档只读。
 - 会话不可续接的产品级知情：v2 里老对话点「继续」会开新会话——铲屎官要知情并接受。
 - 双写期（v1/v2 并行过渡期）的数据一致性策略：建议单向（v1 只读过渡），避免双写冲突。
+### 8.6 transcripts 导入器：完整实施方案（2026-12-24 侦察闭环，待实施）
+
+**v1 数据结构（实测）**：`threads/<threadId>/<adapter>/sessions/<uuid>/invocations.v1.sqlite`，每会话一个 SQLite，5 张表：`sources` / `source_events` / `canonical` / `summaries` / `cache`。13 个线程目录（runtime 实例）。
+
+**实施步骤**：
+
+1. `sqlite3` 读 2-3 个样本库的 `canonical`/`source_events` 列定义与行数 → 定字段映射表（v1 列 → v2 `messages` 列：seq/channel/sender/agent_id/content/status）
+2. `internal/migration/transcripts.go`：遍历 `threads/*/`，每会话库 → 建 topic（按 threadId）→ 批量 INSERT messages → FTS 重建
+3. CLI：`clowder migrate import-transcripts --from <v1-transcripts-dir>`（挂到现有 migrate 命令组，与 detect/start/import-providers/import-avatar 并列）
+4. 测试：样本库固化为 fixture + 导入幂等性 + FTS 断言
+
+**前置依赖**：无（纯 Go + modernc.org/sqlite 读 v1 库，零 CGO）；可在本机直接实施。
+**估**：M（2-4 小时级，含测试）；成果 = 上游迁移完整性 PR + 家里 M-D 最大件的第一块。
