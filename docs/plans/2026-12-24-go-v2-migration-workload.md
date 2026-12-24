@@ -153,7 +153,7 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 - **内容**：v2「新会话 + 同回合切模型时 effort 档位静默丢失」的修复。三例线证 + 修法约 10 行（F262 同款：切模型后用回包刷新 configOptions 再解析）。这同时是与 v2 上游建立贡献关系的第一步——有线证、修法小、是上游自己的缺陷。
 - **两条起步路径**：a) 直接在 v2 仓提 issue 带三例线证（不装 Go 也能做，成本最低）；b) 装 Go 工具链 + fork v2 仓直接上修复 PR。
 - **产出**：✅ issue 先行已落地——[clowder-ai#2505](https://github.com/zts212653/clowder-ai/issues/2505)（2026-12-24，含三例线级协议证据、源码级根因定位与修复建议）。
-- **产出**：✅ 修复 PR 也已上——[clowder-ai#2506](https://github.com/zts212653/clowder-ai/pull/2506)（分支 `fix/v2-effort-tier-after-model-switch`，带 mock ACP server 回归测试：修复前红/修复后绿；整包测试全绿，gofmt/vet 干净）。家里拿到 Go 工具链能力（go 1.27.5）。
+- **产出**：✅ 修复 PR 也已上——[clowder-ai#2510](https://github.com/zts212653/clowder-ai/pull/2510)（分支 `fix/v2-effort-tier-after-model-switch`，带 mock ACP server 回归测试：修复前红/修复后绿；整包测试全绿，gofmt/vet 干净）。家里拿到 Go 工具链能力（go 1.27.5）。
 
 ### M-B v2 试点深化（素狸继续）
 
