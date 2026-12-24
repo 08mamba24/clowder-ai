@@ -1941,6 +1941,12 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
   const toolSpanTracker = new ToolSpanTracker(invocationSpan, catId as string);
   let activeServiceIterator: AsyncIterator<AgentMessage> | null = null;
   const unclosedServiceIterators = new Set<AsyncIterator<AgentMessage>>();
+  // F262: credential writes the provider confirmed this turn. The reply is not complete until every
+  // one of them has reached the thread store, so a restart right after it still finds what to undo.
+  const hostEffortWrites = new Set<Promise<void>>();
+  const settleHostEffortWrites = async (): Promise<void> => {
+    while (hostEffortWrites.size > 0) await Promise.allSettled([...hostEffortWrites]);
+  };
   let providerTeardownUnconfirmed = false;
   let reportUnconfirmedWindowsExit = false;
   let windowsStopNeedsResponseSettlement = false;
@@ -3900,14 +3906,21 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
         : {}),
       ...(reasoningEffortOverride ? { reasoningEffortOverride } : {}),
       ...(hostAppliedEffort ? { hostAppliedEffort } : {}),
-      // F262: the provider's confirmation of what it wrote to the native session is persisted with the
-      // thread, so a later process can still undo it. A failed write only costs that undo, never the turn.
-      recordHostEffortApplied: (applied) => {
-        void Promise.resolve()
-          .then(() => deps.threadStore?.updateMemberEffortApplied(threadId, catId, applied))
+      // F262: the provider's confirmation of what it wrote to one native session is persisted with the
+      // thread, so a later process can still undo it. A failed write only costs that undo, never the
+      // turn; the reply still waits for it before it completes.
+      recordHostEffortApplied: (nativeSessionId, effort) => {
+        const write = Promise.resolve()
+          .then(() => deps.threadStore?.updateMemberEffortApplied(threadId, catId, nativeSessionId, effort))
           .catch((error) => {
-            log.warn({ err: error, threadId, catId }, 'recordHostEffortApplied: thread store update failed');
+            log.warn(
+              { err: error, threadId, catId, nativeSessionId },
+              'recordHostEffortApplied: thread store update failed',
+            );
           });
+        hostEffortWrites.add(write);
+        void write.then(() => hostEffortWrites.delete(write));
+        return write;
       },
       ...(requestedServiceTier ? { requestedServiceTier } : {}),
       ...(accountEnv ? { accountEnv } : {}),
@@ -5435,6 +5448,8 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
           }
         }
         if (out.type === 'done') {
+          // F262: a confirmed Host-written tier is stored before the reply may count as complete.
+          await settleHostEffortWrites();
           if (hadError && out.errorCode === undefined) {
             const cut = hostCut ? HOST_CUT[hostCut.kind] : undefined;
             out.errorCode = cut ? (hostCutRepeat ? cut.repeatErrorCode : cut.errorCode) : 'PROVIDER_EXECUTION_FAILED';
@@ -6846,6 +6861,7 @@ async function* invokePreparedSingleCat(deps: InvocationDeps, params: Invocation
       timestamp: Date.now(),
     };
     await finalizeTaskProgress();
+    await settleHostEffortWrites();
     const sc = invocationSpan.spanContext();
     const parentSid = params.routeSpan?.spanContext().spanId;
     yield {
