@@ -98,8 +98,10 @@
 
 - `internal/runtime/acp_session.go:94`、`internal/runtime/acp_options.go:614 buildACPPermissionAutoApprove`（只解析了 `options[].optionId / kind`，没有看 `toolCall`）。
 - 问卷和工具授权在请求上是分得开的：问卷的 `toolCall.kind` 是 `other`、`toolCallId` 以 `ask_` 开头、`optionId` 带 `questionnaire:` 前缀，选项全是 `allow_once`（外加一个「Reply in chat instead」的 `reject_once`）；工具授权才会出现 `allow_always`。
-- 建议：对「不像工具授权」的请求不要自动批准，转成一张 v2 审批单（`kind=decision`，选项取 `options[].name`），人 resolve 后把对应 `optionId` 以 `outcome.selected` 回给适配器；超时则回 `cancelled` 或那项 `reject_once`。工具授权（`read` / `edit` / `execute`）维持现状。
-- 顾虑：等人期间这个 ACP 回合会一直占着槽位，所以需要超时，并允许按适配器或成员配置关闭转发。
+- 问卷与工具授权在请求上可区分（见上），有空间把「问卷」单独处理；怎么处理该由上游定，这里只列方向、不预设立场：
+  - 方向 A（重）：问卷类请求不自动批准第一项，转成一张审批单（`kind=decision`，选项取 `options[].name`），人 resolve 后把对应 `optionId` 回给适配器；需要超时（等人期间回合占着槽位），超时回 `cancelled` 或那项 `reject_once`，并提供按适配器/成员关闭的开关。
+  - 方向 B（轻）：识别出问卷类请求后自动回那项 `reject_once`（"Reply in chat instead"），让成员自然回退到文字回复——不占槽位、不等人，但「停给人选」的能力就没有了。
+  - 维持现状也是一个选项（下游用提示词禁用 `ask_user` 有已知的不可靠性，见替代做法）。工具授权（`read` / `edit` / `execute`）在任何方向下都建议维持自动批准现状。
 
 **目前的替代做法**：在成员提示词里禁用 `ask_user`，改用 `clowder ask "…" --option … --option …` 发拍板卡（实测全链路通：话题转 `needs_reply`、进收件箱、人选完回执唤醒成员）。但成员换个会话就会忘，靠提示词兜不稳。
 
