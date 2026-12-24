@@ -18,6 +18,7 @@ scope: docs/plans
 - **mcode（MiniMax Code）接入**共拆 4 个 PR：M1 已提（`#2474`），M2/M3/M4 排在其后，详见 §3.1。
 - 有 1 条 bug（codex MCP 配置表）**只能提 issue、不能提 PR**：修复代码在 fork 自建的捆绑归档 tgz 里，上游需要自己重建归档。
 - 上游历史上对家里 PR 的接受信号很清晰：**通用基础设施修复被合并，成员/provider 专属改动被关闭**。这是下面所有取舍的基准。
+- **第二批（霜闪/GLM-5.3-Flash，2026-12-24 下午）**：§3.1 M2/M3/M4 + §3.2 的 4/5/6 已全部提交——PR `#2481`/`#2479`/`#2483`/`#2485`/`#2487`/`#2489`，issue `#2478`/`#2480`/`#2482`/`#2484`/`#2486`/`#2488`。M2/M3/M4 为叠加分支（base `next`，分支内含 M1 提交，M1 合入后逐层 rebase 去重）。
 
 ## 1. 判定基线（先对齐，再谈判）
 
@@ -56,9 +57,9 @@ scope: docs/plans
 | PR | 标题 | 内容 | 状态 |
 | --- | --- | --- | --- |
 | M1 | feat(mcode): native context compaction for MiniMax Code members | 新增 `providers/acp/mcode-native-compaction.ts`（`isMcodeAcpLaunch` + `createMcodeNativeCompaction`）；在 `configured-acp-member.ts` 上挂 3 行 hook；`acp-stdio-leases.ts` 增加 currentness 门控（陈旧成员在触达 ACP 线前被拒）；4 个新回归 + wire fixture | ✅ 已提 PR `#2474`（issue `#2473`）：8 文件 +1006/-5，31/31 回归全绿 |
-| M2 | feat(mcode): compaction route and PDL entry wiring | `native-session-control-routes.ts`：capabilities 端点、`workingDirectory` 贯通、`not_needed` 分支、`contextUsage` 落库、并发闸；`services/types.ts` 增 compaction observation 字段；PDL 成员行「压缩上下文」入口 | 待做（依赖 M1） |
-| M3 | fix(mcode): compact in the turn's working directory / raise the client timeout | `d327326cd2`（在回合实际目录压缩）+ `fix/native-compaction-request-timeout`（客户端传输超时 30s → 170s，与服务端 150s 预算对齐） | 待做 |
-| M4 | feat(F262): let MiniMax Code members take thread effort tiers | `packages/shared/src/cli-effort.ts` 增 `AcpClientLaunch`/mcode 档位；新增 `invocation/host-effort-write.ts`；ThreadStore effort sidecar | 待做（唯一真阻塞：`host-effort-write.ts` 上游不存在，但自包含、成本低） |
+| M2 | feat(mcode): compaction route and PDL entry wiring | `native-session-control-routes.ts`：capabilities 端点、`workingDirectory` 贯通、`not_needed` 分支、`contextUsage` 落库、并发闸；`services/types.ts` 增 compaction observation 字段；PDL 成员行「压缩上下文」入口 | ✅ 已提 PR `#2485`（issue `#2484`）：16 文件 +779/-15，红 API 10 败 + web 5 败 → 绿 19/19 + 11/11 |
+| M3 | fix(mcode): compact in the turn's working directory / raise the client timeout | `d327326cd2`（在回合实际目录压缩）+ `fix/native-compaction-request-timeout`（客户端传输超时 30s → 170s，压过服务端两段预算 150s，低于代理 190s） | ✅ 已提 PR `#2487`（issue `#2486`）：2 提交 +245/-25，红 4+1 败 → 绿 25/25 + 12/12 |
+| M4 | feat(F262): let MiniMax Code members take thread effort tiers | `packages/shared/src/cli-effort.ts` 增 `AcpClientLaunch`/mcode 档位；新增 host-effort-write（改放 `session-contract/`，见 §4.5）；ThreadStore effort sidecar；ACP 载体写入档位 | ✅ 已提 PR `#2489`（issue `#2488`）：6 提交（5 个 fork 原提交保留素狸署名 + 1 个上游适配），红 2+13+套件级 → 绿 202/202 + 20/20 + 35/35 |
 
 M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 catalog（`cat-cafe-runtime/.cat-cafe/cat-catalog.json`），**未入库**，上游 PR 需说明识别方式是「按启动命令识别」而非「按成员 id」。
 
@@ -99,6 +100,11 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 - **Directory Size Guard（ADR-010 棘轮）**：以 `packages/api/src` 为根统计每个目录的 `.ts` 文件数（`index.ts` / `.d.ts` 不计），基线取与 `upstream/next` 的 merge-base。**已达 25 个文件的目录不得再增文件**——哪怕只多 1 个也会红。实测 `agents/invocation/` 基线 140 个文件，#2470 新增 `abort-reason.ts` 直接 CI 红。处理方式：把新文件放到唯一消费方所在的 `agents/session-contract/`（17→18，仍在阈值内），内容不变、import 改为同目录相对路径。**动手前先数目标目录的文件数。**
 - **check:capability-tips**：改动 `docs/features/*.md` 且该文档带 `tips_exempt` 时，豁免文本必须**显式续期**（不能与基线逐字相同），否则报 "unchanged tips_exempt cannot cover a new contribution-relevant change"。#2474 因此续期了 F296 的 `tips_exempt`（说明本次只落 provider、成员行的压缩入口随路由 PR 到，故不新增 F296 用户动作）。**改任何带豁免的 feature 文档前先看它的 frontmatter。**
 
+第二批（霜闪）补三条：
+- **fork 系列往演进过的上游 cherry-pick，先量三方分歧**：上游 ThreadStore/RedisThreadStore 与 fork 系列起点零分歧时整段干净套用；但 thread-member-effort 被 #2472 重构成 GET/PATCH 两处校验，fork 的单点能力判定必须拆成共享 helper 落到**两处**（漏一处 = 名册绿、写入仍 400，被本方回归当场抓住）。
+- **干净合并的 hunk 会夹带未合并 PR 的 import**：fork 上下文行里的 `abort-reason` import（来自未合并的 #2470）被自动合并带进来且无使用点——逐文件核对新增 import 的模块在上游是否真实存在。
+- **新文件落位前数目录**：`host-effort-write.ts` 按唯一消费方改放 `session-contract/`（17 → 18；#2470 合入后 19，仍低于 25）。
+
 另有一条流程教训：**改动提交内容后必须验远端分支的真实内容**，不能只看工作区。#2470 在 `--amend` 时漏带 import 改写，工作区编译与 65/65 回归全绿，但推上去的那一版 import 仍指向旧路径（会编译失败）。复核方式：
 
 ```bash
@@ -109,8 +115,8 @@ gh api "repos/08mamba24/clowder-ai/contents/<path>?ref=<branch>" --jq '.content'
 
 1. **M1 已提**（`#2474`，分支 `feat/mcode-native-compaction-next`，base `next`）：8 文件 +1006/-5，回归 31/31。
    （本轮另已提 `#2470`/`#2472`/`#2476` 与 issue `#2469`/`#2471`/`#2473`/`#2475`/`#2477`，均 base `next`。）
-2. **M2/M3/M4 依次提**：每个 PR 自带 issue（feature 挂 F296/F262，bug 走 Issue 号）。M2 的路由集成回归（`mcode-compaction-continuation`、`mcode-compaction-usage-result`）已随 M1 暂缓到 M2 一并落地。
-3. **§3.2 的 3–6 号**按价值依次提：codex 档位 → BSD 时间戳 → managed-job → hold fence。
+2. **M2/M3/M4 已提**（`#2485`/`#2487`/`#2489`）：M2 落地了暂缓的两个路由集成回归；M2/M3/M4 为叠加分支，base `next` 且分支内含前序提交，前序合入后需逐层 rebase 去重。
+3. **§3.2 的 3–6 号已全部提交**（`#2476`/`#2481`/`#2479`/`#2483`）。
 4. **§3.2 第 7 号（原型污染加固）**先与上游 maintainer 对齐口径再动手。
 5. **§3.3 I1** 提 issue，把「整表传入 MCP server」的技术细节交回上游维护者。
 
