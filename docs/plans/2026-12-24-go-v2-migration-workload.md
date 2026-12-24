@@ -301,3 +301,20 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 **前置依赖**：无（纯 Go + modernc.org/sqlite 读 v1 库，零 CGO）；可在本机直接实施。
 **估**：M（2-4 小时级，含测试）；成果 = 上游迁移完整性 PR + 家里 M-D 最大件的第一块。
+
+### 8.6.1 事件词汇表与 ETL 映射规则（2026-12-24 实测闭环）
+
+**事件类型分布**（3 个样本会话库全量统计）：text×2742（助手文本增量）、done×50（回合完成）、session_init×49、request_generation_assembled/observed/terminal 共 146（请求生命周期三段）、error×2。**词汇表封闭且小**——无未知的尾部类型。
+
+**关键语义**：v1 transcript 是 **agent 侧事件流**——用户 prompt 内容在 request_generation_assembled 的投影里，助手输出 = text 增量按 request_generation 周期折叠，done = 回合收口。v1 库自包含（projection 含完整事件 JSON），导入器无需回读原始字节流。
+
+**映射规则（ETL 设计定稿）**：
+
+1. 按 session_init.sessionId 分组 → 每个 v1 会话 = 一个 v2 topic
+2. 按 invocationId 分组 → 每个 invocation = 一轮：request_generation_assembled → 用户侧内容；该 invocation 的全部 text 增量按 seq 折叠 → 助手内容；done → status=end_turn
+3. error 事件 → v2 error_text 字段
+4. 时间戳 t（epoch ms）→ 排序与 v2 seq
+
+**待实施时验证的一个未知**：text 增量是否有序拼接即可（还是需要按 event 内偏移合并）——实施时读一个完整 invocation 的增量序列即可确认，10 分钟事。
+
+**状态**：导入器设计至此完全闭环（结构 §8.6 + 词汇表与映射 §8.6.1），实施无未知；估 M 不变。
