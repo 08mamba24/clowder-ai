@@ -14,8 +14,8 @@ scope: docs/plans
 ## 0. 结论摘要
 
 - fork 相对上游的差异是 **411 个提交 / 894 个文件**，但**真正可上游的是少数**：绝大多数是「家族自建 provider」「家族内部流程」「家族文档产物」，上游没有对应宿主，提上去等于要求上游接纳整套家族架构。
-- 本轮已提 **2 个 PR + 2 个 issue**：`#2470`（ACP 取消恢复，关联 issue `#2469`）、`#2472`（thread effort 覆盖，关联 issue `#2471`）。
-- **mcode（MiniMax Code）接入**在移植中，拆 4 个 PR，详见 §3.1。
+- 本轮已提 **3 个 PR + 3 个 issue**：`#2470`（ACP 取消恢复，issue `#2469`）、`#2472`（thread effort 覆盖，issue `#2471`）、`#2474`（mcode 原生压缩 provider，issue `#2473`）。
+- **mcode（MiniMax Code）接入**共拆 4 个 PR：M1 已提（`#2474`），M2/M3/M4 排在其后，详见 §3.1。
 - 有 1 条 bug（codex MCP 配置表）**只能提 issue、不能提 PR**：修复代码在 fork 自建的捆绑归档 tgz 里，上游需要自己重建归档。
 - 上游历史上对家里 PR 的接受信号很清晰：**通用基础设施修复被合并，成员/provider 专属改动被关闭**。这是下面所有取舍的基准。
 
@@ -55,7 +55,7 @@ scope: docs/plans
 
 | PR | 标题 | 内容 | 状态 |
 | --- | --- | --- | --- |
-| M1 | feat(mcode): native context compaction for MiniMax Code members | 新增 `providers/acp/mcode-native-compaction.ts`（`isMcodeAcpLaunch` + `createMcodeNativeCompaction`）；在 `configured-acp-member.ts` 上挂 3 行 hook；`acp-stdio-leases.ts` 增加 currentness 门控（陈旧成员在触达 ACP 线前被拒）；4 个新回归 + wire fixture | 移植中（端口已完成，待验证收尾） |
+| M1 | feat(mcode): native context compaction for MiniMax Code members | 新增 `providers/acp/mcode-native-compaction.ts`（`isMcodeAcpLaunch` + `createMcodeNativeCompaction`）；在 `configured-acp-member.ts` 上挂 3 行 hook；`acp-stdio-leases.ts` 增加 currentness 门控（陈旧成员在触达 ACP 线前被拒）；4 个新回归 + wire fixture | ✅ 已提 PR `#2474`（issue `#2473`）：8 文件 +1006/-5，31/31 回归全绿 |
 | M2 | feat(mcode): compaction route and PDL entry wiring | `native-session-control-routes.ts`：capabilities 端点、`workingDirectory` 贯通、`not_needed` 分支、`contextUsage` 落库、并发闸；`services/types.ts` 增 compaction observation 字段；PDL 成员行「压缩上下文」入口 | 待做（依赖 M1） |
 | M3 | fix(mcode): compact in the turn's working directory / raise the client timeout | `d327326cd2`（在回合实际目录压缩）+ `fix/native-compaction-request-timeout`（客户端传输超时 30s → 170s，与服务端 150s 预算对齐） | 待做 |
 | M4 | feat(F262): let MiniMax Code members take thread effort tiers | `packages/shared/src/cli-effort.ts` 增 `AcpClientLaunch`/mcode 档位；新增 `invocation/host-effort-write.ts`；ThreadStore effort sidecar | 待做（唯一真阻塞：`host-effort-write.ts` 上游不存在，但自包含、成本低） |
@@ -94,8 +94,8 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 
 ## 5. 后续里程碑
 
-1. **M1 收尾并提 PR**（本轮末）：完成端口验证 → 推 `upstream/feat/mcode-native-compaction-next` → 目标 base `next`。
-2. **M2/M3/M4 依次提**：每个 PR 自带 issue（feature 挂 F296/F262，bug 走 Issue 号）。
+1. **M1 已提**（`#2474`，分支 `feat/mcode-native-compaction-next`，base `next`）：8 文件 +1006/-5，回归 31/31。
+2. **M2/M3/M4 依次提**：每个 PR 自带 issue（feature 挂 F296/F262，bug 走 Issue 号）。M2 的路由集成回归（`mcode-compaction-continuation`、`mcode-compaction-usage-result`）已随 M1 暂缓到 M2 一并落地。
 3. **§3.2 的 3–6 号**按价值依次提：codex 档位 → BSD 时间戳 → managed-job → hold fence。
 4. **§3.2 第 7 号（原型污染加固）**先与上游 maintainer 对齐口径再动手。
 5. **§3.3 I1** 提 issue，把「整表传入 MCP server」的技术细节交回上游维护者。
