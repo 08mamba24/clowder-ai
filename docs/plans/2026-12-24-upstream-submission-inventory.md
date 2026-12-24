@@ -1,0 +1,103 @@
+---
+title: 上提 upstream 清单（fork → zts212653/clowder-ai）
+created: 2026-12-24
+author: 翠环/MiniMax-M3.1-Flash🐾
+status: 持续更新
+scope: docs/plans
+---
+
+# 上提 upstream 清单（2026-12-24）
+
+> 这份清单回答一个问题：**origin（家里的工作 fork）里哪些东西值得向 upstream（公开上游）提 PR，分别怎么提。**
+> 判定基线：`upstream/next` @ `86a7f3c9e1`。
+
+## 0. 结论摘要
+
+- fork 相对上游的差异是 **411 个提交 / 894 个文件**，但**真正可上游的是少数**：绝大多数是「家族自建 provider」「家族内部流程」「家族文档产物」，上游没有对应宿主，提上去等于要求上游接纳整套家族架构。
+- 本轮已提 **2 个 PR + 2 个 issue**：`#2470`（ACP 取消恢复，关联 issue `#2469`）、`#2472`（thread effort 覆盖，关联 issue `#2471`）。
+- **mcode（MiniMax Code）接入**在移植中，拆 4 个 PR，详见 §3.1。
+- 有 1 条 bug（codex MCP 配置表）**只能提 issue、不能提 PR**：修复代码在 fork 自建的捆绑归档 tgz 里，上游需要自己重建归档。
+- 上游历史上对家里 PR 的接受信号很清晰：**通用基础设施修复被合并，成员/provider 专属改动被关闭**。这是下面所有取舍的基准。
+
+## 1. 判定基线（先对齐，再谈判）
+
+| 项 | 事实 | 影响 |
+| --- | --- | --- |
+| remotes | `origin` = 08mamba24/clowder-ai（工作 fork）；`upstream` = zts212653/clowder-ai（公开上游） | PR 头在 fork，base 在上游 |
+| 上游双线 | `next` @ `86a7f3c9e1`（活动集成分支，领先 main 264 个提交）；`main` @ `e6478174c0`（稳定线，另有 7 个 main 专属提交） | 普通 PR 一律以 **next** 为目标 |
+| 分支要求 | CONTRIBUTING：从上游最新 `next` 开分支，提交前核对 base | 每个 PR 都是「upstream/next + 少量补丁」 |
+| F 编号 | **全项目共享**，上游已有 F262（thread effort）、F296（continuity） | mcode 压缩挂在既有 F296 下，**不需要新 F 号** |
+| Bug 追踪 | Bug 不分配 F 号，直接用 GitHub Issue 号 | 每个 bug 先开 issue，PR 里 `Fixes #N` |
+| 差异规模 | `git log upstream/next..origin/main` = 411 提交；`git cherry` 判定其中 372 个是 fork 独有补丁（其余为合并提交） | 分类按 372 个补丁做 |
+| 上游底座 | 只有**通用 ACP + 插件 agent-adapter 契约**（`requestNativeCompaction`、`declared-native-controls`、`/compact-native` 路由、PDL 调用点） | fork 的 provider 专属代码大多没有上游宿主 |
+| 上游**没有**的东西 | 没有 Codex / Qoder / ZCode 内置 provider；没有 `plugins/` 顶层目录；没有任何 mcode 代码；没有 `review-notes/` 下的 mcode 记录 | 这些不是「上游缺口」，而是「要不要把家族架构也上游」 |
+
+### 上游接受信号（08mamba24 历史 PR）
+
+| 被合并 | 被关闭 |
+| --- | --- |
+| #1494 mcp 严格只读、#1493 证据正则、#677/#657 WSL 超时与开发机隔离、#352 E2BIG、#437 线程索引自愈、#529 per-slot cancel、#590 空 thinking signature 救援、#202 Redis key 前缀 | #2464 模型家族分组 @全体{family}猫、#1516 F247 workspace agent、#1447 DSH/zai MCP、#1472/#1467 Qoder、#1461 DSH 绑定、#307 provider-aware effort normalization |
+
+规律：**与成员/provider/家族拓扑无关的通用可靠性修复 → 容易被接受；绑定家族拓扑的改动 → 被关闭。**
+
+## 2. 分类结论
+
+- **A 类｜可直接上游**（上游是真缺口，改动自洽）：本轮已提 2 个，剩余见 §3。
+- **B 类｜需移植改造**（上游是缺口，但 fork 形态与上游架构已分叉）：需手工重写，不能 cherry-pick。
+- **C 类｜家族内部**（上游无宿主 / 属于家族拓扑）：明确不提交。
+- **D 类｜已在上游或已提过**：去重，避免重复劳动。
+
+## 3. 上提清单
+
+### 3.1 mcode（MiniMax Code）接入 —— 4 个 PR
+
+上游已有通用压缩契约与路由，**只缺 MiniMax Code 的 provider 实现**。原始提交 `9f9cd5dc6f` 基于 fork 已不存在的 `AcpAgentService`/`AcpProcessPool`，**不能直接 cherry-pick**；仓库内已有一份移植到上游现行成员服务的候选（`integration/upstream-next-origin-856e5bcf`），以它为源。
+
+| PR | 标题 | 内容 | 状态 |
+| --- | --- | --- | --- |
+| M1 | feat(mcode): native context compaction for MiniMax Code members | 新增 `providers/acp/mcode-native-compaction.ts`（`isMcodeAcpLaunch` + `createMcodeNativeCompaction`）；在 `configured-acp-member.ts` 上挂 3 行 hook；`acp-stdio-leases.ts` 增加 currentness 门控（陈旧成员在触达 ACP 线前被拒）；4 个新回归 + wire fixture | 移植中（端口已完成，待验证收尾） |
+| M2 | feat(mcode): compaction route and PDL entry wiring | `native-session-control-routes.ts`：capabilities 端点、`workingDirectory` 贯通、`not_needed` 分支、`contextUsage` 落库、并发闸；`services/types.ts` 增 compaction observation 字段；PDL 成员行「压缩上下文」入口 | 待做（依赖 M1） |
+| M3 | fix(mcode): compact in the turn's working directory / raise the client timeout | `d327326cd2`（在回合实际目录压缩）+ `fix/native-compaction-request-timeout`（客户端传输超时 30s → 170s，与服务端 150s 预算对齐） | 待做 |
+| M4 | feat(F262): let MiniMax Code members take thread effort tiers | `packages/shared/src/cli-effort.ts` 增 `AcpClientLaunch`/mcode 档位；新增 `invocation/host-effort-write.ts`；ThreadStore effort sidecar | 待做（唯一真阻塞：`host-effort-write.ts` 上游不存在，但自包含、成本低） |
+
+M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 catalog（`cat-cafe-runtime/.cat-cafe/cat-catalog.json`），**未入库**，上游 PR 需说明识别方式是「按启动命令识别」而非「按成员 id」。
+
+### 3.2 通用 bug 修复（按上游价值排序）
+
+| # | 类型 | 标题 | 来源 | 上游缺口证据 | 移植方式 | Issue | PR | 状态 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | bug | fix(acp): resume a cancelled session by id instead of rebuilding it | `bf09191564` | 上游 `/compact-native` 与 ACP 租约无「显式取消」原因载体；打断后每轮新建会话 | **cherry-pick 零冲突**；7 文件 +342/-7 | `#2469` | `#2470` | ✅ 已提 |
+| 2 | bug | fix(api): scope thread effort controls to local execution | `9ca54583f37` | 上游 `buildEffortRow` 只看 clientId+模型，云端成员被投影出无效控件 | 源码干净落地；测试按上游目录结构重写（+46） | `#2471` | `#2472` | ✅ 已提 |
+| 3 | bug | fix(codex): recognize GPT-6.1/6.2 Ultra and Fast capabilities | `05890bef48` + `ffac5ffe3f` | 上游 `supportsCodexFastModel` 只认 `^gpt-5\.(4|5|6)`；`OPENAI_MAX_ULTRA_MODELS` 缺 6.1/6.2 | 手工改常量（上游 `codex-speed.ts` 已重构为正则版）；冲突 2 文件 | — | — | 待做（价值高：当前 6.1/6.2 Codex 用户无法选 Ultra/Fast） |
+| 4 | bug | fix(runtime): recognize known legacy BSD process timestamps | `c96a6bcd3a` | 上游 `sameUnixProcess` 只有逐字节比对，无 `sameChineseBsdProcessStart` | 源码干净，测试文件 1 处冲突 | — | — | 待做（每个非 C locale 的 macOS 用户都会踩） |
+| 5 | bug | fix(managed-job): let reconciliation workers release native resources | `bdffcfc266` | 上游仍在 `message` 回调里 `void worker.terminate()`，SQLite worker 拆卸期崩溃 | **cherry-pick 零冲突**（1 文件 3 行） | — | — | 待做（需补一条回归：worker 收到结果后不被强杀） |
+| 6 | bug | fix(api): hold owner fence must accept cross-cat @ handoffs | `1b100c1257` | 上游 `callback-hold-ball-routes.ts:445` 仍用 `targetCats.includes(record.catId)` 把子 hop 与父 hop 比较 | 手工改一行 + 带上游版回归 | — | — | 待做（跨猫 @ 交接现在必 503） |
+| 7 | bug（安全） | make ref-keyed account/credential stores prototype-safe | 9 个提交（`1ae90ec909` 等） | 上游 `catalog-accounts.ts` 仍用普通 `{}` + `ref in global`，`__proto__`/`toString` ref 会静默丢号并伪造内建身份 | 需新增 `ref-store.ts`，9 个提交作为一个系列 | — | — | 待做（风险最高，建议先与上游 maintainer 对齐口径） |
+| 8 | bug | refuse to start the runtime from the disposable runtime checkout | `644903b0ed` | 上游 `scripts/runtime-worktree.sh` 无 `ensure_runtime_workspace_boundary` | 需适配上游脚本 | — | — | 待做 |
+| 9 | feature | model-family group mentions（@全体{family}猫） | `6d4275eeae` + `aa67d77f82` + `69f04e536f` | 上游 `AgentRouter.ts` 仍是内联 `collectBreedGroups()`；`cat-display-name.ts` 无 `collectModelFamilyMentionForms` | 需重切（上次 `#2464` 携带 90+ 无关提交被关闭） | — | — | 暂缓：**#2464 已被关闭**，重提前需先与上游确认口径 |
+
+### 3.3 只提 issue、不提 PR
+
+| # | 标题 | 原因 |
+| --- | --- | --- |
+| I1 | codex CLI 会拆分带引号的 dotted `--config` 路径，MCP server 应以整表传入 | 修复代码在 fork 自建的 `official.agent-codex/0.2.0-alpha.14.1` 归档内，上游发的是 `0.2.0-alpha.14`；仓库源码无法表达该修复，上游需自行重建归档 |
+
+## 4. 明确不上提的（及原因）
+
+- **家族自建 provider**：ZCode / Qoder / DSH ACP 适配器、`CodexAgentService`、`QoderAgentService`、`agy-native` 工具层——上游没有这些宿主，提上去等于要求上游接纳整套家族 provider 架构。
+- **家族特性域**：`ball-custody`、`concierge`、`growing`、`auto-dream`、`signals`、`story` 等 F2xx/F3xx 专属行为（例外：`3e6c3a1346` 是通用加载器 bug，但它落在 `growing` 域，是否提交取决于上游是否接受该域的修复）。
+- **家族拓扑绑定**：模型家族分组 @全体{family}猫（上游已关一次）、F247 cloud cat family、F317 Qoder onboarding 全套（49 个提交）。
+- **fork 自建捆绑归档**：`official.agent-agy 0.2.0-alpha.13.local.N`、`official.agent-codex 0.2.0-alpha.14.1`——修复在归档内，上游发自己的版本号。
+- **fork 专属 web 面**：成员配额刷新（`packages/web/src/components/members/*` 在上游不存在，上游成员 UI 在 `components/settings/members/`，形状不同）。
+- **家族文档产物**：`docs/stories`、`docs/cat-names`、`review-notes/**`、`assets/avatars/**`、`HANDOFF.md`、启动脚本与 worktree 工具。
+- **已被上游覆盖**：CI `fetch-depth: 0`（上游 `ci.yml` 已有）、`archive-clone.py` Py3.9 兼容、Hub 编辑器空 startupArgs、merge-gate `--repo` pin（上游实现更严）。
+
+## 5. 后续里程碑
+
+1. **M1 收尾并提 PR**（本轮末）：完成端口验证 → 推 `upstream/feat/mcode-native-compaction-next` → 目标 base `next`。
+2. **M2/M3/M4 依次提**：每个 PR 自带 issue（feature 挂 F296/F262，bug 走 Issue 号）。
+3. **§3.2 的 3–6 号**按价值依次提：codex 档位 → BSD 时间戳 → managed-job → hold fence。
+4. **§3.2 第 7 号（原型污染加固）**先与上游 maintainer 对齐口径再动手。
+5. **§3.3 I1** 提 issue，把「整表传入 MCP server」的技术细节交回上游维护者。
+
+**退出条件**：当 §3.1 的四个 PR 与 §3.2 的 1–6 号全部提交完毕，且 §3.2 的第 7/8/9 号明确「提交 / 暂缓 / 不做」的结论被上游确认，本轮上提收口。
