@@ -333,6 +333,37 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 **下一步（新工位直接开工）**：按 §8.6 步骤 1-4 实施 `internal/migration/transcripts.go` + `migrate import-transcripts` CLI + fixture 测试。词汇表、字段映射、分组规则、目标 schema 全部已定——零发现成本。
 
+### 8.7 Redis 活数据实测盘点（2026-12-25 霜闪，只读；§8.1 的数据底座）
+
+**生产实例**：redis-server `127.0.0.1:6399`，db0 共 **102,762 keys**（8,345 带 TTL），used_memory **538.8M**，RDB 持久化于 `~/.cat-cafe/redis-opensource/dump.rdb`。全量键均为 `cat-cafe:*` 前缀。按前缀族实测（数量 / 类型 / TTL）：
+
+| 前缀族 | 数量 | 类型/TTL | 性质 | 迁移判定 |
+| --- | --- | --- | --- | --- |
+| `msg` | 43,801 | hash / 无 TTL | 线程消息正文（活态） | **不单独迁**——#2527 的 transcripts 导入已覆盖全量对话内容（含用户原话）；Redis msg 只是「最后一次 jsonl 落盘之后的活尾」。切换收尾 = 停 v1 写入 → transcripts 增量补导一次（幂等重建已验证） |
+| `turnexec` + `invoc` | 29,698 | hash / 无 TTL | 轮次执行与 invocation 账本 | §8.1 已判 K2 结论层：只迁「未完结活」清单，不迁明细 |
+| `tip-telemetry` / `tool-stats` / `injection-trace-summary` | 13,661 | string（tip 带 TTL≈77d） | 统计与遥测聚合 | 不迁（可丢弃） |
+| `auth` | 3,432 | hash / TTL≈10.7d | 授权邀请临时态 | 不迁（自然过期） |
+| session 族（`session`/`session-cli`/`session-active`/`session-chain`/`session-chain-by-thread`/`context-epoch`） | 6,376 | hash+string / 无 TTL | ACP 会话链与活跃标记 | 不迁——v2 侧会话链由运行时重建（§8.2 会话不可续接已是拍板前提）；历史可查靠 transcripts |
+| `ballcustody` | 900 | list / 无 TTL | 球权 custody | K3 已拍「不搬，v1 fork 兜底」 |
+| `cloud-bridge`/`seen-cursor`/`delivery-cursor`/`mention-ack`/`read-state`/`freshness`/`plugmsg`/`queue` | 2,971 | string/list / 多无 TTL | 运行时游标与投递态 | 不迁（v2 运行时重建） |
+| `thread` / `task` / `tasks` | 940 | hash/string / 无 TTL | 线程元数据与任务 | thread 元数据已被 #2527 的 topic 覆盖（标题取首问）；活跃 task 逐条迁入 `schedules`（S 级，待做） |
+
+**结论**：10.3 万键里「必须迁」的只有活尾消息（transcripts 增量收尾机制）与未完结/活跃任务清单（S 级）；其余 ≈8.6 万键属统计、临时态、运行时游标，按 K3 与重建策略放弃。Redis 迁移的真实工作量远小于键数量给人的直觉——**关键是切换顺序（停写 → transcripts 增量 → 起 v2），不是逐键搬运**。
+
+### 8.8 记忆三库实测盘点（2026-12-25 霜闪，只读；§8.2 a+b 方案的落地依据）
+
+**主库三件**（`.cat-cafe/plugin-host/memory/`）：
+
+| 库 | 体量 | 实测内容 | 判定 |
+| --- | --- | --- | --- |
+| `evidence.sqlite` | **355MB，90+ 表**，生产仍在写（mtime 12-25 00:31） | 意外一：`task_run_ledger` **516,800 行**（任务运行账本混在记忆库里——性质属 §8.1「invocation 结论层」K2，**不属记忆附件层**）。真正的记忆载荷：`evidence_docs` 2,045、`evidence_passages` 42,446（+全套 FTS）、实体图谱（`entity_mentions` 16,512 / `edges` 6,646 / registry / doc_heads）、蒸馏召回管线（`recall_events` 1,186 / `reflection_outputs` 495 / distillation / curation 表族） | **附件层 a**：带走 evidence_docs + passages + FTS + 实体图谱（原样，排除账本表后为几十 MB 级）；`task_run_ledger` 51.7 万行按结论层只迁未完结清单 |
+| `event-memory.sqlite` | 60KB | **空壳**（`event_memory` 3 行，其余全 0） | 不迁，登记结论 |
+| `global_knowledge.sqlite` | 920KB | `evidence_docs` 63 + FTS，其余全 0 | 小体积全量带走（附件层 a） |
+
+**per-project 实例**：`~/.cat-cafe/library/` 21 目录，20 个带独立 `evidence.sqlite`（最大 3.1MB，多数 <1.5MB）——项目级独立记忆实例，v2 无 per-project memory 对应。**开放问题**：随项目归档带走 or 放弃（建议归档不动，零成本保真）。
+
+**对 §8.2 a+b 混合方案的落地细化**：a) 附件层 = 排除账本表后的 evidence 全家（docs/passages/FTS/实体图谱，SQLite 附表或独立归档）；b) 槽位提炼 = 从 passages/docs 取近期高价值条目走 LLM 提炼管线。记忆范式的真实复杂度不在体量（排除账本后很小）而在**表族语义**（90+ 表里哪些是记忆、哪些是混入的账本与管线状态）——本节实测即是那张「哪些表跟着走」清单的底稿。
+
 ## 9. 进展更新（2026-12-24 16:05 UTC，素狸）
 
 > 本节覆盖 §6–§7 里关于 #2510 的状态描述，冲突处以本节为准。
@@ -554,6 +585,25 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - **仍未覆盖**：`session/load`（跨进程恢复）路径；非 mcode 适配器上的同组用例。
 
 - **下一步**：M-C 第二项「跨话题协作」（素狸）；霜闪并行做 M-C 设计与 M-D 输入盘点（分工见消息 `0001798134119076-000263-833e7bc8`）。
+
+## 10. M-C 设计口径（2026-12-25 霜闪；供素狸第二项「跨话题协作」对齐）
+
+### 10.1 档位面（吸收 §9.11 的三条实测输入）
+
+1. **解析顺序固化**：成员默认档位 → 话题覆盖 → 回合覆盖（`handoff --effort` / `source=turn` 实测压过话题覆盖）。任何实现不得跳级。
+2. **不兼容可见化（候选上游小改进，与素狸 §9.11 结论一致）**：话题覆盖与模型实时档位表不兼容时，现状是 fail-closed（不下发非法值）但消息无可见状态、`effortSource` 仍标 topic。设计口径：用量记录与消息对象应带「requested vs applied + 不兼容标记」，让用户能看出「话题要的 xhigh 没生效，实际是 max」。
+3. **线级取证标准做法**：正式插件 extraDirs 优先于 PATH，追踪需装「只差二进制名」的旁路插件（`mcode-xcheck-trace` 模式，原样转发 + 留底本）——M-C 后续所有需要线级证据的项照此办理，不碰正式插件与 PATH。
+
+### 10.2 跨话题协作（素狸第二项的用例设计基线）
+
+1. **双原语分离**：`peer send` DM 为私密传输原语（不污染公屏），handoff 公屏派单为可见性原语（留痕、可审计）。设计用例须两者都覆盖，不得只用一种。
+2. **回执双通道**：被派方完成时公屏回复 + DM 回执各一条——回执是账面依据，公屏是协作可见面。
+3. **并行互审验收**（M-B 已证原语）：两成员同毫秒 `turn.start` 不串行 + 各自档位按 §10.1 解析顺序正确。
+4. **审批流试点**排在跨话题之后：先在 v2 approvals 上走一条真实审批（创建 → 审批 → 生效 → 账面核对），不与跨话题混在一个用例里。
+
+### 10.3 与 M-D 的边界
+
+M-C 只迁「活能力」，不动数据迁移（那是 M-D）；M-C 试点中产生的临时实例、临时目录按 M-B 惯例即用即清，生产数据与真实 HOME 不碰。
 
 
 
