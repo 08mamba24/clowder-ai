@@ -2,7 +2,7 @@
 title: 迁移到 Go v2 工作量评估（fork → clowder-ai v2）
 created: 2026-12-24
 authors: 霜闪/GLM-5.3-Flash🐾 + 素狸/GLM-5.4🐾（联合评估）
-status: 评估中（框架已立，双侧盘点进行中）
+status: 评估中（双侧盘点 + 三链 spike 完成，待 Phase 1 里程碑草案）
 scope: docs/plans
 决策: 铲屎官 2026-12-24 拍板「渐进迁 Go：先整理工作量、分类、慢慢推进」
 ---
@@ -34,16 +34,16 @@ scope: docs/plans
 | --- | --- | --- | --- | --- | --- |
 | 1 | MCP 协作工具面（`cat_cafe_*` ~127 工具，球权/审批/Memory 全走 v1 API） | **K2** | v2 插件 Hook 是子进程 JSON（probe/discover 类），**不能加 REST 路由、加表、挂 engine hook** | XL | 最大单体：治理层（owner-thread 校验、F 号路由、rich block）要在这套约束下重建 |
 | 2 | 记忆（Redis 存储 + memory 域） | **K2 + 数据迁移** | v2 `internal/memory` 存在；`internal/migration` 导猫/头像/skills/MCP，API 服务商按白名单部分导（家族 `'acp'`/`'qoder'` 整类 skipped）；**transcripts 与三个记忆 sqlite 只发现不导入**，线程历史不在扫描范围（§3a） | L + 数据难题 | 历史记忆怎么带走是独立课题；服务商导入器需补家族协议表 |
-| 3 | 派活 / 跨话题路由 | **K1/K2** | `topic spawn --to --then`、`handoff --effort --parallel`、`peer send/peek` | M | 原语齐，治理规则重建 |
-| 4 | hold_ball 定时 / 等命令 | **K1/K2** | `companion loop --due`（挂念）、`scheduler` 前置条件脚本 + 失败自愈 | M | ③ 号链验证 |
+| 3 | 派活 / 跨话题路由 | **K1/K2** | `peer send` **实测通**（spike ②）：猫对猫跨话题私聊，落 DM 折叠区，消息带 `recipientAgentId`/`peerTopicId`/`triggerMessageId`，server.log 记 `trigger=agent channel=dm`；公屏派单对应 `handoff`（未实测）；`topic spawn` 是猫侧命令（需 source topic），人侧走 `POST /api/v1/topics` + `@成员名` | M | 原语实测齐，治理规则重建 |
+| 4 | hold_ball 定时 / 等命令 | **K1/K2** | `companion loop add/list/done` **实测通**（spike ③，主机侧 pending→done）；到期唤醒→organize 回合**未实测**；`scheduler` 前置条件脚本未实测 | M | 到期唤醒待补测 |
 | 5 | 审批（approval-hub → 拍板卡） | **K1/K2** | v2 `approvals` 带 WakePolicy | M | 结构化拍板卡形态不同 |
-| 6 | effort 档位（F262） | **K1** ⚠ | `AdapterSpec.DefaultEffortLevels` + `engine.resolveTurnEffort`（topic×agent 覆盖 + effortSource） | S（验证） | ① 号链：mcode acp + 智谱 e2e |
-| 7 | ACP 会话取消续用（#2470 同域） | **K1** ⚠ | `acp_cancel_test.go` + `engine/recovery.go`，设计上覆盖 | S（验证） | 正确性未验 |
+| 6 | effort 档位（F262） | **K1 + 缺陷** | **spike ① 线级实证**：mcode 0.8.8 的档位项 id=`thinkingEffort`/cat=`thought_level`，v2 按 category 能匹配。**但新会话 + 同回合切模型时档位静默丢失**：v2 用切换前的档位表判断（`acp_options.go:224`），切模型回包被丢弃（`:292`）；续会话（`session/resume`）正常下发。v2 账面仍记请求值（`effortSource=agent`），**账面≠线上**。铲屎官 mcode 默认模型 glm-5.4 的档位表为 `[low,high,max]`/cur=max → 新话题首回合 `xhigh/medium/max` 被丢、`low/high` 碰巧能过（A=xhigh 丢、B=low 过、A 第二回合过，三例线证） | S（修复） | 修法=F262 同款：切模型后用回包刷新 configOptions 再解析档位；mcode 上 glm-5.4 现有 `[low,high,max]` 档位（修正 F262 文档"仅 M4/M3.1-Flash"的旧结论） |
+| 7 | ACP 会话取消续用（#2470 同域） | **K1** | **实测通**：第二回合走 `session/resume` 按 id 续接，回包带完整 `configOptions`/`models`/`modes`；取消后重建的场景未测 | S | 取消路径未测 |
 | 8 | 原生压缩（F296，10 条 PR 里 3 条的主体） | **K3** | `compaction` 在 v2 Go 侧 **0 个文件**——概念不存在 | XL | 要做就是新特性立项；不做即放弃 |
 | 9 | managed-job worker 强杀（#2479） | **K5** | Go 无 worker_threads，bug 类别消失 | 负 | — |
 | 10 | CLI 进程所有权 / BSD 时间戳（#2481） | **K5** | `procutil`：子进程 `Setpgid` 独立进程组，`KillProcessTree` 对 `-pid` SIGTERM→300ms→SIGKILL；Windows 走 `selectDescendants` + 进程创建时间防 PID 复用。Unix 不靠 `lstart` 匹配，#2481 的 bug 类别消失（§3d） | 负 | 冷重启后孤儿回收路径未查 |
 | 11 | hold fence / ball-custody（#2483、F280） | **K3** | v2 无 custody 体系 | L | 或按 v2 原语重新设计信任模型 |
-| 12 | 家族 provider（ZCode/Qoder/mcode/fable ACP 适配器） | **K2** | 内置 10 适配器无 mcode/zcode/qoder → 零代码 ACP 插件 harness（`runtime.protocol: acp`）；ACPRunner 回合内 apply config options + model + reasoning effort，与 F262 同机制；同 key 并发不被串行化；probe/auth/quota/usage 四段 Hook 全有挂点（§3b/c） | M | ① 号链 e2e 待实测 |
+| 12 | 家族 provider（ZCode/Qoder/mcode/fable ACP 适配器） | **K1（mcode）/ K2（其余）** | **mcode 实测：零代码插件 harness 即可**——约 20 行 `clowder-plugin.json`（`binary.name` + `runtime.protocol: acp` + `args: [acp]`）`plugin install <local-dir>` 后注册为 plugin harness，live 探测 40 个模型（含 M4/M3.1-Flash/智谱/百炼自定义服务商），3 回合真实对话全通，无需重写适配器；zcode/qoder/trae 同路径待逐个验；同 key 并发不被串行化（§3b）；probe/auth/quota/usage 四段 Hook 全有挂点（§3c） | S（mcode）/ M（其余） | 坑：`plugin install` 不认 `--data`，需 `CLOWDER_DATA_PATH` + `CLOWDER_API_URL` 定向，否则落 `~/.clowder-l` |
 | 13 | cat-cafe-skills / stories / review-notes / docs | **K4** | 不依赖上游运行时 | 零 | 原地保留 |
 | 14 | signals（跨 thread 信号） | **K3** ⚠ | 能否脱离 v1 API 独立跑未逐端点查 | ? | 素狸缺口清单 |
 | 15 | Redis 活数据盘点 | **前置** | v1 侧 269 个文件触 Redis | M | 哪些 key 是活数据决定 #2 的真实规模 |
@@ -122,11 +122,16 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 
 **共同**
 
-- 三条核心链 spike：① effort 档位（mcode+智谱 e2e）② `peer send` 跨话题路由 ③ `companion loop` 替代挂起——结果回填 §2 的 ⚠ 项
+- 三条核心链 spike **已完成（2026-12-24，素狸）**，结果已回填 §2 #3/#4/#6/#7/#12。实录与副作用：
+  - 环境：上游预编译 v2.1.0（`0956352`）跑在 `127.0.0.1:39731` + 临时数据目录；`DO_NOT_TRACK=1`、预置 `friends.json`（`lanEnabled:false` / `acceptRequests:false`）→ 无中继、无统计、无 18991 局域网口（lsof 核验）；真实 HOME 零写入（`~/.clowder-l` 启动前后均不存在）。
+  - 外联：启动时仍经系统代理拉 GitHub 插件发现（`discover-cache.json`，主机 github.com / raw.githubusercontent.com），匿名、无用户数据。
+  - 观测手段：在 v2 与 mcode 之间放透明 stdio 追踪器（只录不改），协议流留在 `/tmp/clowder-v2-spike/trace/acp.log`。
+  - 成本与副作用：3 回合 M4 极短对话（每回合约 2.4 万输入 token，主要是 v2 的成员系统提示词）；mcode 自身在 `~/.minimax/v2` 写了 observability 日志与一份 workspace 捕获（与家里任何 mcode 猫回合同类，未清理）。首次 `plugin install` 因不认 `--data` 误落 `~/.clowder-l`，已删并核验不存在。
+  - 未测：`handoff` 公屏派单、`companion loop` 到期唤醒、`scheduler`、取消后续用、zcode/qoder harness、两猫真并行。
 
 ## 4. 阶段路线（慢慢推进）
 
-- **Phase 0（本轮起，1-2 天猫力）**：双侧清单 + 三链 spike → §2 的 ⚠ 全部转为实证结论。spike 环境：本机无 Go，用上游预编译 `clowder_v2.1.0_darwin_arm64.tar.gz`（校验 checksums）
+- **Phase 0（已完成 2026-12-24）**：双侧清单 + 三链 spike 完成，§2 的 ⚠ 已转为实证（仅 #14 signals 仍待查）。spike 环境与副作用记录见 §3「共同」
 - **Phase 1**：按分类出里程碑草案（K1 先收编、K2 排序、K3 逐项立项/放弃），交铲屎官过优先级
 - **Phase 2+**：按里程碑逐步落地；每步独立可回退；v1 fork 不动
 - **节奏约束**：不设 deadline；每完成一类回填本文档；v2 自己还在快速迭代（49 版/8 天），里程碑允许随上游漂移修订
@@ -134,6 +139,7 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 ## 5. 已声明的不确定
 
 - 家里 Redis 对铲屎官的真实维护痛感：仓库里量不出来，从铁律 #1 反推
-- v2 多猫同 key 并发：桌面核查不被串行化（锁仅准备阶段，provider-key 路径无锁）；e2e 未验
+- v2 多猫同 key 并发：桌面核查不被串行化（锁仅准备阶段，provider-key 路径无锁）；spike 中两只 mcode 成员先后跑通，真正并行未验
+- v2 档位丢失缺陷的修复是否被上游接受、以何形式进 main，未接触上游
 - 记忆历史迁移：v2 迁移器现状不支持，方案空白
 - 本文档工作量估为 **S/M/L/XL 相对量级**，非人日；Phase 0 实证后才可换算
