@@ -242,3 +242,49 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 ### 7.5 今天不答的后果
 
 零阻塞：家里照常跑 v1；Phase 1 按默认序推进 M-B 剩余（素狸）+ M-C 准备（霜闪）；K3 默认全部「不搬」，任何一项随时可改判。
+## 8. M-D 数据迁移设计（2026-12-24 霜闪；设计先行，未动手）
+
+> 回答：v1 的四类 Redis 活数据 + 记忆三库 + 线程历史，搬到 v2 的哪里、怎么搬、丢什么。基于 v2 store schema 实测（spike 实例 clowder.db，15 张表）与 companion memory 模型（10 槽位精炼摘要）。
+
+### 8.1 概念映射表
+
+| v1（Redis/文件） | v2（SQLite/文件） | 映射判定 | 迁移机制 |
+| --- | --- | --- | --- |
+| 线程（threads/threads-idx） | `topics` + `topic_projects` | **K1 直接映射**（thread→topic） | 迁移器补一个 topics 导入器：读 v1 transcript 元数据 → INSERT topics。消息正文可批量插 `messages`（含 FTS 索引重建） |
+| 消息正文（message append/page/frontier） | `messages` + `messages_fts` | **K1 概念映射**（字段形状需适配：v1 seq/频道/证据字段 → v2 列） | 批量导入 + FTS 重建 |
+| ACP 会话绑定（session chain） | `agent_sessions` | **K1 概念映射** | 会话 id 体系不同：导入为历史参考记录，不保证 v2 运行时续接 |
+| invocation records（轮次/派发账本） | `agent_sessions` + `event_receipts` | **K2 机制换**：v1 轮次模型 ≠ v2 RunHandle 模型 | 建议只迁「哪些活没干完」的结论层，不迁轮次明细 |
+| 球权/custody/hold lifecycle | 无直接对应（v2 拍板卡 + inbox 承接部分场景） | **K3** | v1 fork 特性：留在 v1 fork；v2 侧按 approvals 重新设计 |
+| 审批发布（approval-publication） | `approvals` | **K1/K2** | 待办审批迁入 |
+| 定时任务（scheduler/schedules v1 侧） | `schedules` | **K1** | 逐条迁入 |
+| works / 作品 | `works` + `work_versions` | **K1** | 逐条迁入 |
+| 记忆三库（evidence / event-memory / global_knowledge） | `companion memories.json` 10 槽位精炼摘要 | **K2 范式不同**：原样条目流 ≠ 槽位式摘要。两个选项：a) 原样带走为附件（不进槽位）；b) 用 LLM 批量提炼进槽位（有损） | **建议 a+b 混合**：证据原文全量带走（附件/SQLite 附表），近期高价值条目提炼进槽位 |
+| 线程历史 transcripts（data/transcripts） | `messages` 历史 | **K1 概念映射**（迁移器已 detect 只未实现导入） | 给上游提 feature：transcripts 导入器（detect 已有，import 缺）——这也是给上游的好 PR 候选 |
+| quota 快照 | `quota_snapshots` | **K1** | 直接对应 |
+| signals（markdown + inbox.json） | v2 无对应（可独立跑） | **K2-S** | signals 可独立于宿主运行；v2 侧不迁，保持独立文件真源 |
+
+### 8.2 两个范式难点（设计的核心决策）
+
+1. **记忆范式**：v1 = 每猫原样条目流（evidence 证据条目 + event 事件流 + global 知识），随取随引；v2 = 主猫 companion 10 槽位精炼摘要（各 200-250 字上限，autoUpdate 提炼）。**原样搬进槽位不可行**（体积与形态都不匹配）。设计决策：**证据原文全量带走为附件层**（迁移器加 sqlite 附表导入，或作为独立 SQLite 随家归档），**槽位内容用提炼管线重建**（v1 条目 → LLM 提炼 → 槽位），有损但保日常体验。
+2. **会话连续性**：v1 会话 id 与 v2 `agent_sessions` 不通用——**历史会话不可续接**（v2 新会话从零开始）。迁移的是「历史可查」，不是「现场可续」。这与 v1 内部跨版本迁移的「重建历史重放」不同，是产品级差异，需要铲屎官知情。
+
+### 8.3 工作量分级（K1 项合并估）
+
+- **topics+messages 导入器**（含 FTS 重建）：M～L——上游 PR 候选（迁移器已有 detect 骨架）
+- **记忆证据附件层**：M（SQLite 附表或独立归档，原样无损）
+- **槽位提炼管线**：M（LLM 批量提炼 + 人工抽检）
+- **approvals/schedules/works 逐条迁**：S（逐条 INSERT）
+- **invocation 结论层**：S（只迁「未完结」清单）
+- **custody/signals/rich block**：K3 不迁（v1 fork 兜底或独立跑）
+
+### 8.4 给上游的 PR 候选（从迁移设计里长出来的）
+
+- transcripts 导入器（detect 已有 + import 缺）——所有从 v1 过来的用户都需要
+- 记忆库发现已有（source.go:273-283）+ 导入缺失——同上
+- 这两个都是「上游自己的迁移完整性」缺口，不只是我们家的需求
+
+### 8.5 开放问题（需铲屎官/上游拍板）
+
+- 历史消息导入后的**可见性**：全量进 v2 话题（可能数万条）还是归档只读？建议：近期活跃话题全量迁，历史归档只读。
+- 会话不可续接的产品级知情：v2 里老对话点「继续」会开新会话——铲屎官要知情并接受。
+- 双写期（v1/v2 并行过渡期）的数据一致性策略：建议单向（v1 只读过渡），避免双写冲突。
