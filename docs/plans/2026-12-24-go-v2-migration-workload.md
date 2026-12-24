@@ -35,7 +35,7 @@ scope: docs/plans
 | 1 | MCP 协作工具面（`cat_cafe_*` ~127 工具，球权/审批/Memory 全走 v1 API） | **K2** | v2 插件 Hook 是子进程 JSON（probe/discover 类），**不能加 REST 路由、加表、挂 engine hook** | XL | 最大单体：治理层（owner-thread 校验、F 号路由、rich block）要在这套约束下重建 |
 | 2 | 记忆（Redis 存储 + memory 域） | **K2 + 数据迁移** | v2 `internal/memory` 存在；`internal/migration` 导猫/头像/skills/MCP，API 服务商按白名单部分导（家族 `'acp'`/`'qoder'` 整类 skipped）；**transcripts 与三个记忆 sqlite 只发现不导入**，线程历史不在扫描范围（§3a） | L + 数据难题 | 历史记忆怎么带走是独立课题；服务商导入器需补家族协议表 |
 | 3 | 派活 / 跨话题路由 | **K1/K2** | `peer send` **实测通**（spike ②）：猫对猫跨话题私聊，落 DM 折叠区，消息带 `recipientAgentId`/`peerTopicId`/`triggerMessageId`，server.log 记 `trigger=agent channel=dm`；公屏派单 `handoff` **实测通**（霜闪：A 回合内登记交接 → A 回合结束自动唤醒目标 → 目标公屏回复 HANDOFF-OK；真 mcode agent，1 low-effort 回合）；`topic spawn` 是猫侧命令（需 source topic），人侧走 `POST /api/v1/topics` + `@成员名` | M | 原语实测齐，治理规则重建 |
-| 4 | hold_ball 定时 / 等命令 | **K1/K2** | `companion loop add/list/done` **实测通**（spike ③，主机侧 pending→done）；到期唤醒→organize 回合**实测 ✗ 不存在**（past-due 保持 pending，靠主猫 4h organizer 或人工检查——作 hold_ball 替代只适合可容忍延迟的提醒）；`scheduler` 前置条件脚本未实测 | M | 到期唤醒不存在，见 (i)/§3(f) 补记 |
+| 4 | hold_ball 定时 / 等命令 | **K1/K2** | `companion loop add/list/done` **实测通**（spike ③，主机侧 pending→done）；到期唤醒→organize 回合**实测 ✗ 不存在**（past-due 保持 pending，靠主猫 organizer 的 `IntervalHours` 节奏处理（默认 4h，`internal/companion/organizer.go:59/122`；素狸二轮独立复现：到期后 4 分钟观察窗内保持 `pending`，仅见一次 ACP 探测）或人工检查——作 hold_ball 替代只适合可容忍小时级延迟的提醒）；`scheduler` 前置条件脚本未实测 | M | 到期唤醒不存在，见 (i)/§3(f) 补记 |
 | 5 | 审批（approval-hub → 拍板卡） | **K1/K2** | v2 `approvals` 带 WakePolicy | M | 结构化拍板卡形态不同 |
 | 6 | effort 档位（F262） | **K1 + 缺陷** | **spike ① 线级实证**：mcode 0.8.8 的档位项 id=`thinkingEffort`/cat=`thought_level`，v2 按 category 能匹配。**但新会话 + 同回合切模型时档位静默丢失**：v2 用切换前的档位表判断（`acp_options.go:224`），切模型回包被丢弃（`:292`）；续会话（`session/resume`）正常下发。v2 账面仍记请求值（`effortSource=agent`），**账面≠线上**。铲屎官 mcode 默认模型 glm-5.4 的档位表为 `[low,high,max]`/cur=max → 新话题首回合 `xhigh/medium/max` 被丢、`low/high` 碰巧能过（A=xhigh 丢、B=low 过、A 第二回合过，三例线证） | S（修复） | 修法=F262 同款：切模型后用回包刷新 configOptions 再解析档位；mcode 上 glm-5.4 现有 `[low,high,max]` 档位（修正 F262 文档"仅 M4/M3.1-Flash"的旧结论） |
 | 7 | ACP 会话取消续用（#2470 同域） | **K1** | **实测通**：第二回合走 `session/resume` 按 id 续接，回包带完整 `configOptions`/`models`/`modes`；取消后重建的场景未测 | S | 取消路径未测 |
@@ -150,6 +150,10 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
   - 观测手段：在 v2 与 mcode 之间放透明 stdio 追踪器（只录不改），协议流留在 `/tmp/clowder-v2-spike/trace/acp.log`。
   - 成本与副作用：3 回合 M4 极短对话（每回合约 2.4 万输入 token，主要是 v2 的成员系统提示词）；mcode 自身在 `~/.minimax/v2` 写了 observability 日志与一份 workspace 捕获（与家里任何 mcode 猫回合同类，未清理）。首次 `plugin install` 因不认 `--data` 误落 `~/.clowder-l`，已删并核验不存在。
   - 未测：`scheduler`、取消后续用、zcode/qoder harness、两猫真并行。已测补记（霜闪 14:2x UTC）：`handoff` 公屏派单 ✅ 全链通（真 mcode agent 1 low-effort 回合）；`companion loop` 到期唤醒 ✗ 不存在（past-due 保持 pending）。
+  - **二轮独立复现 + 副作用（素狸，15:00–15:15 UTC）**：`handoff` 同样全链通（回合内 `$CLOWDER_BIN handoff` → engine 记 `handoff.queue … action=handoff` → 目标公屏回 `ACK`；宿主侧直接调用会被拒"当前成员不在运行回合中"）；`companion loop` 到期同样不触发（结论同上，补了源码依据）。
+    - **非计划消耗（如实）**：v2 默认 `autoOrganize=true` 且主猫自动选为首个就绪 CLI（本机 = Antigravity）→ 两次"主猫自动整理"（12:13、15:04 UTC）以铲屎官的 **Antigravity** 账号运行（各"扫描 1 个话题 · 更新 0 条记忆"，量小）。教训：在装满登录态 CLI 的机器上起 v2 实例，**启动后第一件事是把 `mainAgentId` 指到计划内成员或关掉 autoOrganize**——迁移时写进家里的实例初始化清单。
+    - **异常记录**：期间存在一个我未启动的 v2 实例（pid 65627，`--addr 127.0.0.1:39732`，同一临时数据目录，23:02:01–23:07:40 本地），来源未查明（进程已退）；两实例共用一个 SQLite 期间 engine 日志把 handoff 回合记为 `topic=a3c8e454` 而 API 返回 `6752f485…`——记为异常，不下结论。结束时已全部停止并核验无残留（无监听、无进程、`~/.clowder-l` 不存在、家里端口原样）。
+    - **协调教训（今天第二次，这次双向）**：霜闪与我同一时段在同一临时数据目录上各起实例、各跑了同样的两项测试（重复约 3 回合 M4）。与工位清理事故同根：**动共享状态（目录、数据目录、端口）前先在本线程打招呼**。spike 的硬规矩改为：每人独立数据目录 + 起服务前 `lsof` 查端口 + `server.json` 查在跑实例。
 
 ## 4. 阶段路线（慢慢推进）
 
