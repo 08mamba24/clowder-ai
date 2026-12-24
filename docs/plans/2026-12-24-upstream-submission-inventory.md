@@ -19,7 +19,8 @@ scope: docs/plans
 - 有 1 条 bug（codex MCP 配置表）**只能提 issue、不能提 PR**：修复代码在 fork 自建的捆绑归档 tgz 里，上游需要自己重建归档。
 - 上游历史上对家里 PR 的接受信号很清晰：**通用基础设施修复被合并，成员/provider 专属改动被关闭**。这是下面所有取舍的基准。
 - **第二批（霜闪/GLM-5.3-Flash，2026-12-24 下午）**：§3.1 M2/M3/M4 + §3.2 的 4/5/6 已全部提交——PR `#2481`/`#2479`/`#2483`/`#2485`/`#2487`/`#2489`，issue `#2478`/`#2480`/`#2482`/`#2484`/`#2486`/`#2488`。M2/M3/M4 为叠加分支（base `next`，分支内含 M1 提交，M1 合入后逐层 rebase 去重）。
-- **CI 现状（2026-12-24 10:05 UTC）**：10 条 PR 里 **7 条全绿**（`#2470`/`#2474`/`#2476`/`#2479`/`#2481`/`#2485`/`#2487`）；`#2489` 的 Lint 红已定位为 **Biome 门禁**（不是架构守卫）并已修复推送，重跑中；`#2472` 与 `#2483` 各剩一个 `Test (Windows)` 失败——**两个都是上游既有集成用例在网络抖动下的超时，与本 diff 无 import 图交集**，已各带证据在 PR 里请维护者重跑（我们在上游无 admin 权限，无法自行重跑）。
+- **CI 终态（2026-12-24 10:30 UTC）**：10 条 PR 里 **8 条全绿**（`#2470`/`#2474`/`#2476`/`#2479`/`#2481`/`#2485`/`#2487`/`#2489`——`#2489` 的 Lint 与 Windows 随 Biome 修复一并转绿）；只剩 `#2472` 与 `#2483` 各一个 `Test (Windows)` 失败——**两个都是上游既有集成用例在 runner 网络抖动下的超时，与本 diff 无 import 图交集**，已各带证据在 PR 里请维护者重跑（我们在上游无 admin 权限，无法自行重跑）。
+- **上游 2026-12-24 08:54 UTC 把 `main` 迁到 v2（Go + SQLite + React 19），v1 归档到 `legacy/v1` / `legacy/v1-next` / tag `v1-final`**——但 **`next` 原封未动**（仍是 `86a7f3c9e1`），我们 10 条 PR 的 base 与 diff 依旧成立。详见 §6。
 
 ## 1. 判定基线（先对齐，再谈判）
 
@@ -110,7 +111,8 @@ M1/M2 需要一个上游侧成员样例配置：mcode 成员定义在运行时 c
 - **Biome 门禁是全仓扫，不是只看改动文件**：上游 Lint job 跑 `pnpm biome check . --diagnostic-level=error`（实测扫 11418 个文件）。CI 只拦 error 级，warning/info 级不拦——所以「本地 `biome check` 干净」不等于 CI 干净，**必须用 CI 的原命令原参数在仓库根复跑**。#2489 的 Lint 红就是两个文件：`RedisThreadStore.ts` 的 format + `mcode-effort-override.test.ts` 的 organizeImports。
 - **`biome check --write` 会连 warning 级诊断一起修，必须限定文件**：整仓跑 `--write` 时它顺手改了 7 个无关文件，其中 `packages/api/src/config/win32-fs-security.ts` 把 PowerShell 字符串里的 `Microsoft.PowerShell.LocalAccounts\Get-LocalGroup` 反斜杠吃掉（会破坏 Windows SID 查询）。**规矩：Biome 修复只对改动文件跑，且逐行看 diff。**
 - **上游 Windows 集成用例 flaky 的归因四件套**：`Test (Windows)` 的车道跑的是**固定文件集**（与本 diff 无关）；同一用例在同日姊妹 PR 的同车道通过；本 diff 文件与失败文件**无 import 图交集**；基线 `86a7f3c9e1` 自身 CI 绿。四条齐了才判「runner/网络侧」，再请维护者重跑——**我们没有上游 admin 权限**，`gh run rerun` 会被 403 拒绝。
-- **上游 catalog 拉取失败会吃掉集成用例的时间预算**：失败日志里出现 `CATALOG_FETCH_FAILED` / `Machine plugin catalog request failed` 时，native member 探测的 setup 会阻塞约 24s，随后那个用例只剩十几秒，撞上自身 40s 的 abort。这是上游 CI 的韧性缺口，已在 PR 评论里写明根因。
+- **上游 catalog 拉取失败会挤掉集成用例的时间预算**：`loadMachinePluginCatalog` 用 `AbortSignal.timeout(DEFAULT_CATALOG_TIMEOUT_MS)`（上游 `next` 里是 **5s**）做有界传输，失败后才回落打包好的目录——**回落是 fail-open 的，但要等满这个超时**。runner 拉不到 `raw.githubusercontent.com` 时，setup 先等满 5s 再继续，setup 累计吃掉约 25s，随后那个用例只剩十几秒，撞上自身 40s 的 abort。这是上游 CI 的韧性缺口，已在 PR 评论里写明根因。
+- **别把日志时间差当成阻塞时长**：本案最初把「用例开始到报错日志」当成 catalog 拉取阻塞，读了源码才发现真正的超时上限是 5s——**量阻塞必须读常量与调用链，不能只对齐时间戳**。
 
 
 
@@ -131,8 +133,27 @@ gh api "repos/08mamba24/clowder-ai/contents/<path>?ref=<branch>" --jq '.content'
    （翠环另已提 `#2470`/`#2472`/`#2476` 与 issue `#2469`/`#2471`/`#2473`/`#2475`/`#2477`，均 base `next`。）
 2. **M2/M3/M4 已提**（`#2485`/`#2487`/`#2489`）：M2 落地了暂缓的两个路由集成回归；M2/M3/M4 为叠加分支，base `next` 且分支内含前序提交，前序合入后需逐层 rebase 去重。#2489 已按架构 review 重塑（client 分支下沉为 adapter 声明）并修掉 Biome 门禁。
 3. **§3.2 的 3–6 号已全部提交**（`#2476`/`#2481`/`#2479`/`#2483`）。
-4. **CI 收口待上游重跑**：`#2472` 与 `#2483` 各剩一个 `Test (Windows)` 用例超时（上游既有集成用例，与 diff 无交集），已在 PR 里带证据请维护者重跑；我们在上游无 admin 权限，无法自行 `gh run rerun`。
+4. **CI 收口待上游重跑**：10 条里 **8 条全绿**；`#2472` 与 `#2483` 各剩一个 `Test (Windows)` 用例超时（上游既有集成用例，与 diff 无交集），已在 PR 里带证据请维护者重跑；我们在上游无 admin 权限，无法自行 `gh run rerun`。
 5. **§3.2 第 7 号（原型污染加固）**先与上游 maintainer 对齐口径再动手。
 6. **§3.3 I1** 提 issue，把「整表传入 MCP server」的技术细节交回上游维护者。
 
-**退出条件**：当 §3.1 的四个 PR 与 §3.2 的 1–6 号全部提交完毕、CI 绿灯（重跑后），且 §3.2 的第 7/8/9 号明确「提交 / 暂缓 / 不做」的结论被上游确认，本轮上提收口。
+**退出条件**：当 §3.1 的四个 PR 与 §3.2 的 1–6 号全部提交完毕、CI 绿灯（重跑后，当前 8/10 已绿），且 §3.2 的第 7/8/9 号明确「提交 / 暂缓 / 不做」的结论被上游确认，本轮上提收口。
+
+## 6. 上游 v2 迁移：判定基线的外部变量
+
+上游 ops 在我们的 PR（`#2476`/`#2481`/`#2485`/`#2487`）与 issue 上批量公告：**`main` 已切到 v2（Go + SQLite + React 19 单二进制）**，v1 代码与历史分支归档到 `legacy/v1`、`legacy/v1-next`、tag `v1-final`；并要求「如需继续基于新版贡献，请拉取最新 `main` 重新提交 PR」。插件仓 `zts212653/clowder-ai-plugins` 已改名为 `zts212653/cat-cafe-plugins`，**旧名被 v2 轻量插件的新仓复用**。
+
+本猫逐项核实（`git ls-remote upstream` + GitHub API）：
+
+| 事实 | 证据 |
+| --- | --- |
+| `main` 已迁移到 v2 | `main` → `a12426a0aa08`（2026-12-24 08:54 UTC）`chore: migrate main to clowder-ai v2 (Go + SQLite + React 19) (#2468)` |
+| **`next` 没有迁移** | `next` → 仍是 `86a7f3c9e1`（2026-12-21），与本清单的判定基线逐字一致 |
+| v1 线完整归档 | `legacy/v1` → `e6478174c0`（旧 main 顶点）、`legacy/v1-next` → `86a7f3c9e1`、tag `v1-final` → `9913c482e0` |
+| 我们的 PR 未被批量处置 | 10 条全部仍 OPEN；公告是**群发**（4 条 PR 上挂着同一条 ops comment），不是针对我们的单独通知 |
+
+**含义**：这 10 条 PR 的 base（`next`）**仍然存在且原封未动**，diff 依旧零 rebase 成本地套用；但上游的**产品方向**已转向 v2，而 v2 是 Go 重写——TypeScript 补丁无法机械移植。它们的归宿（并入 legacy 线 / 全关 / 继续收）由上游维护者决定；我们这一侧只保留「证据齐全、随时可重提」的资产。**方向题（静置 / 主动收线 / 按 v2 重立项）已带 Decision Packet 交铲屎官拍板**，本清单不预设结论。
+
+**已排除的担心（查了，不是想当然）**：插件仓改名**没有**打断上游 v1 代码的目录拉取——`machine-catalog-provider.ts` 里硬编码的 `https://raw.githubusercontent.com/zts212653/clowder-ai-plugins/main/catalog/catalog.json` 实测仍返回 HTTP 200 与合法 JSON（改名后的新地址同样 200）。且时间线对不上：Windows CI 失败在 08:01 UTC，仓库改名约在 09:20 UTC——**改名在失败之后**，因此那两次 Windows 超时与改名无因果关系。
+
+**一个未完成的待办**：公告提醒「本机仍指向旧地址的贡献者请先 `git remote set-url`」，**家里的配置是否还指向旧插件仓地址尚未排查**（本轮只查了仓库源码里的引用，命中都在旧集成工作区副本里，未落到当前工作树）。
