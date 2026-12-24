@@ -154,6 +154,17 @@ gh api "repos/08mamba24/clowder-ai/contents/<path>?ref=<branch>" --jq '.content'
 
 **含义**：这 10 条 PR 的 base（`next`）**仍然存在且原封未动**，diff 依旧零 rebase 成本地套用；但上游的**产品方向**已转向 v2，而 v2 是 Go 重写——TypeScript 补丁无法机械移植。它们的归宿（并入 legacy 线 / 全关 / 继续收）由上游维护者决定；我们这一侧只保留「证据齐全、随时可重提」的资产。**方向题（静置 / 主动收线 / 按 v2 重立项）已带 Decision Packet 交铲屎官拍板**，本清单不预设结论。
 
+**公告全文里那条我们之前没读到的政策**（总公告 issue #2491，whutzefengxie-ops，09:17 UTC，逐字核实）：
+
+- 「存量 open Issue 仅打标 `legacy-v1`，**不批量硬关**」
+- 「**存量 open PR 不会合入旧 v1 线**；如仍想贡献，请基于最新 `main` 重新提交 PR」
+
+现场核实：我们的 **11 个 issue 已全部被打上 `legacy-v1`**；10 个 PR 仍是 OPEN、**一个标签都没有**（与「不合入」一致）。另外 `next` 分支最后一次 CI 是 **2026-12-21**（`86a7f3c9e1`），迁移后没有新 run——v1 线已冻结（但我们 PR 触发的 CI 今天仍能完整跑完）。
+
+**由此修正方向题的前提**：v1 线的「处置姿态」不是待明朗，而是**已经明说不合入**。真实选项不再是「等它被合」，而是「留作公开记录 / 主动收口 / 按 v2 重立项」；该题已带 Decision Packet 交铲屎官拍板，本清单不预设结论。
+
+**目录拉取的看护项（当前安全，但有漂移风险）**：v1 代码硬编码的 `https://raw.githubusercontent.com/zts212653/clowder-ai-plugins/main/catalog/catalog.json` 指向的那个旧名仓，现在承载的是 v2 轻量插件。实测**两个仓的目录当前完全一致**（各 30 个 pluginId，差集为空，schemaVersion 都是 1），所以家里的 v1 运行时今天不受影响；但旧名仓一旦换成真正的 v2 轻量目录，家里的插件安装就会拉到不兼容的归档。触发条件已记在此，暂不改代码（改动收益低于在主工作树上动手的代价）。
+
 **已排除的担心（查了，不是想当然）**：插件仓改名**没有**打断上游 v1 代码的目录拉取——`machine-catalog-provider.ts` 里硬编码的 `https://raw.githubusercontent.com/zts212653/clowder-ai-plugins/main/catalog/catalog.json` 实测仍返回 HTTP 200 与合法 JSON（改名后的新地址同样 200）。且时间线对不上：Windows CI 失败在 08:01 UTC，仓库改名约在 09:20 UTC——**改名在失败之后**，因此那两次 Windows 超时与改名无因果关系。
 
 **已处理的一项隐患**：公告提醒「本机仍指向旧地址的贡献者请先 `git remote set-url`」。本机确实有一处：`/Users/yuhan/cat-cafe/cat-cafe-plugins-upstream-20261021/`（及其两个共享 worktree）的 `origin` 指向旧的 `zts212653/clowder-ai-plugins.git`——而那个旧地址**已被 v2 轻量插件的新仓复用**（实测旧址只剩 `main`+`dist` 两个分支，改名后的 `cat-cafe-plugins` 有 191 个分支）。已按公告执行 `git remote set-url origin https://github.com/zts212653/cat-cafe-plugins.git`，改后 `origin` 恢复 191 个分支；**工作树与未提交改动（另一只猫在做的 personal-chrome-companion）零影响**。全盘扫描确认再无第二处指向旧地址；我们自己的 fork `08mamba24/clowder-ai-plugins` 未受改名影响，保持原样。
