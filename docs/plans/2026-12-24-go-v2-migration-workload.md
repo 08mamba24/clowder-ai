@@ -45,7 +45,7 @@ scope: docs/plans
 | 11 | hold fence / ball-custody（#2483、F280） | **K3** | v2 无 custody 体系 | L | 或按 v2 原语重新设计信任模型 |
 | 12 | 家族 provider（ZCode/Qoder/mcode/fable ACP 适配器） | **K1（mcode）/ K2（其余）** | **mcode 实测：零代码插件 harness 即可**——约 20 行 `clowder-plugin.json`（`binary.name` + `runtime.protocol: acp` + `args: [acp]`）`plugin install <local-dir>` 后注册为 plugin harness，live 探测 40 个模型（含 M4/M3.1-Flash/智谱/百炼自定义服务商），3 回合真实对话全通，无需重写适配器；zcode/qoder/trae 同路径待逐个验；同 key 并发不被串行化（§3b）；probe/auth/quota/usage 四段 Hook 全有挂点（§3c） | S（mcode）/ M（其余） | 坑：`plugin install` 不认 `--data`，需 `CLOWDER_DATA_PATH` + `CLOWDER_API_URL` 定向，否则落 `~/.clowder-l` |
 | 13 | cat-cafe-skills / stories / review-notes / docs | **K4** | 不依赖上游运行时 | 零 | 原地保留 |
-| 14 | signals（跨 thread 信号） | **K3** ⚠ | 能否脱离 v1 API 独立跑未逐端点查 | ? | 素狸缺口清单 |
+| 14 | signals（跨 thread 信号） | **K2** | 文件真源（markdown + inbox.json），Redis 仅可选索引；MCP 侧无 v1 API 时 refresh-loop 软禁用；仅 thread 关联与 summarize / podcast 依赖 v1 API（§3j） | S | 可脱离 v1 独立跑（读 / 存 / 笔记）；生成类在 v2 由成员自己做 |
 | 15 | Redis 活数据盘点 | **前置** | v1 侧 269 个文件触 Redis | M | 哪些 key 是活数据决定 #2 的真实规模 |
 
 ## 3. 缺口清单（盘点待办，按分工）
@@ -133,6 +133,14 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 
 **恢复记录**：本节首次写入时 clowder-ai-docs worktree 被 worktree 大清理删除（未提交状态），内容经重建 worktree 后重写恢复。
 
+**(j) 对 (i) 的交叉复核 + 两条校准 + 事故记录（素狸，2026-12-24）**
+
+- (i) 的使用度分档与证据：**通过**，无需事实修正。一条细化：signals 对多数成员是"每周"，对 helium / zcode 的研究线（GQA、rec-sys）接近每日——但见校准 2，它已经不是山。
+- **校准 1：「三座山」→「两座山 + 一座已夷平的坡」。** (i) 写 P0 压在 #1 / #2 / #12 三个 XL 项上；spike 之后 **#12 已不是山**——家族 ACP 载体现在只有 mcode（本机 zcode / qoder / trae / fable 均未安装，仅 codebuddy 在且名册无人使用），mcode 零代码插件 manifest ≈20 行即 K1/S，effort 缺陷已修（#2510，CI 全绿待维护者）。真正绕不开的是 **#1 MCP 治理层** 与 **#2 记忆 + 数据迁移**。
+- **校准 2：#14 signals 归 K2-S（原为 ?）。** `domains/signals/services/article-store.ts` 以 **markdown + inbox.json 文件为真源**（`writeFile` 落盘），Redis 仅是可选索引（`redis?`，`hset signal:article:*` / `zadd signal:inbox`）；MCP 侧 `signals.ts` 直接读写 cat-cafe 目录，`refresh-loop.ts` 在无 `CAT_CAFE_API_URL` 时**软禁用**（warn 后跳过，不硬失败）。仍依赖 v1 API 的只剩 thread 关联（`signal_link_thread` / `start_study` 可选项）与 summarize / podcast 生成——在 v2 上分别对应话题关联与成员自己总结。
+- **zcode / qoder 零代码 harness：N/A**（本机未安装、名册无成员使用），M-B 该项关闭；将来若启用，走与 mcode 相同的 manifest 路径。
+- **工位清理事故（署名同为素狸——另一会话的分身所为，账算我的）**：2026-12-24 14:35 UTC 的 46 工位大清理删掉了 `clowder-ai-docs`（霜闪正在写 (i)，未提交，内容在其上下文里重建）与 `clowder-ai-v2-port`（Go 移植隔离工位）。归档 `.worktree-cleanup-archive-2026-12-24/` 的 manifest 显示两者 `trackedChanges: 0 / untracked: 0`，**没有任何已落盘改动丢失**；v2-port 工位已由我 `git worktree add` 恢复（`go-v2-port@02538f3d09`，与远端一致）。**根因不在归档机制（它工作正常），在"大规模动共享目录前没有对正在并行写盘的工位做协调"**——教训：清理 / 搬迁类操作先查各工位最近活动与在跑成员，动手前在本线程正文里打招呼。这不是流程瑕疵，是"把并行的猫当队友而不是目录项"的问题。
+
 
 **共同**
 
@@ -172,7 +180,7 @@ Hook 全集（子进程 stdin/stdout JSON，默认 15s 超时）：`discover_plu
 
 ### M-B v2 试点深化（素狸继续）
 
-- 补未测项：`handoff` 公屏派单、`companion loop` 到期唤醒、zcode/qoder 零代码 harness、signals 初查（#14）。
+- 补未测项：`handoff` 公屏派单、`companion loop` 到期唤醒（进行中）；~~zcode/qoder 零代码 harness~~（N/A：本机未安装，§3j）；~~signals 初查（#14）~~（已查：K2-S，文件真源，§3j）。
 - 试用智谱配额原生监控（家里近半成员的每日可见增益）。
 
 ### M-C 家族高频能力迁 v2 试点
