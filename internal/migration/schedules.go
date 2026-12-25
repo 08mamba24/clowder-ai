@@ -21,21 +21,38 @@ import (
 // one-shot reminder has no faithful v2 cron equivalent, so it is reported in
 // the result (and in the open-items export) instead of being silently
 // dropped or distorted into a recurring job. The reminder message becomes
-// the v2 schedule prompt, the label becomes the name, and the v1 delivery
-// thread is kept as a reuse-mode topic reference: topics imported by
-// ImportTranscripts reuse v1 thread IDs, so a migrated reminder fires into
-// the same conversation. Import is idempotent per def ID.
+// the v2 schedule prompt and the label becomes the name. The v1 delivery
+// thread and target member are validated against the v2 database before
+// being referenced: a missing topic or member is dropped with a warning
+// instead of leaving the schedule pointing at nothing (a dangling reuse
+// topic makes every fire fail hard in v2).
+//
+// An existing v2 schedule is never overwritten: identical defs are skipped,
+// diverging defs are reported as conflicts with the v2 values kept, so a
+// re-run can neither clobber v2-side edits nor force-re-enable a schedule
+// an operator has disabled. Import is idempotent per def ID.
 const v1SchedulesRODSN = "?mode=ro&_pragma=busy_timeout(1000)&_pragma=query_only(ON)"
 
 // SchedulesImportResult reports what one ImportSchedules run did.
 type SchedulesImportResult struct {
-	DefsScanned       int               `json:"defsScanned"`
-	DisabledSkipped   int               `json:"disabledSkipped"`
-	SchedulesImported int               `json:"schedulesImported"`
-	SchedulesUpdated  int               `json:"schedulesUpdated"`
-	SchedulesSkipped  int               `json:"schedulesSkipped"`
-	OneShotReminders  []OneShotReminder `json:"oneShotReminders,omitempty"`
-	Errors            []string          `json:"errors,omitempty"`
+	DefsScanned       int                `json:"defsScanned"`
+	DisabledSkipped   int                `json:"disabledSkipped"`
+	SchedulesImported int                `json:"schedulesImported"`
+	SchedulesSkipped  int                `json:"schedulesSkipped"`
+	Conflicts         []ScheduleConflict `json:"conflicts,omitempty"`
+	OneShotReminders  []OneShotReminder  `json:"oneShotReminders,omitempty"`
+	Warnings          []string           `json:"warnings,omitempty"`
+	Errors            []string           `json:"errors,omitempty"`
+}
+
+// ScheduleConflict is an enabled def whose content differs from an existing
+// v2 schedule with the same ID. The v2 row is kept untouched; the operator
+// resolves the divergence consciously.
+type ScheduleConflict struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name,omitempty"`
+	FieldsDiffer []string `json:"fieldsDiffer"`
+	Note         string   `json:"note"`
 }
 
 // OneShotReminder is a v1 reminder that cannot become a v2 cron schedule;
@@ -78,11 +95,12 @@ type v1DynamicDef struct {
 }
 
 // TriggerPolicy validates and normalizes one recurring v1 trigger before it
-// is written to the v2 store. It returns the timezone to persist ("" lets the
-// store apply its default) or an error that rejects the def. Migration
-// tooling stays dependency-free: the caller injects the policy, e.g. the CLI
-// wires the scheduler cron parser here.
-type TriggerPolicy func(triggerType, cronExpr, timezone string) (string, error)
+// is written to the v2 store. It returns the timezone to persist ("" lets
+// the store apply its default), an optional non-fatal warning (e.g. a
+// fallback timezone) and an error that rejects the def. Migration tooling
+// stays dependency-free: the caller injects the policy, e.g. the CLI wires
+// the scheduler cron parser here.
+type TriggerPolicy func(triggerType, cronExpr, timezone string) (tz string, warning string, err error)
 
 // ImportSchedules copies enabled recurring v1 reminders from the v1 host
 // scheduler database into the v2 schedules table, preserving def IDs.
@@ -159,9 +177,12 @@ func importCronSchedule(ctx context.Context, st *store.Store, def v1DynamicDef, 
 	params v1ReminderParams, display v1ReminderDisplay, triggerPolicy TriggerPolicy, res *SchedulesImportResult) error {
 	tz := strings.TrimSpace(trig.Timezone)
 	if triggerPolicy != nil {
-		normalized, pErr := triggerPolicy(trig.Type, strings.TrimSpace(trig.Expression), tz)
+		normalized, warning, pErr := triggerPolicy(trig.Type, strings.TrimSpace(trig.Expression), tz)
 		if pErr != nil {
 			return pErr
+		}
+		if warning != "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: %s", def.ID, warning))
 		}
 		tz = normalized
 	}
@@ -188,6 +209,29 @@ func importCronSchedule(ctx context.Context, st *store.Store, def v1DynamicDef, 
 		sched.AgentIDs = []string{}
 	}
 
+	// v2 fires a reuse-mode schedule with a dangling topic ID into a hard
+	// error on every run, so a reference that does not exist in this v2
+	// database is dropped with a warning rather than imported.
+	if sched.TopicID != "" {
+		if _, err := st.GetTopic(ctx, sched.TopicID); errors.Is(err, store.ErrNotFound) {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 交付话题 %s 在 v2 库不存在，已丢弃引用（首次触发时 v2 自动创建并绑定话题；先跑 import-transcripts 再导入可保留原话题）", sched.ID, sched.TopicID))
+			sched.TopicID = ""
+		} else if err != nil {
+			return err
+		}
+	}
+	keptAgents := make([]string, 0, len(sched.AgentIDs))
+	for _, agentID := range sched.AgentIDs {
+		if _, err := st.GetAgent(ctx, agentID); errors.Is(err, store.ErrNotFound) {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 成员 %s 在 v2 库不存在，已从日程移除", sched.ID, agentID))
+			continue
+		} else if err != nil {
+			return err
+		}
+		keptAgents = append(keptAgents, agentID)
+	}
+	sched.AgentIDs = keptAgents
+
 	existing, err := st.GetSchedule(ctx, sched.ID)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -198,28 +242,42 @@ func importCronSchedule(ctx context.Context, st *store.Store, def v1DynamicDef, 
 	case err != nil:
 		return err
 	default:
+		// Never overwrite a v2 row: an update path would clobber v2-side edits
+		// and force-re-enable a schedule the operator disabled (same failure
+		// class the upstream review flagged on the transcripts rebuild).
 		if schedulesEqual(existing, sched) {
 			res.SchedulesSkipped++
 			return nil
 		}
-		existing.Name = sched.Name
-		existing.CronExpr = sched.CronExpr
-		existing.Timezone = sched.Timezone
-		existing.Prompt = sched.Prompt
-		existing.AgentIDs = sched.AgentIDs
-		existing.TopicMode = sched.TopicMode
-		existing.TopicID = sched.TopicID
-		existing.Enabled = true
-		if _, err := st.UpdateSchedule(ctx, existing); err != nil {
-			return err
-		}
-		res.SchedulesUpdated++
+		res.Conflicts = append(res.Conflicts, ScheduleConflict{
+			ID:           sched.ID,
+			Name:         existing.Name,
+			FieldsDiffer: scheduleDiffFields(existing, sched),
+			Note:         "v2 现值已保留；如需按 v1 覆盖，请在 v2 侧修改或删除该日程后重跑导入",
+		})
 	}
 	return nil
 }
 
+func scheduleDiffFields(a store.Schedule, b store.Schedule) []string {
+	var out []string
+	add := func(differs bool, name string) {
+		if differs {
+			out = append(out, name)
+		}
+	}
+	add(a.Name != b.Name, "name")
+	add(a.CronExpr != b.CronExpr, "cronExpr")
+	add(a.Timezone != b.Timezone, "timezone")
+	add(a.Prompt != b.Prompt, "prompt")
+	add(a.TopicMode != b.TopicMode, "topicMode")
+	add(a.TopicID != b.TopicID, "topicId")
+	add(a.FreshSession != b.FreshSession, "freshSession")
+	add(a.Enabled != b.Enabled, "enabled")
+	add(strings.Join(a.AgentIDs, ",") != strings.Join(b.AgentIDs, ","), "agentIds")
+	return out
+}
+
 func schedulesEqual(a store.Schedule, b store.Schedule) bool {
-	return a.Name == b.Name && a.CronExpr == b.CronExpr && a.Timezone == b.Timezone &&
-		a.Prompt == b.Prompt && a.TopicMode == b.TopicMode && a.TopicID == b.TopicID &&
-		a.Enabled == b.Enabled && strings.Join(a.AgentIDs, ",") == strings.Join(b.AgentIDs, ",")
+	return len(scheduleDiffFields(a, b)) == 0
 }

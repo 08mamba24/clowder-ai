@@ -294,15 +294,14 @@ func runImportSchedulesCLI(args []string, db string, out io.Writer, usage string
 	defer st.Close()
 	// The scheduler package owns cron/timezone validation; injecting it here
 	// keeps internal/migration free of the scheduler dependency chain.
-	triggerPolicy := func(triggerType, cronExpr, timezone string) (string, error) {
-		_, _ = triggerType, cronExpr // policy shape shared with future trigger kinds
+	triggerPolicy := func(_, cronExpr, timezone string) (string, string, error) {
 		if _, err := scheduler.ParseCron(cronExpr); err != nil {
-			return "", fmt.Errorf("cron %q: %w", cronExpr, err)
+			return "", "", fmt.Errorf("cron %q: %w", cronExpr, err)
 		}
 		if _, _, err := scheduler.ValidateTimezone(timezone); err != nil {
-			return scheduler.DefaultTimezone, nil
+			return scheduler.DefaultTimezone, fmt.Sprintf("时区 %q 无效，回落到 %s", timezone, scheduler.DefaultTimezone), nil
 		}
-		return timezone, nil
+		return timezone, "", nil
 	}
 	res, err := migration.ImportSchedules(context.Background(), st, path, triggerPolicy)
 	if err != nil {

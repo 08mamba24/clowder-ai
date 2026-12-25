@@ -159,6 +159,9 @@ func ExportOpenItems(ctx context.Context, opts OpenItemsOptions) (OpenItemsRepor
 		}
 		report.Tasks = append(report.Tasks, buildOpenTask(data))
 	}
+	if report.Summary.TasksScanned == 0 {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("前缀 %q 下没有找到任何任务键；确认 --prefix 是否为 v1 运行时的键前缀（默认 cat-cafe）", prefix))
+	}
 	sort.Slice(report.Tasks, func(i, j int) bool {
 		if report.Tasks[i].UpdatedAt != report.Tasks[j].UpdatedAt {
 			return report.Tasks[i].UpdatedAt > report.Tasks[j].UpdatedAt

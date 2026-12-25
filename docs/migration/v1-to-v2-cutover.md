@@ -16,14 +16,16 @@ SQLite 以 `mode=ro&query_only=ON` 打开），不会改动 v1 的 Redis 与文�
 
 停掉 v1 服务进程（Redis 保持运行）。此刻起 v1 不再产生新数据；迁移读取的是停机时刻的最终状态。
 
-## 2. 历史会话增量导入（幂等）
+## 2. 历史会话导入（幂等，绝不覆盖 v2 内容）
 
 ```bash
 clowder migrate import-transcripts <v1 数据目录>
 ```
 
-- 一个 v1 thread → 一个 v2 topic（topic ID = 原 thread ID，可追溯）；已导入的 topic 自动跳过。
-- 已在演练中跑过全量（1740 会话 → 120 topics / 13,394 messages，重复执行零副作用），本步只补增量。
+- 一个 v1 thread → 一个 v2 topic，ID 由 v2 生成；v1 归属记在话题 external_key（`v1thread:<threadId>`）可追溯。
+- 已存在（按 external_key 判定）的话题一律跳过：导入器绝不删除或重建 v2 内容，v2 里续聊过的话题不受影响；
+  建议在停写后一次跑全量，避免「先导后聊再补导」的增量场景。
+- 源目录加固：只认标记文件、符号链接不允许逃出根目录；错误文本先脱敏再落库。
 - 输出里的 `sessionErrors` 非空时命令以非零退出——处理完再继续，不要带错切换。
 
 ## 3. 定时任务导入（幂等）
@@ -36,6 +38,10 @@ clowder migrate import-schedules <path>/evidence.sqlite.scheduler.sqlite
   label → 名称，`targetCatId` → 目标成员，`delivery_thread_id` → reuse 模式 topic）。
 - 一次性（`once`）提醒无法用 cron 等价表达，**不会被静默转换**：出现在结果的
   `oneShotReminders` 里，切完后人工决定（建一个到点的 cron 用完即禁，或并入清单承接）。
+- 已存在的 v2 日程**不覆盖**：内容一致跳过，有差异进 `conflicts` 并保留 v2 现值（含人工停用状态），由人决定。
+- 引用的成员/话题在 v2 不存在时丢引用并记 `warnings`——悬空的复用话题在 v2 每次触发都会硬报错；
+  先跑第 2 步再导入可保留原交付话题。
+- 时区非法回落默认时区会进 `warnings`，月度任务请逐条核对。
 - 导入后 v2 调度器首个 tick 会自动算出 `next_run_at`，无需手工触发。
 
 ## 4. 未完结清单导出
@@ -49,6 +55,8 @@ clowder migrate export-open-items \
 ```
 
 产出 `open-items.json`（机器）+ `open-items.md`（人读）：
+
+导出器假定 v1 Redis 为无密码 loopback、0 号库（与 v1 运行时一致）；带密码实例会在 PING 处快速失败，不会读到半份状态。
 
 - 全部非 done 的 v1 任务（含 owner/thread/why/进展/下一步/等待状态/在途执行绑定）；
 - turn 执行未完结（running / response-pending / sleep-continuation-owed）；

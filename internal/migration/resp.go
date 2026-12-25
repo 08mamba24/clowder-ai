@@ -18,6 +18,11 @@ import (
 // a Redis dependency to the pure Go + SQLite tree (ADR 001). It refuses to
 // issue anything outside the read whitelist so migration tooling can never
 // mutate v1 state.
+//
+// It assumes the v1 Redis listens without AUTH on loopback with database 0,
+// as the v1 runtime configures it. AUTH/SELECT are deliberately not
+// implemented: a passworded or non-zero-DB v1 Redis fails fast at PING
+// instead of silently reading partial state.
 const redisDefaultTimeout = 15 * time.Second
 
 var redisReadCommands = map[string]bool{

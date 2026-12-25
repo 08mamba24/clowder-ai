@@ -212,3 +212,17 @@ func TestMigrationExportOpenItemsRequiresRedis(t *testing.T) {
 		t.Fatal("expected error for missing redis address")
 	}
 }
+
+func TestMigrationExportOpenItemsWarnsOnEmptyScan(t *testing.T) {
+	t.Parallel()
+	empty := openItemsFakeRedis(t, map[string]map[string]string{})
+	report, err := ExportOpenItems(context.Background(), OpenItemsOptions{
+		RedisAddr: empty.addr, RedisPrefix: "cat-cafe",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Summary.TasksScanned != 0 || len(report.Warnings) == 0 {
+		t.Fatalf("empty scan must warn about the prefix: %+v", report)
+	}
+}
