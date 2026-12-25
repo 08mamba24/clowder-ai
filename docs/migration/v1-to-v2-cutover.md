@@ -15,11 +15,22 @@ SQLite 以 `mode=ro&query_only=ON` 打开），不会改动 v1 的 Redis 与文�
 - **自动开成员没有「不开」的开关**：v2 生产库首启即按本机已登录 CLI 注册成员——切换日前先定好成员名单（含是否排除某些 CLI），起 v2 前调整本机登录状态即为控制手段。
 - v1 仓的 `guarded-bin/curl` 是 Node 垫片且在 PATH 里：本剧本及切换脚本里的 `curl` 一律写绝对路径 `/usr/bin/curl`，避免垫片管道行为引入噪音。
 
-## 1. 停 v1 写入
+## 1. 准备阶段（停 v1 之前完成，铲屎官在场，会花账号额度）
+
+成员、服务商、MCP、技能不是脚本迁的：这一阶段先把 v2 空库启动（首启自动注册本地 CLI 成员，见第 0 步），
+`clowder migrate start` 会 POST 到**运行中的** v2（不是离线命令），由它建一个「猫猫搬家」话题，让第一只就绪的猫
+清点 v1 的成员/画像/头像/技能/MCP/服务商/旧记忆，**发拍板卡请铲屎官确认范围后再写入**；
+没有就绪成员会 409 `no_ready_agent`。本机只读 detect 的规模：49 只猫、1 个服务商（另 3 个跳过）、
+3 个 MCP（7 个跳过）、56 项技能（20 可选 / 36 跳过），transcriptsDir 指向 `cat-cafe-runtime/data/transcripts`。
+
+流程：起 v2（空库）→ `clowder migrate start` → 铲屎官拍板 → 猫写入 → **停 v2** → 进入第 2 步。
+迁入成员的 ID 由 v2 生成，与 v1 cat ID 无映射（见第 4 步的成员注意事项）。
+
+## 2. 停 v1 写入
 
 停掉 v1 服务进程（Redis 保持运行）。此刻起 v1 不再产生新数据；迁移读取的是停机时刻的最终状态。
 
-## 2. 历史会话导入（幂等，绝不覆盖 v2 内容）
+## 3. 历史会话导入（幂等，绝不覆盖 v2 内容）
 
 ```bash
 clowder migrate import-transcripts <v1 数据目录>
@@ -32,7 +43,7 @@ clowder migrate import-transcripts <v1 数据目录>
 - 本机实际源根目录是 `~/cat-cafe/cat-cafe-runtime/data/transcripts`（不是 `~/.cat-cafe`）；空源目录已会非零退出，仍人工核对输出 `sessions > 0`。
 - 输出里的 `sessionErrors` 非空时命令以非零退出——处理完再继续，不要带错切换。
 
-## 3. 定时任务导入（幂等）
+## 4. 定时任务导入（幂等）
 
 ```bash
 clowder migrate import-schedules <path>/evidence.sqlite.scheduler.sqlite
@@ -44,12 +55,12 @@ clowder migrate import-schedules <path>/evidence.sqlite.scheduler.sqlite
   `oneShotReminders` 里，切完后人工决定（建一个到点的 cron 用完即禁，或并入清单承接）。
 - 已存在的 v2 日程**不覆盖**：内容一致跳过，有差异进 `conflicts` 并保留 v2 现值（含人工停用状态），由人决定。
 - 引用的成员/话题在 v2 不存在时丢引用并记 `warnings`——悬空的复用话题在 v2 每次触发都会硬报错；
-  先跑第 2 步再导入可保留原交付话题。
+  先跑第 3 步再导入可保留原交付话题。
 - 时区非法回落默认时区会进 `warnings`，月度任务请逐条核对。
-- 导入后逐条核对日程的成员：v1 cat ID 在 v2 不存在会被移除（今天真实的月度任务就是空成员），在 v2 补建成员后重跑导入或手工挂载。
+- 导入后逐条核对日程的成员：迁入成员的 ID 由 v2 生成，**v1 cat ID 与 v2 成员 ID 无映射**，引用 v1 cat ID 必然被移除；成员需在 v2 里手工挂载（当前仅 1 条日程，一分钟的事）。「补建成员后重跑导入」无效——重跑时 def 里的 `targetCatId` 仍是 v1 ID，照样丢引用，与已存在行一致而被跳过。
 - 导入后 v2 调度器首个 tick 会自动算出 `next_run_at`，无需手工触发。
 
-## 4. 记忆库归档（Wave 2，停写后）
+## 5. 记忆库归档（Wave 2，停写后）
 
 ```bash
 python3 ~/cat-cafe/clowder-ai-docs/scripts/v1-to-v2/archive-memory.py --out ~/cat-cafe/migration-archive-$(date +%Y%m%d)/
@@ -58,7 +69,7 @@ python3 ~/cat-cafe/clowder-ai-docs/scripts/v1-to-v2/archive-memory.py --out ~/ca
 - 只读三库 → 副本上排除混入的调度/实验表 → VACUUM → 逐表行数对账 + integrity + FTS 校验，输出 manifest。
 - **脚本输出 `RESULT: PASS` 才继续**；manifest.md 随归档留档。v1 还在写时归档会过期，必须在停写之后、起 v2 之前执行。
 
-## 5. 未完结清单导出
+## 6. 未完结清单导出
 
 ```bash
 clowder migrate export-open-items \
@@ -79,7 +90,7 @@ clowder migrate export-open-items \
 v2 没有任务系统：这些活**不迁明细**，由人和猫对照清单在 v2 侧显式承接
 （重建为话题、日程或拍板卡），确保切换零静默丢失。
 
-## 6. 启动 v2 并抽查
+## 7. 启动 v2 并抽查
 
 启动 v2 实例后逐项抽查（**首启即注册成员，名单已在第 0 步定好**）：
 
@@ -89,15 +100,15 @@ v2 没有任务系统：这些活**不迁明细**，由人和猫对照清单在 
 - 一次性提醒（`oneShotReminders`）逐条处置，不遗留。
 - 成员自动注册与 peer 链路已在第 0 步预验；切换日补一轮 Antigravity 真机 turn 抽查。
 
-## 7. 观察期与回滚
+## 8. 观察期与回滚
 
 - 观察期建议 1–2 天：期间 v1 Redis / dump.rdb / 会话目录**原样保留**，不清理、不 flush。
 - 回滚 = 停 v2 → 用原 v1 二进制原地重启；v1 数据自停写时刻起完整未动。
 - 观察期结束且清单承接完毕后，v1 侧转为只读归档（fork + dump.rdb），迁移即完成。
 
-## 8. 已知行为差异（设计如此，不是缺陷）
+## 9. 已知行为差异（设计如此，不是缺陷）
 
 1. 历史会话只读：v2 里老对话可查不可续接，点继续会开新话题。
 2. 球权/custody 机制 v2 无对应物：由拍板卡 + 审批面 + 清单承接；细节回查走 v1 只读兜底。
 3. `ask_user` 在 v2 走拍板卡/审批面，不再直达终端。
-4. 记忆三库以第 4 步归档附件保留，不导入 v2（v2 无对应落点）；智谱等 Provider 额度卡片需 `ZHIPU_API_KEY` 环境注入。
+4. 记忆三库以第 5 步归档附件保留，不导入 v2（v2 无对应落点）；智谱等 Provider 额度卡片需 `ZHIPU_API_KEY` 环境注入。
