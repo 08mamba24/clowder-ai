@@ -110,6 +110,98 @@ describe('TranscriptReader', () => {
       assert.equal(result.events.length, 0);
       assert.equal(result.total, 0);
     });
+
+    test('paginates accurately across sparse index buckets with UTF-8 content', async () => {
+      const { TranscriptWriter, TranscriptReader } = await loadModules();
+      const writer = new TranscriptWriter({ dataDir: tmpDir });
+      const reader = new TranscriptReader({ dataDir: tmpDir });
+      const session = { ...SESSION_INFO, sessionId: 'sess-indexed' };
+      const totalEvents = 260;
+
+      for (let i = 0; i < totalEvents; i++) {
+        writer.appendEvent(session, { type: 'text', content: `事件-${i}-🐱-${'内容'.repeat(4)}` });
+      }
+      await writer.flush(session, { createdAt: 1000, sealedAt: 2000 });
+
+      const collected = [];
+      let cursor;
+      do {
+        const page = await reader.readEvents(session.sessionId, session.threadId, session.catId, cursor, 37);
+        assert.equal(page.total, totalEvents);
+        collected.push(...page.events.map((e) => e.eventNo));
+        cursor = page.nextCursor;
+      } while (cursor);
+
+      assert.deepEqual(
+        collected,
+        Array.from({ length: totalEvents }, (_, i) => i),
+      );
+      const beyond = await reader.readEvents(
+        session.sessionId,
+        session.threadId,
+        session.catId,
+        { eventNo: totalEvents },
+        10,
+      );
+      assert.deepEqual(beyond, { events: [], total: totalEvents });
+    });
+
+    test('falls back to byte 0 when index.offsets is stale or past EOF', async () => {
+      const { TranscriptWriter, TranscriptReader } = await loadModules();
+      const writer = new TranscriptWriter({ dataDir: tmpDir });
+      const reader = new TranscriptReader({ dataDir: tmpDir });
+      const session = { ...SESSION_INFO, sessionId: 'sess-stale-index' };
+
+      for (let i = 0; i < 220; i++) {
+        writer.appendEvent(session, { type: 'text', content: `line-${i}` });
+      }
+      await writer.flush(session, { createdAt: 1000, sealedAt: 2000 });
+
+      const indexPath = join(reader.getSessionDir(session.threadId, session.catId, session.sessionId), 'index.json');
+      await writeFile(indexPath, JSON.stringify({ v: 1, eventCount: 220, stride: 100, offsets: [0, 99999999, 5] }));
+      const pastEofPage = await reader.readEvents(session.sessionId, session.threadId, session.catId, { eventNo: 105 }, 5);
+      assert.deepEqual(
+        pastEofPage.events.map((e) => e.eventNo),
+        [105, 106, 107, 108, 109],
+      );
+      const misalignedPage = await reader.readEvents(
+        session.sessionId,
+        session.threadId,
+        session.catId,
+        { eventNo: 205 },
+        5,
+      );
+      assert.deepEqual(
+        misalignedPage.events.map((e) => e.eventNo),
+        [205, 206, 207, 208, 209],
+      );
+    });
+
+    test('rejects cleanly without uncaught readline error when aborted mid-read', async () => {
+      const { TranscriptWriter, TranscriptReader } = await loadModules();
+      const writer = new TranscriptWriter({ dataDir: tmpDir });
+      const reader = new TranscriptReader({ dataDir: tmpDir });
+      const session = { ...SESSION_INFO, sessionId: 'sess-abort' };
+
+      for (let i = 0; i < 500; i++) {
+        writer.appendEvent(session, { type: 'text', content: 'x'.repeat(512) });
+      }
+      await writer.flush(session, { createdAt: 1000, sealedAt: 2000 });
+
+      const uncaught = [];
+      const onUncaught = (err) => uncaught.push(err);
+      process.on('uncaughtException', onUncaught);
+      try {
+        const controller = new AbortController();
+        const readPromise = reader.readAllEvents(session.sessionId, session.threadId, session.catId, controller.signal);
+        controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+        await assert.rejects(readPromise);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      } finally {
+        process.off('uncaughtException', onUncaught);
+      }
+      assert.deepEqual(uncaught, []);
+    });
   });
 
   describe('readDigest()', () => {

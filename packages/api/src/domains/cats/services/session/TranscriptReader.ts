@@ -78,6 +78,36 @@ export interface TranscriptReaderOptions {
   recoverPendingSeal?: (sessionId: string) => Promise<boolean>;
 }
 
+async function* readJsonlLines(jsonlPath: string, signal?: AbortSignal, start = 0): AsyncGenerator<string> {
+  signal?.throwIfAborted();
+  const stream = createReadStream(jsonlPath, {
+    encoding: 'utf-8',
+    ...(start > 0 ? { start } : {}),
+    signal,
+  });
+  const rl = createInterface({ input: stream, crlfDelay: Infinity });
+  // Keep error listeners attached for the lifetime of the stream/interface so a
+  // timeout/abort firing during or right after iteration cannot escape as an
+  // uncaught EventEmitter 'error' event (which crashes Node 24).
+  let streamError: unknown;
+  const captureError = (error: unknown) => {
+    streamError ??= error;
+  };
+  rl.on('error', captureError);
+  stream.on('error', captureError);
+  try {
+    for await (const line of rl) {
+      signal?.throwIfAborted();
+      yield line;
+    }
+    signal?.throwIfAborted();
+    if (streamError !== undefined) throw streamError;
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+}
+
 export class TranscriptReader {
   private readonly dataDir: string;
 
@@ -114,35 +144,77 @@ export class TranscriptReader {
     // Try to read index for optimized pagination
     const index = await this.readIndex(sessionDir);
     const startEventNo = cursor?.eventNo ?? 0;
+    const totalHint =
+      index && Number.isInteger(index.eventCount) && index.eventCount >= 0 ? index.eventCount : undefined;
+    if (totalHint !== undefined && startEventNo >= totalHint) {
+      return { events: [], total: totalHint };
+    }
 
-    // Read events using streaming
-    const events: TranscriptEvent[] = [];
-    let lineNo = 0;
-
-    const rl = createInterface({
-      input: createReadStream(jsonlPath, { encoding: 'utf-8', signal }),
-      crlfDelay: Infinity,
-    });
-
-    for await (const line of rl) {
-      signal?.throwIfAborted();
-      if (line.trim().length === 0) continue;
-      if (lineNo >= startEventNo && events.length < limit) {
-        try {
-          const event = normalizeTranscriptEvent(JSON.parse(line));
-          if (event) events.push(event);
-        } catch {
-          /* skip malformed lines */
-        }
-      }
-      lineNo++;
-      // Early exit: we've collected enough and passed our window
-      if (events.length >= limit && lineNo > startEventNo + limit) {
-        break;
+    let startByte = 0;
+    let initialLineNo = 0;
+    if (
+      index &&
+      Number.isInteger(index.stride) &&
+      index.stride > 0 &&
+      Array.isArray(index.offsets) &&
+      index.offsets.length > 0
+    ) {
+      const bucket = Math.min(Math.floor(startEventNo / index.stride), index.offsets.length - 1);
+      const offset = index.offsets[bucket];
+      if (typeof offset === 'number' && Number.isInteger(offset) && offset >= 0) {
+        startByte = offset;
+        initialLineNo = bucket * index.stride;
       }
     }
 
-    const total = index?.eventCount ?? lineNo;
+    // Read events using streaming, seeking via sparse index when available.
+    const collectFrom = async (byteOffset: number, baseLineNo: number) => {
+      const events: TranscriptEvent[] = [];
+      let lineNo = baseLineNo;
+      let checkedFirstEvent = byteOffset === 0;
+      let staleIndex = false;
+
+      for await (const line of readJsonlLines(jsonlPath, signal, byteOffset)) {
+        signal?.throwIfAborted();
+        if (line.trim().length === 0) continue;
+        let parsedEvent: TranscriptEvent | undefined;
+        const shouldParse = !checkedFirstEvent || (lineNo >= startEventNo && events.length < limit);
+        if (shouldParse) {
+          try {
+            parsedEvent = normalizeTranscriptEvent(JSON.parse(line));
+          } catch {
+            /* skip malformed lines */
+          }
+        }
+        if (!checkedFirstEvent) {
+          checkedFirstEvent = true;
+          if (!parsedEvent || parsedEvent.eventNo !== baseLineNo) {
+            staleIndex = true;
+            break;
+          }
+        }
+        if (lineNo >= startEventNo && events.length < limit && parsedEvent) {
+          events.push(parsedEvent);
+        }
+        lineNo++;
+        // Early exit: we've collected enough and passed our window
+        if (events.length >= limit && lineNo > startEventNo + limit) {
+          break;
+        }
+      }
+      if (!checkedFirstEvent) {
+        staleIndex = true;
+      }
+      return { events, lineNo, staleIndex };
+    };
+
+    let result = await collectFrom(startByte, initialLineNo);
+    if (result.staleIndex) {
+      result = await collectFrom(0, 0);
+    }
+
+    const { events, lineNo } = result;
+    const total = totalHint ?? lineNo;
     const lastEvent = events.length > 0 ? events[events.length - 1] : undefined;
     const lastEventNo = lastEvent ? lastEvent.eventNo : startEventNo;
     const hasMore = lastEventNo + 1 < total;
@@ -329,10 +401,7 @@ export class TranscriptReader {
           try {
             const rows = (await this.hasPendingSeal(sessionDir))
               ? this.readPendingEvents(sessionId, threadId, catId)
-              : createInterface({
-                  input: createReadStream(join(sessionDir, 'events.jsonl'), 'utf-8'),
-                  crlfDelay: Infinity,
-                });
+              : readJsonlLines(join(sessionDir, 'events.jsonl'));
             for await (const row of rows) {
               const line = typeof row === 'string' ? row : JSON.stringify(row);
               if (line.toLowerCase().includes(needle)) {
@@ -438,11 +507,7 @@ export class TranscriptReader {
       }
       return { present: true, eventCount };
     }
-    const rl = createInterface({
-      input: createReadStream(jsonlPath, { encoding: 'utf-8', signal }),
-      crlfDelay: Infinity,
-    });
-    for await (const line of rl) {
+    for await (const line of readJsonlLines(jsonlPath, signal)) {
       signal?.throwIfAborted();
       if (line.trim().length === 0) continue;
       let event: TranscriptEvent | undefined;
@@ -509,12 +574,7 @@ export class TranscriptReader {
     }
 
     const events: TranscriptEvent[] = [];
-    const rl = createInterface({
-      input: createReadStream(jsonlPath, { encoding: 'utf-8', signal }),
-      crlfDelay: Infinity,
-    });
-
-    for await (const line of rl) {
+    for await (const line of readJsonlLines(jsonlPath, signal)) {
       signal?.throwIfAborted();
       if (line.trim().length === 0) continue;
       try {
