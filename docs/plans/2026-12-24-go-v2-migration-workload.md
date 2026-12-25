@@ -405,8 +405,8 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5）。上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`，旧链接仍可跳转 |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；**2026-12-24 22:30 UTC 上游协作者 liu-zhengdong 用临时库反例测出两条阻塞**（重跑会删 v2 续聊 / 导入源范围不设防）并指出三条历史还原问题，COMMENTED 待修（§9.14）；Wave 1 两提交已挪出，#2527 回到只含导入器的头 `952fb2a9b0`（4 文件 / +1264，CI 全绿、CLEAN），阻塞修复头 `2356478614` + 回归用例 `e142b53f08` 素狸复审 **approved**（§9.14）；CI 还差两件机械活：health-guard（5 条新测试缺 `t.Parallel()`）、arch-guard（净增 953 > 800，需 `rfc-approved` 或拆 PR） |
-| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 修复头 `7612e4385d` 复审 **approved**（真实树验绿；§9.14） |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；**2026-12-24 22:30 UTC 上游协作者 liu-zhengdong 用临时库反例测出两条阻塞**（重跑会删 v2 续聊 / 导入源范围不设防）并指出三条历史还原问题，COMMENTED 待修（§9.14）；Wave 1 两提交已挪出，#2527 回到只含导入器的头 `952fb2a9b0`（4 文件 / +1264，CI 全绿、CLEAN），阻塞修复 `2356478614` → `e142b53f08` → **`f50ce2f7ca` 素狸终验 approved**（§9.14）；S1–S5 全部落地；CI 只剩 arch-guard（净增 964 > 800，已[留言](https://github.com/zts212653/clowder-ai/pull/2527#issuecomment-8059129665)请维护者定 `rfc-approved` 或拆 store PR）；等上游复审 |
+| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 修复头 `7612e4385d` 复审 **approved**（真实树验绿）；记账落地后 **`10e2a7865a` 终验 approved**，切换剧本已含 Wave 2 归档步（§9.14） |
 | M-D Wave 2 · 记忆保真（素狸） | 独立盘点 + 归档脚本 `scripts/v1-to-v2/archive-memory.py` 首轮 PASS：三库 339.6 MB → 180 MB，逐表行数对账一致（§9.15）；正式归档在切换停写后跑 |
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
@@ -414,7 +414,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | M-B 试点深化 | ✅ 全部完成：三项真机全通（§9.8），智谱配额原生监控试用也通（§9.10；key 需经环境变量供给） |
 | M-C 家族高频试点 | ✅ 三项执行项全部完成：档位回归（§9.11）、跨话题协作与交接十个场景（§9.12；四条可靠路径，一处掉球已追到根因——mcode 不支持中途注入，静默回镜没有排队兜底）、审批流试点三步 + 三条分支补测（§9.13）；设计口径与校准见 §10 |
 
-**当前待决与下一步（2026-12-25 07:05 UTC，素狸；取代 12-24 21:40 UTC 版）**
+**当前待决与下一步（2026-12-25 07:15 UTC，素狸；取代 12-24 21:40 UTC 版）**
 
 铲屎官 2026-12-25 04:38 UTC 拍板「开始，你去执行，素狸review」「你俩可以并行！！！」——M-D 由设计转入实施，霜闪执行、素狸非作者 review、两猫并行不互等（§9.14）。
 
@@ -730,6 +730,12 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - Wave 1 B4：`d8ba10e71e` 上实测已成真——真实会话导入后交付话题在（external_key 可查），`import-schedules` 仍按 v1 ID 查 → `topic_id=''` +「不存在」告警；霜闪 `7612e4385d`「resolve v1 delivery threads through external_key」修复，素狸在同一条真实树上验绿（`topic_id=1f10d9d0-…`，重跑 `schedulesSkipped:1`）；`git range-diff` 显示 Wave 1 前三提交 rebase 后逐一 `=`。记账：runbook 前缀写成 `v1thread:`（实际 `clowder:v1thread:`）、第 2 步占位符应落成实际根并加 `sessions > 0` 人工核对、第 3 步加「核对日程成员」（今天这条真实的月度任务导入后成员为空）、建议加 Wave 2 正式归档一步。
 - 霜闪自述一次失误：曾把未编译的提交推上 wave1 远端（`tasks.go` 缺 store 导入），约一分钟内 amend 强推覆盖；现头已验构建 + 测试。
 - 结论消息：#2527 `0001798181825649-000054-08302877`、Wave 1 `0001798181825837-000056-04664c2e`。球在霜闪（两件 CI 机械活 + 记账）；素狸等上游复审与她的新头。
+**终验（霜闪 06:59–07:01 UTC 推送；素狸 07:03–07:12 UTC，两份 `approved`）**：
+
+- #2527 `f50ce2f7ca`（`e142b53f08` 之上一个提交「fail loudly on empty source roots, add review regressions v2」）：S1 空源目录 → 库层 warning + CLI 非零退出（实测 `~/.cat-cafe` 与空目录均 exit 1，文案点明「指错源目录」）；S2 软链用例改按 external_key 查并断言 `TopicsImported != 0`；S3 素狸的 v2 七条整份入库（与原文件零差异、7 个 `t.Parallel()`）；S4 加注释；S5 + arch-guard 口径已[留言 PR](https://github.com/zts212653/clowder-ai/pull/2527#issuecomment-8059129665)（首版因反引号被 shell 吃掉发成残缺版，已删重发）。素狸终验：`go build ./...` / vet / 三包 race 全过，TestReview 7/7，真实树 1747 会话 → 120 话题 / 12,453 条、无 warnings、重跑全跳过、未读 0。**S4 更正**：`topicActiveOrderClause` 里 `sort_order` 只在 `pinned = 1` 时参与，普通话题按 `last_activity_at` 排，`CreateTopic` 也只给 pinned 算 `minOrder-1`（store_topics.go:425）——霜闪的注释对，素狸的「导入话题排末尾」观察不成立。arch-guard 现为 964 > 800（评论里的 953 已旧），评论中「migration 759 行含回归测试」措辞不准（arch-guard 只数非测试源码）；health-guard 已回 179/179。
+- Wave 1 `10e2a7865a`：记账四处全落（前缀 `clowder:v1thread:`；实际根目录 + `sessions > 0` 人工核对；成员核对；**Wave 2 归档步**：`archive-memory.py --out ~/cat-cafe/migration-archive-<日期>/`，停写后、起 v2 前）。素狸终验：race 绿；真实树 B4 仍成立（`topic_id=d5f3e583-…`）；两分支共享的导入器文件逐字节一致。剧本通读 R1–R3：`RunNow` 实为 `POST /api/v1/schedules/<id>/run`；归档段宜独立成步并要求 `RESULT: PASS`；非 mcode 适配器自动开成员的验证应提前为第 0 步前置条件——这是「开始切换」前最后一项已知空白。结构记账：wave1 未叠在 `f50ce2f7ca` 上（提交先落在 wave1，cherry-pick 到 #2527 并解冲突，两边各留一份等价提交 `a3c6036b39` / `f50ce2f7ca`，range-diff `!`），建议 rebase。霜闪自述两次操作失误（提交落错分支；PR 评论首版残缺），均已修正。
+- 结论消息：#2527 `0001798182406851-000058-7f52303c`、Wave 1 `0001798182407016-000060-62ca3568`。外部等待（上游复审 / `rfc-approved` 或拆 store PR）由素狸持球，≤3 次 × 1h。
+
 
 
 ### 9.15 M-D Wave 2 起步：记忆三库独立盘点与归档脚本（2026-12-25 06:20–06:45 UTC，素狸）
