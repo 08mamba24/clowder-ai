@@ -39,7 +39,8 @@ func TestHotReloadPreservesRunningSession(t *testing.T) {
 
 	// Start old server on an ephemeral loopback port.
 	oldCmd := exec.Command(binOld, "serve", "--addr", "127.0.0.1:0", "--data", dbPath)
-	oldCmd.Env = append(append([]string(nil), isolatedEnv...), "CLOWDER_MOCK_DELAY_MS=1100")
+	// Allow time for the successor process to start under concurrent race-test load.
+	oldCmd.Env = append(append([]string(nil), isolatedEnv...), "CLOWDER_MOCK_DELAY_MS=4000")
 	var oldLog bytes.Buffer
 	oldCmd.Stdout = &oldLog
 	oldCmd.Stderr = &oldLog
@@ -112,8 +113,7 @@ func TestHotReloadPreservesRunningSession(t *testing.T) {
 		t.Fatalf("missing topic id: %v", tpResp)
 	}
 
-	// Trigger a slow mock turn (1800ms via CLOWDER_MOCK_DELAY_MS) so it is genuinely
-	// in-flight when `clowder reload` runs.
+	// Trigger a slow mock turn so it is in-flight when `clowder reload` runs.
 	postJSON("/api/v1/topics/"+topicID+"/messages", map[string]any{
 		"content": "@slowcat please run self-reload test",
 	})
@@ -236,7 +236,8 @@ func TestHotReloadChainedPreservesRunningSession(t *testing.T) {
 	isolatedEnv := append(os.Environ(), "HOME="+fakeHome)
 
 	v1Cmd := exec.Command(binV1, "serve", "--addr", "127.0.0.1:0", "--data", dbPath)
-	v1Cmd.Env = append(append([]string(nil), isolatedEnv...), "CLOWDER_MOCK_DELAY_MS=2200")
+	// Keep the turn in flight while both successors start.
+	v1Cmd.Env = append(append([]string(nil), isolatedEnv...), "CLOWDER_MOCK_DELAY_MS=6000")
 	var v1Log bytes.Buffer
 	v1Cmd.Stdout = &v1Log
 	v1Cmd.Stderr = &v1Log
