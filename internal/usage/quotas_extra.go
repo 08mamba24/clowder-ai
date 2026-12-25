@@ -74,11 +74,10 @@ func (qs *QuotaService) probeZai(ctx context.Context, now time.Time) (QuotaCard,
 	apiKey, baseURL, source := qs.discoverZaiCredential()
 	if apiKey == "" || baseURL == "" {
 		// 原生凭据拿不到（本机现状）：退回 usage-monitor 快照的 glm 行（F003 D3），
-		// 保住 GLM 卡；快照也没有 glm 时安静降级为无卡。
-		if usageMonitorMirrorProbe == nil {
-			return QuotaCard{}, false
-		}
-		return usageMonitorMirrorProbe(qs, "glm", "zai", "GLM Coding Plan", now)
+		// 保住 GLM 卡；快照也没有 glm 时安静降级为无卡。usageMonitorCard 不做
+		// 让位检查、不触 registry——probeZai 在 builtinQuotaSpecs 的 var 初始化链上，
+		// 静态引用 registry 会重新制造 var 初始化依赖环。
+		return qs.usageMonitorCard("glm", "zai", "GLM Coding Plan", now)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

@@ -343,6 +343,9 @@ func TestUsageMonitorMirrorWindowPercentFallbacks(t *testing.T) {
 			umPercentWin("cr", 120, nil)),
 		umRow("codebuddy", map[string]any{"value": "cr 0%", "observedAt": now.UnixMilli()},
 			umPercentWin("cr", 0, map[string]any{"text": "1200/1200"})),
+		// usedPercent 与 pct 双缺失：整窗跳过，不画 0% 假进度条（素狸验收小项口径收紧）。
+		umRow("qianwen", map[string]any{"value": "mo ?", "observedAt": now.UnixMilli()},
+			map[string]any{"label": "mo", "usedPercent": nil, "pct": nil, "text": nil}),
 	}
 	path := writeUsageMonitorSnapshot(t, rows, now.UnixMilli())
 	qs := isolateQuotaServiceForTest(t, openTestStore(t))
@@ -532,6 +535,34 @@ func TestUsageMonitorMirrorLabelEnglish(t *testing.T) {
 	for zh, want := range cases {
 		if got := LocalizeQuotaText(zh, i18n.LocaleEn); got != want {
 			t.Fatalf("LocalizeQuotaText(%q) = %q, want %q", zh, got, want)
+		}
+	}
+}
+
+// 口径收紧（素狸验收小项）：ok 缺失的行按不可用处理，不默认可用；
+// 卡保留（带 Error），不画进度窗口。
+func TestUsageMonitorMirrorMissingOkTreatedUnavailable(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	rows := []map[string]any{
+		umRow("qoder", map[string]any{"value": "cr 42%", "detail": "积分 289/500", "observedAt": now.UnixMilli()},
+			umPercentWin("cr", 42.2, nil)),
+	}
+	delete(rows[0], "ok")
+	path := writeUsageMonitorSnapshot(t, rows, now.UnixMilli())
+	qs := isolateQuotaServiceForTest(t, openTestStore(t))
+	qs.usageMonitorPathFn = func() string { return path }
+
+	c, ok := qs.probeUsageMonitorMirror("qoder", "um-qoder", "Qoder", now)
+	if !ok {
+		t.Fatalf("missing-ok card must stay visible with error, not vanish")
+	}
+	if c.Error == "" {
+		t.Fatalf("missing-ok row must surface an error, got %+v", c)
+	}
+	for _, w := range c.Windows {
+		if w.Display == "" {
+			t.Fatalf("no progress windows expected on unavailable card: %+v", c.Windows)
 		}
 	}
 }

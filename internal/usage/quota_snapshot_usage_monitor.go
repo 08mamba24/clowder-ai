@@ -29,10 +29,6 @@ const (
 	usageMonitorMaxSize = 1 << 20
 )
 
-func init() {
-	usageMonitorMirrorProbe = (*QuotaService).probeUsageMonitorMirror
-}
-
 func defaultUsageMonitorSnapshotPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -71,12 +67,6 @@ type usageMonitorWindowRow struct {
 }
 
 type usageMonitorMirror struct{ SnapshotID, ProviderID, Name string }
-
-// usageMonitorMirrorProbe 供 probeZai 在原生凭据缺失时兜底调用（F003 D3）。
-// 经包级变量间接是为了打破包级 var 的静态初始化依赖环：
-// builtinQuotaSpecs → probeZai → findDirectQuotaSpec → AllQuotaSpecs → builtinQuotaSpecs。
-// 无初始化表达式的变量不参与依赖分析，链在此断开；赋值在包 init() 完成（单线程、先于一切测试）。
-var usageMonitorMirrorProbe func(qs *QuotaService, snapshotID, providerID, name string, now time.Time) (QuotaCard, bool)
 
 // 一家一卡、显式白名单；与原生重叠的（codex / grok / deepseek / gemini / agy-3p / minimax /
 // claude / spark）不进表，结构上不会出现重复卡。custom 的卡名取快照 name。
@@ -162,17 +152,26 @@ func readUsageMonitorSnapshot(path string) (*usageMonitorSnapshot, error) {
 	return &snap, nil
 }
 
-// probeUsageMonitorMirror builds one card from a snapshot row.
+// probeUsageMonitorMirror is the mirror-spec entry: it applies the yield
+// check (D7) before building the card. Keep every registry lookup OUT of
+// usageMonitorCard below — probeZai (reachable from the builtinQuotaSpecs
+// var initializer) calls the core directly, so a registry call here would
+// recreate the var-init dependency cycle.
 // present=false means "this card should not appear".
 func (qs *QuotaService) probeUsageMonitorMirror(snapshotID, providerID, name string, now time.Time) (QuotaCard, bool) {
 	// 让位检查（D7）：快照 id 若被非镜像的直连探针认领（例如日后装了自带 fetch_usage
-	// 的 Qoder 插件），镜像自动退场；镜像自己的槽位（um- 前缀 / zai 兜底）不算认领。
+	// 的 Qoder 插件），镜像自动退场。GLM 兜底不走本函数：它消费的是 zai 槽位本身，
+	// 且绕开本检查后 probeZai 的静态调用链不再触及 registry，包级 var 初始化无环。
 	if sp, ok := findDirectQuotaSpec(snapshotID); ok &&
 		!strings.HasPrefix(strings.ToLower(sp.ProviderID), "um-") &&
 		sp.ProviderID != providerID {
 		return QuotaCard{}, false
 	}
+	return qs.usageMonitorCard(snapshotID, providerID, name, now)
+}
 
+// usageMonitorCard builds one card from a snapshot row (no yield check).
+func (qs *QuotaService) usageMonitorCard(snapshotID, providerID, name string, now time.Time) (QuotaCard, bool) {
 	path := ""
 	if qs.usageMonitorPathFn != nil {
 		path = strings.TrimSpace(qs.usageMonitorPathFn())
@@ -191,12 +190,9 @@ func (qs *QuotaService) probeUsageMonitorMirror(snapshotID, providerID, name str
 			return QuotaCard{}, false
 		}
 		card := prev
-		note := fmt.Sprintf("无法读取 usage-monitor 快照: %v", readErr)
-		if card.Error == "" || strings.Contains(card.Error, "未更新") {
-			card.Error = note
-		} else {
-			card.Error = note + " · " + card.Error
-		}
+		// 直接覆盖而非拼接：坏文件状态会持续到下一轮成功读取，
+		// 拼接会让缓存里的文案每轮刷新变长一次（素狸验收意见必修项）。
+		card.Error = fmt.Sprintf("无法读取 usage-monitor 快照: %v", readErr)
 		return card, true
 	}
 
@@ -230,9 +226,11 @@ func (qs *QuotaService) probeUsageMonitorMirror(snapshotID, providerID, name str
 		card.Plan = tier
 	}
 
-	rowOK := row.OK == nil || *row.OK
+	// 口径收紧（素狸验收小项）：ok 缺失说明快照行不完整，按不可用处理而非默认可用。
+	rowOK := row.OK != nil && *row.OK
 	if !rowOK {
-		// ok=false（D5/D6）：Error = 快照 detail 原文，无进度窗口；不消失、不显示假数据。
+		// ok=false（D5/D6）：Error = 快照 detail 原文，无进度窗口、不追加「明细」行
+		// （同一句话不重复出现在卡上）；不消失、不显示假数据。
 		card.Error = firstNonEmpty(strings.TrimSpace(row.Detail), strings.TrimSpace(row.Value), "快照标记该池不可用")
 		if row.AuthState == "expired" {
 			card.Lapsed = true
@@ -243,11 +241,16 @@ func (qs *QuotaService) probeUsageMonitorMirror(snapshotID, providerID, name str
 		}
 		for _, w := range row.Wins {
 			var used float64
+			haveUsed := false
 			switch {
 			case w.UsedPercent != nil:
-				used = *w.UsedPercent
+				used, haveUsed = *w.UsedPercent, true
 			case w.Pct != nil:
-				used = *w.Pct
+				used, haveUsed = *w.Pct, true
+			}
+			if !haveUsed {
+				// usedPercent 与 pct 双缺失：不画 0% 假进度条，直接跳过该窗口。
+				continue
 			}
 			used = math.Max(0, math.Min(100, used))
 			win := QuotaWindow{}
@@ -261,7 +264,7 @@ func (qs *QuotaService) probeUsageMonitorMirror(snapshotID, providerID, name str
 			card.Windows = append(card.Windows, win)
 		}
 	}
-	if detail := strings.TrimSpace(row.Detail); detail != "" {
+	if detail := strings.TrimSpace(row.Detail); detail != "" && rowOK {
 		card.Windows = append(card.Windows, QuotaWindow{Name: "明细", Display: detail})
 	}
 
