@@ -726,6 +726,7 @@ func TestGetAgentTemplatesAPIAndADR019ProfileBoundary(t *testing.T) {
 }
 
 func TestPatchAgentCustomDataURLAvatar(t *testing.T) {
+	t.Parallel()
 	st, err := store.Open(filepath.Join(t.TempDir(), "agents-avatar.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
