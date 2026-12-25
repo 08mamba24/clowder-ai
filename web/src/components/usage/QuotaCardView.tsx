@@ -5,6 +5,8 @@ import { quotaTime, quotaTone } from "../../lib/quotaDisplay";
 import { computeQuotaPace, quotaNotStarted } from "../../lib/quotaPace";
 import { HarnessGlyph } from "../../ui/AgentAvatar";
 import { ProviderGlyph } from "../../ui/ProviderGlyph";
+import { quotaBrandId } from "./quotaBrand";
+import { QuotaBrandGlyph } from "./QuotaBrandGlyph";
 import { QuotaBar, type QuotaBarTone } from "../../ui/QuotaBar";
 import { QuotaTrendChart } from "./QuotaTrendChart";
 import { RefreshSpinner } from "../../ui/WorkingIndicator";
@@ -12,6 +14,11 @@ import { fmtResetCountdown, maskAccount, type UsagePageProps } from "./usageForm
 
 export function QuotaProviderIcon({ provider, size = 18 }: { provider: string; size?: number }) {
   const key = (provider || "").trim().toLowerCase();
+  // F003 D9: usage-monitor 镜像卡（含 zai 兜底槽）走官方品牌图；
+  // 其余 id 原样走既有 switch，原生卡行为不变（AC-2）。
+  if (quotaBrandId(key)) {
+    return <QuotaBrandGlyph provider={key} size={size} />;
+  }
   switch (key) {
     case "opencode-go":
       return <HarnessGlyph adapter="opencode" size={size} />;
