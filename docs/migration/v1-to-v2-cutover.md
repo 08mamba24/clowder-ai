@@ -11,6 +11,7 @@ SQLite 以 `mode=ro&query_only=ON` 打开），不会改动 v1 的 Redis 与文�
 - v1 Redis 处于运行状态且可读（默认 `127.0.0.1:6399`，键前缀 `cat-cafe`）。
 - v1 host scheduler 库路径已知：`<evidence.sqlite 同目录>/evidence.sqlite.scheduler.sqlite`。
 - 保底：v1 的 `dump.rdb` 与会话目录完整保留，v1 二进制随时可回启（只读兜底）。
+- v2 空库首启会自动把本机已登录 CLI 开成成员（2026-12-25 实测：Codex/Antigravity/OpenCode/DeepSeek/Grok/Gemini 6 个注册成功，未认证 claude/kimi 跳过；`peer list` 走通、空实例 `peer peek` 正确报 not found；Antigravity 档位为默认，真机 turn 留切换日抽查）。
 
 ## 1. 停 v1 写入
 
@@ -46,15 +47,16 @@ clowder migrate import-schedules <path>/evidence.sqlite.scheduler.sqlite
 - 导入后逐条核对日程的成员：v1 cat ID 在 v2 不存在会被移除（今天真实的月度任务就是空成员），在 v2 补建成员后重跑导入或手工挂载。
 - 导入后 v2 调度器首个 tick 会自动算出 `next_run_at`，无需手工触发。
 
-停写后追加正式记忆归档（Wave 2，只读三库、逐表对账、出 manifest）：
+## 4. 记忆库归档（Wave 2，停写后）
 
 ```bash
 python3 ~/cat-cafe/clowder-ai-docs/scripts/v1-to-v2/archive-memory.py --out ~/cat-cafe/migration-archive-$(date +%Y%m%d)/
 ```
 
-v1 还在写时归档会过期，必须在停写之后、起 v2 之前执行。
+- 只读三库 → 副本上排除混入的调度/实验表 → VACUUM → 逐表行数对账 + integrity + FTS 校验，输出 manifest。
+- **脚本输出 `RESULT: PASS` 才继续**；manifest.md 随归档留档。v1 还在写时归档会过期，必须在停写之后、起 v2 之前执行。
 
-## 4. 未完结清单导出
+## 5. 未完结清单导出
 
 ```bash
 clowder migrate export-open-items \
@@ -75,26 +77,25 @@ clowder migrate export-open-items \
 v2 没有任务系统：这些活**不迁明细**，由人和猫对照清单在 v2 侧显式承接
 （重建为话题、日程或拍板卡），确保切换零静默丢失。
 
-## 5. 启动 v2 并抽查
+## 6. 启动 v2 并抽查
 
 启动 v2 实例后逐项抽查：
 
-- `schedules`：数量与内容正确、`next_run_at` 已被调度器算出；对迁入的日程跑一次 `RunNow` 验证投递链路。
+- `schedules`：数量与内容正确、`next_run_at` 已被调度器算出；对迁入的日程调 `POST /api/v1/schedules/<id>/run` 触发一次，验证投递链路。
 - topics：数量与演练基线一致；随机抽 3 个历史话题读消息；确认 attachment/引用渲染正常。
 - open-items 清单逐条过：仍需继续的活在 v2 建话题/日程；已收口的标记关闭。
 - 一次性提醒（`oneShotReminders`）逐条处置，不遗留。
-- 本机已登录 CLI 是否被 v2 自动开成成员、非 mcode 适配器（如 Antigravity）档位与协作路径实测一轮。
-- `clowder peer list` / `peek` / `send` 走一遍（切换前未实测项）。
+- 成员自动注册与 peer 链路已在第 0 步预验；切换日补一轮 Antigravity 真机 turn 抽查。
 
-## 6. 观察期与回滚
+## 7. 观察期与回滚
 
 - 观察期建议 1–2 天：期间 v1 Redis / dump.rdb / 会话目录**原样保留**，不清理、不 flush。
 - 回滚 = 停 v2 → 用原 v1 二进制原地重启；v1 数据自停写时刻起完整未动。
 - 观察期结束且清单承接完毕后，v1 侧转为只读归档（fork + dump.rdb），迁移即完成。
 
-## 7. 已知行为差异（设计如此，不是缺陷）
+## 8. 已知行为差异（设计如此，不是缺陷）
 
 1. 历史会话只读：v2 里老对话可查不可续接，点继续会开新话题。
 2. 球权/custody 机制 v2 无对应物：由拍板卡 + 审批面 + 清单承接；细节回查走 v1 只读兜底。
 3. `ask_user` 在 v2 走拍板卡/审批面，不再直达终端。
-4. 记忆三库不在本次迁移范围（Wave 2 另行归档）；智谱等 Provider 额度卡片需 `ZHIPU_API_KEY` 环境注入。
+4. 记忆三库以第 4 步归档附件保留，不导入 v2（v2 无对应落点）；智谱等 Provider 额度卡片需 `ZHIPU_API_KEY` 环境注入。
