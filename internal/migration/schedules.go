@@ -112,7 +112,7 @@ func ImportSchedules(ctx context.Context, st *store.Store, schedulerDBPath strin
 	if !exists(schedulerDBPath, false) {
 		return res, fmt.Errorf("scheduler database not found: %s", schedulerDBPath)
 	}
-	db, err := sql.Open("sqlite", v1SQLiteFileURI(schedulerDBPath)+v1SchedulesRODSN)
+	db, err := sql.Open("sqlite", store.SQLiteFileURI(schedulerDBPath)+v1SchedulesRODSN)
 	if err != nil {
 		return res, fmt.Errorf("open v1 scheduler db: %w", err)
 	}
@@ -188,7 +188,7 @@ func importCronSchedule(ctx context.Context, st *store.Store, def v1DynamicDef, 
 	}
 	sched := store.Schedule{
 		ID:           def.ID,
-		Name:         truncateRunes(strings.TrimSpace(display.Label), maxImportTitleRunes),
+		Name:         store.TruncateRunes(strings.TrimSpace(display.Label), maxImportTitleRunes),
 		CronExpr:     strings.TrimSpace(trig.Expression),
 		Timezone:     tz,
 		Prompt:       strings.TrimSpace(params.Message),

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/meow-club/clowder-ai-air/internal/store"
 )
 
 // tasks.go exports the v1 open-items report: the conclusion layer of what
@@ -272,7 +274,7 @@ func loadOpenReminders(ctx context.Context, path string) ([]OpenReminder, error)
 	if !exists(path, false) {
 		return nil, fmt.Errorf("scheduler database not found: %s", path)
 	}
-	db, err := sql.Open("sqlite", v1SQLiteFileURI(path)+v1SchedulesRODSN)
+	db, err := sql.Open("sqlite", store.SQLiteFileURI(path)+v1SchedulesRODSN)
 	if err != nil {
 		return nil, fmt.Errorf("open v1 scheduler db: %w", err)
 	}
