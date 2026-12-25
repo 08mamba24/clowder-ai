@@ -597,6 +597,7 @@ func (qs *QuotaService) buildCachedResponseLocked(now time.Time, historyDays int
 		}
 		cards = append(cards, adjustElapsedWindows(card, now))
 	}
+	sortQuotaCards(cards)
 	return QuotasResponse{
 		Cards:      cards,
 		Days:       historyDays,
@@ -729,6 +730,7 @@ func (qs *QuotaService) refreshSync(ctx context.Context, forceRefresh bool, only
 	if src != nil {
 		cards = append(src.AccountQuotaCards(), cards...)
 	}
+	sortQuotaCards(cards)
 	qs.attachHistoryIfNeeded(ctx, cards, historyDays, now)
 
 	return QuotasResponse{

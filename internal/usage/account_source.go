@@ -50,6 +50,7 @@ func (qs *QuotaService) Snapshot(ctx context.Context, historyDays int) QuotasRes
 	resp := qs.buildCachedResponseLocked(now, clampHistoryDays(historyDays))
 	qs.mu.Unlock()
 	qs.addAccounts(&resp)
+	sortQuotaCards(resp.Cards)
 	qs.attachHistoryIfNeeded(ctx, resp.Cards, resp.Days, now)
 	return resp
 }
