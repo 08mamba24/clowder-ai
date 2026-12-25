@@ -213,10 +213,18 @@ func importCronSchedule(ctx context.Context, st *store.Store, def v1DynamicDef, 
 	// error on every run, so a reference that does not exist in this v2
 	// database is dropped with a warning rather than imported.
 	if sched.TopicID != "" {
-		if _, err := st.GetTopic(ctx, sched.TopicID); errors.Is(err, store.ErrNotFound) {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 交付话题 %s 在 v2 库不存在，已丢弃引用（首次触发时 v2 自动创建并绑定话题；先跑 import-transcripts 再导入可保留原话题）", sched.ID, sched.TopicID))
+		// The transcripts importer gives topics store-generated IDs and keeps
+		// the v1 identity in external_key, so the schedule must reference the
+		// real v2 topic ID — looking the v1 thread ID up directly would never
+		// match and would drop every delivery-topic reference.
+		found, err := st.GetTopicByExternalKey(ctx, v1ThreadExternalKey(sched.TopicID))
+		switch {
+		case err == nil:
+			sched.TopicID = found.ID
+		case errors.Is(err, store.ErrNotFound):
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: 交付话题 %s 在 v2 库不存在（按 v1thread external_key 查找），已丢弃引用（首次触发时 v2 自动创建并绑定话题；先跑 import-transcripts 再导入可保留原话题）", sched.ID, sched.TopicID))
 			sched.TopicID = ""
-		} else if err != nil {
+		default:
 			return err
 		}
 	}

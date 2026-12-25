@@ -204,7 +204,9 @@ func TestMigrationImportSchedulesKeepsExistingRefs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, err := st.CreateTopic(ctx, store.Topic{ID: "thread_t1", Title: "原交付话题"}, nil); err != nil {
+	// The imported topic owns a store-generated ID; the v1 delivery thread is
+	// bound through external_key. The schedule must reference the real ID.
+	if _, err := st.CreateTopic(ctx, store.Topic{ID: "tp-real-1", Title: "原交付话题", ExternalKey: "clowder:v1thread:thread_t1"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	res, err := ImportSchedules(ctx, st, schedulerPath, testTriggerPolicy)
@@ -215,7 +217,7 @@ func TestMigrationImportSchedulesKeepsExistingRefs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sched.TopicID != "thread_t1" {
+	if sched.TopicID != "tp-real-1" {
 		t.Fatalf("existing topic must be kept: %+v", sched)
 	}
 	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "cat-a") {
