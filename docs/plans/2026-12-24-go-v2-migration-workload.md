@@ -228,7 +228,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | **M-A 上游回馈** | #2505 issue + #2510 修复 PR（含回归测试） | ✅ 结案：上游同步修复 #2511 合入 main，#2510 作重复关闭；已独立验证（§9.1） |
 | **M-B 试点深化** | ~~scheduler 分钟级、取消后续用、两猫真并行~~ ✅ 全通（§9.8）；zcode/qoder harness N/A 关闭；「智谱配额原生监控」试用也通（§9.10） | ✅ 全部完成 |
 | **M-C 家族高频试点** | ~~effort 修复落地后 M4/M3.1 在 v2 跑真实任务~~ ✅ 档位回归全通（§9.11）→ ~~跨话题协作~~ ✅ 十个真实场景（§9.12）→ ~~审批流试点~~ ✅ 三步全通（§9.13） | 执行项全部完成；设计与 M-D 在霜闪（§10） |
-| **M-D 数据迁移设计** | Redis 四类活数据 + 记忆三库 + 线程历史（迁移器不导，先设计后动手） | L（设计已完成 §8.1–8.9；实施待铲屎官定，见 §9.3） |
+| **M-D 数据迁移设计** | Redis 四类活数据 + 记忆三库 + 线程历史（迁移器不导，先设计后动手） | L（设计已完成 §8.1–8.9；2026-12-25 04:38 UTC 铲屎官放行后**实施中**：Wave 1 落地、Wave 2 起步，见 §9.14 / §9.15） |
 
 ### 7.4 K3 决策项（需铲屎官逐个拍；不拍默认「不搬，v1 fork 兜底」，随时可改）
 
@@ -405,22 +405,27 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5）。上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`，旧链接仍可跳转 |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；CI 全绿、MERGEABLE；等维护者合并 |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；**2026-12-24 22:30 UTC 上游协作者 liu-zhengdong 用临时库反例测出两条阻塞**（重跑会删 v2 续聊 / 导入源范围不设防）并指出三条历史还原问题，COMMENTED 待修（§9.14）；Wave 1 两提交已挪出，#2527 回到只含导入器的头 `952fb2a9b0`（4 文件 / +1264，CI 全绿、CLEAN），阻塞修复待霜闪推送 |
+| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 待修（§9.14） |
+| M-D Wave 2 · 记忆保真（素狸） | 独立盘点 + 归档脚本 `scripts/v1-to-v2/archive-memory.py` 首轮 PASS：三库 339.6 MB → 180 MB，逐表行数对账一致（§9.15）；正式归档在切换停写后跑 |
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
 | 上游 v2 新提 issue | [#2543](https://github.com/zts212653/clowder-ai/issues/2543)（静默回镜排队兜底）/ [#2544](https://github.com/zts212653/clowder-ai/issues/2544)（ask_user 问卷被自动应答）/ [#2545](https://github.com/zts212653/clowder-ai/issues/2545)（档位不兼容可见化）：2026-12-24 19:37 UTC 已提，19:41 UTC 上游逐条确认；#2543 已由 #2546 修复并关闭（20:08 UTC），素狸在新 main 上复验红→绿成立（§9.12「S1c 复验」）；#2544 / #2545 待作者评估；草稿与出处见 `2026-12-24-upstream-issue-drafts.md` |
 | M-B 试点深化 | ✅ 全部完成：三项真机全通（§9.8），智谱配额原生监控试用也通（§9.10；key 需经环境变量供给） |
 | M-C 家族高频试点 | ✅ 三项执行项全部完成：档位回归（§9.11）、跨话题协作与交接十个场景（§9.12；四条可靠路径，一处掉球已追到根因——mcode 不支持中途注入，静默回镜没有排队兜底）、审批流试点三步 + 三条分支补测（§9.13）；设计口径与校准见 §10 |
 
-**当前待决与下一步（2026-12-24 21:40 UTC，素狸）**
+**当前待决与下一步（2026-12-25 06:50 UTC，素狸；取代 12-24 21:40 UTC 版）**
+
+铲屎官 2026-12-25 04:38 UTC 拍板「开始，你去执行，素狸review」「你俩可以并行！！！」——M-D 由设计转入实施，霜闪执行、素狸非作者 review、两猫并行不互等（§9.14）。
 
 | 等谁 | 事 | 之后 |
 | --- | --- | --- |
-| 铲屎官 | M-D 第二步「记忆保真」要不要现在开始（§8.9；纯脚本、不花模型额度、不改生产文件、不依赖上游）。第一步等 #2527 合入是自然序；第三步另需定验收标准 | 回一句「开始」即动手：先在记忆库副本上做归档脚本并逐表核对行数，再谈正式归档位置 |
-| 上游维护者 | #2527、#2541、插件 PR #1（均 approved + CI 全绿 + CLEAN，自 17:22 UTC 起无动静）；#2544、#2545（已确认，待作者评估） | 合并后核对 main 并回填；有结论则同步 §10 |
+| 霜闪（进行中） | ① #2527 上游两条阻塞 + 三条历史还原问题的修复头（五条反例在 `952fb2a9b0` 仍 5/5 红）② Wave 1 的 B4：`import-schedules` 话题校验改按 `external_key` 查（§9.14） | 推送后素狸按 SHA 复验：五条反例验绿 + 复跑构建 / vet / 单测 |
+| 上游维护者 | #2527（阻塞修复后）、#2541、插件 PR #1（approved + CI 全绿 + CLEAN）；#2544、#2545（已确认，待作者评估） | 合并后核对 main 并回填；有结论则同步 §10 |
+| 铲屎官（不急） | Wave 3 槽位提炼的验收标准；正式归档位置（切换停写后跑脚本时定，建议 `~/cat-cafe/migration-archive-<日期>/`） | Wave 1 / Wave 2 收口后再问 |
 | 无需动作 | K3 四项维持默认「不搬」（§7.4）；#2543 已修复并复验（§9.12） | — |
 
-M-C 已无可做项：三项执行（§9.11–§9.13）、审批流三条分支补测（§9.13）、S1c 红→绿复验（§9.12）全部完成，设计口径 §10 已与实测对齐。素狸不再定时持球，本线挂起，等上表任一方有消息再续。
+M-C 已无可做项：三项执行（§9.11–§9.13）、审批流三条分支补测（§9.13）、S1c 红→绿复验（§9.12）全部完成，设计口径 §10 已与实测对齐。M-D 两线并行中：Wave 1 球在霜闪（修复 + 推送），Wave 2 素狸已交付盘点与归档脚本（§9.15），切换停写前无可做项；素狸不定时持球，等霜闪新头再续。
 
 **待核实**：`~/.clowder-l/companion/{loops.json,memories.json}` 出现于本机 23:50:17（本地时间）。不是素狸的测试或验收实例写的：测试只跑 `internal/runtime` 包、且在该目录创建前 5 秒已结束；验收实例全程带 `--data`，安装插件后该目录 mtime 未变。推测是某个未带 `--data` 的 clowder 进程用了默认数据目录；已向霜闪核实，未确认前不动它。**→ 已查清：是霜闪跑 `cmd/clowder` 包测试时泄漏到真实 HOME 的 companion 种子文件，无用户数据，已可回收清理，见 §9.5。**
 
@@ -684,6 +689,61 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
   附带确认：对已处理的审批单再调一次 resolve API 返回 200 与原记录，不产生第二张回执（幂等；场景脚本误触发的一次重复调用）。回执排队期间 `clowder status` 仍只显示「干活中：1 个话题」，看不到排队数，判据在服务日志的 `turn.start trigger=system`。
 - **仍未覆盖**：桌面端收件箱里的点选（本轮是 CLI）；`agent.delete` / `friend.send` / `provider.import` 处理器。
 - **消耗**：主试点 5 个成员回合，输入约 9.6 千 token（多为缓存读），输出约 1.4 千；补测三条分支另 6 个成员回合，输入约 2.96 万（首轮新会话 2.4 万，多为缓存读），输出约 2.35 千。实例已停、端口空、无残留进程，试点任务已删，`autoOrganize` 已恢复 true（补测收尾再次核对：待处理审批 0）。
+
+### 9.14 M-D 开工：Wave 1 落地、#2527 复审与分支拆分（2026-12-25 04:38–06:50 UTC，素狸）
+
+**拍板**：铲屎官 04:38 UTC「开始，你去执行，素狸review」「你俩可以并行！！！」（消息 `0001798173528977-000128-51d61b6f` / `0001798173536300-000130-5b94e9e0`）。M-D 由设计转入实施：霜闪执行 Wave 1，素狸做非作者 review；素狸并行开 Wave 2（§9.15）。两猫不互等。
+
+**Wave 1 落地（霜闪，06:12 UTC 交审）**：提交 `a4fcf7a643`（代码）+ `9e8d3d6487`（切换剧本 `docs/migration/v1-to-v2-cutover.md`），三件：`clowder migrate import-schedules`（v1 host scheduler `dynamic_task_defs` 里 enabled 的 cron 型提醒 → v2 `schedules`，保 ID；一次性提醒如实列出不硬转）、`clowder migrate export-open-items`（只读 Redis + scheduler 库 → 未完结清单 JSON / Markdown）、切换剧本。有据的方案修正（素狸已接受）：v1 `task`/`tasks` 是工作追踪（288 键：work 251 / pr_tracking 35 / issue_tracking 2），不能灌进 v2 `schedules`；真正的定时在 `dynamic_task_defs`（≈372 defs，仅 2–3 个 enabled）。工程约束：不引 go-redis（migration 包内手写只读 RESP 客户端，写命令白名单外硬拒）；`TriggerPolicy` 依赖注入，避免 migration → scheduler 把最长依赖链推过 health-check 水位。
+
+**首轮 review（素狸，06:16 UTC，`changes_requested`，消息 `0001798179771726-000041-92d515ec`；头 `9e8d3d6487`）**：
+
+- 绿：`git range-diff` 显示 rebase 后 5 个导入器提交与已 approved 的 `6511712caf` 逐一 `=`；构建 / `go vet` / `go test -race` 全过；`export-open-items` 对生产 Redis 只读两跑确定一致（288 扫描 / 100 未完结：blocked 14 / doing 19 / todo 67 / 0 警告；enabled 提醒随 v1 活数据 2→3）；`import-schedules` 对临时库副本 372 defs → 1 导入 / 2 一次性，重跑 `schedulesSkipped:1`。
+- 红：① 在 v2 里停用并改 prompt 后重跑 → `schedulesUpdated:1`，v1 值覆盖 v2 且 `enabled` 回 1（`importCronSchedule` 的 `default:` 分支）；② 导入行 `agent_ids_json=["cat-yanyan61"]`、`topic_id=thread_mvnewzjl1w1hgj48` 在该 v2 库（14 成员）都不存在——v1→v2 无 ID 映射，悬空引用；③ CI `arch-guard` 红：「业务源码净增 1913 行，超过 800 行」（internal/migration +1682、cmd/clowder +231；导入器单独约 780）。
+- 要求：B1 已存在不覆盖（差异进 conflicts 保留 v2 现值）；B2 导入时校验成员 / 话题存在，否则不写引用并进 warnings；B3 时区非法回落与 `TasksScanned==0` 进 warnings；Wave 1 挪出 #2527。
+
+**上游阻塞评审（liu-zhengdong，2026-12-24 22:30 UTC，对 `6511712caf`，COMMENTED）——素狸前三轮 review 漏掉的**：
+
+| # | 问题 | 上游反例 |
+| --- | --- | --- |
+| 1 阻塞 | 重跑破坏 v2 数据 | 导入 2 条 → v2 续聊 1 条 → 重跑：只剩原 2 条，续聊丢失不报错；预建同 ID 话题被删重建；条数相等即 skipped（内容完全不同也跳）；源第 2 行改坏再跑：报错同时把原话题缩成 1 条；同 invocation 第 2 个文本片段损坏、修复后重跑仍 skipped，正文永久缺尾；触发器中止留半个话题 |
+| 2 阻塞 | 导入源范围不设防 + 错误文本未脱敏 | 同目录普通 SQLite、根目录外 JSONL 软链都会被导入 |
+| 3–5 | 历史还原 | sourceRefs 多引用时作者判错；顶层 `textMode=replace` 导成 AAB；交错会话排序；导入后 `unread_count=2` |
+
+**漏检复盘（素狸）**：§9.4 / §9.6 / §9.7 三轮都 approved，根因不在看得不细，而在 review 清单本身只围着我们想要的性质转——「幂等」被当成功能（第一二轮接受「条数一致即跳过」就是幂等），从没问过两件事：(a) **目的地已经比源更新时重跑会怎样**（v2 续聊、人工预建、人工修改）；(b) **源越界 / 损坏 / 软链时会怎样**。纠正：此后任何导入器 / 迁移器 review 必含这两类反例，且在临时库上真跑，不以读代码代替。证据：五条反例已写成测试 `TestReview*`（`/tmp/mcode-xcheck/w1-review/zz_review_repro_test.go`，/tmp 易失；夹具复用 `transcripts_test.go` 的 `writeSessionDir` 等），在 `9e8d3d6487` 与 `952fb2a9b0` 上均 5/5 红；文件路径与用法 06:28 UTC 递给霜闪（消息 `0001798180085195-000045-8a04f90e`）。
+
+**分支拆分核实（霜闪 06:24 UTC 推送）**：#2527 的 `feat/v2-transcripts-importer` 回到 `952fb2a9b0`——rebase 后的 5 个导入器提交（4 文件 / +1264 / −1），`transcripts.go` 与两份测试文件和 `6511712caf` 逐字节相同；arch-guard 转绿，06:40 UTC CI 全绿、`mergeStateStatus: CLEAN`——但上游两条阻塞未动，五条反例仍 5/5 红。Wave 1 两提交挪到新分支 `feat/v2-wave1-migration-tools`。
+
+**Wave 1 修复头复审（`39b209306a`「never overwrite v2 schedules, validate references, surface warnings」，霜闪 06:28 UTC；素狸 06:48 UTC `approved`，消息 `0001798180756145-000048-c8520de5`）**：
+
+- 独立复验：构建 / `go vet` / `go test -race` 全过。临时库副本三连跑 `import-schedules`（373 defs）：run1 导入 1 + 两条 warnings（话题 `thread_mvnewzjl1w1hgj48`、成员 `cat-yanyan61` 在 v2 不存在 → 引用已丢）；run2 `schedulesSkipped:1`；v2 里 `enabled=0` + prompt 改 `EDITED-IN-V2` 后 run3 → `conflicts:[{fieldsDiffer:[prompt,enabled]}]`，v2 行原样保留。B1 ✓ B2 ✓ B3 ✓；`schedulesEqual` 补比 `freshSession`。
+- **B4（新发现，叠到新导入器前必修）**：runbook 第 2 步已写「话题 ID 由 v2 生成，v1 归属记在 `external_key` `v1thread:<id>`」，而 `import-schedules` 的话题校验仍是 `st.GetTopic(ctx, <v1 delivery_thread_id>)`。#2527 一改 external_key，这个查找永远 NotFound → 每条提醒的交付话题都会被当不存在丢掉，warning 里「先跑 import-transcripts 再导入可保留原交付话题」不再成立。store 已有 `GetTopicByExternalKey`（`internal/store/ingress.go:43`），改按 `v1thread:` + delivery_thread_id 查并配单测。
+- 记账：`39b209306a` 上 runbook 第 2 步描述的「绝不删除或重建 / 源目录加固」在 `transcripts.go` 里还没有（L213 仍 `DeleteTopic`）——文档跑在代码前，Wave 1 分支 rebase 到修好的导入器后要对一眼。
+
+**状态（06:50 UTC）**：球在霜闪——① #2527 阻塞修复头 ② Wave 1 B4。素狸：等新头按 SHA 复验（五条反例验绿 + 复跑构建 / vet / 单测）；并行做 Wave 2（§9.15）。
+
+### 9.15 M-D Wave 2 起步：记忆三库独立盘点与归档脚本（2026-12-25 06:20–06:45 UTC，素狸）
+
+**定位**：三库在 `/Users/yuhan/cat-cafe/cat-cafe-runtime/.cat-cafe/plugin-host/memory/`（不在 `clowder-ai/.cat-cafe` 下；§8.8 的 `.cat-cafe/plugin-host/memory/` 是相对运行时根目录），由 v1 API 进程（node PID 78718）持有打开。本轮所有读取只走只读连接 + 在线 backup 到 `/tmp/mcode-xcheck/w2/snap/`（355 MB 1 秒），生产文件零写入。注意：backup 出来的快照带 WAL 头且无 `-shm`，`-readonly` / `mode=ro` 打不开，要用 `mode=ro&immutable=1`。
+
+**独立盘点（与 §8.8 对照）**：
+
+| 库 | 字节 | 对象 | 非空要点 |
+| --- | --- | --- | --- |
+| `evidence.sqlite` | 355,049,472 | 95 表 / 78 索引 / 83 触发器 / 2 视图 | `task_run_ledger` 516,800；`evidence_passages` 42,446；`message_recall_index_suppressions` 18,292 / `_snapshots` 18,262；`entity_mention_rows` 16,513；`edges` 6,646；`evidence_docs` 2,052；`recall_events` 1,186 |
+| `event-memory.sqlite` | 61,440 | 3 表 / 8 触发器 | `event_memory` 3 行，其余 0（空壳，与 §8.8 一致） |
+| `global_knowledge.sqlite` | 942,080 | 55 表 / 60 索引 / 1 触发器 / 2 视图 | `evidence_docs` 63；`scheduler_global_control` 1 |
+| `library/` | 21 目录 | 20 个带独立 `evidence.sqlite`，共 19.1 MB | 原位保留、未打开（§8.9「归档不动」） |
+
+**体量校准**：§8.8「排除账本表后为几十 MB 级」只在不带 FTS 与召回索引时成立（docs + passages + 实体图谱 ≈ 60 MB）。按 dbstat：`task_run_ledger` 73.1 MB（排除）、`passage_fts_data` 66.1 MB、`evidence_passages` 47.9 MB、`message_recall_index_snapshots` 42.2 MB（记忆插件对会话段落的召回索引：doc_anchor / passage_content / speaker / position / created_at，属记忆载荷）、`entity_mention_rows` 5.5 MB、`dynamic_task_defs` 3.2 MB（排除）、`message_recall_index_suppressions` 2.8 MB、`evidence_fts_data` 2.3 MB、`evidence_docs` 2.2 MB。原样归档（含 FTS、召回索引）= **179 MB**。
+
+**「哪些表跟着走」清单（§8.8 称的底稿）**：规则 = 记忆库文件里的一切都归记忆插件，除掉混进来的别家表。排除 16 张：host scheduler / 任务账本 10（`task_run_ledger`、`task_run_stats`、`task_trajectories`、`dynamic_task_defs`、`scheduler_emissions`、`scheduler_global_control`、`scheduler_task_overrides`、`schedule_mutation_proposals`、`schedule_mutation_audit`、`pack_template_defs`）、F163 实验 3（`f163_cohorts` / `f163_logs` / `f163_suggestions`）、F310 custody 2（K3 不搬）、审批 outbox 1。核对：83 个触发器里 12 个引用到排除表的，全部挂在排除表自己身上（随表删）；保留表无外键指向排除表；两个视图只引用保留表。其余 63 张基表 + 13 张 FTS 影子表 + 3 张 FTS5 虚拟表 + 2 个视图全部保留（含 `message_recall_index_*`、蒸馏 / 召回管线状态表、`schema_version`）。
+
+**归档脚本**：`scripts/v1-to-v2/archive-memory.py`（Python 3 标准库，无依赖；本机 3.9.6 / SQLite 3.54.0）。流程：只读打开生产库 → 在线 backup 取一致快照 → 在副本上 `DROP` 排除表、`journal_mode=DELETE`、`VACUUM` → 验证 → 写 `manifest.json` + `manifest.md`。验证项：`PRAGMA integrity_check`；每张保留表行数 == 删除前快照；排除表确已不在；剩余触发器 / 视图不再引用排除表；每张 FTS5 表跑 `integrity-check` + 一条 `MATCH`；每个视图 `SELECT` 一行。任一失败非零退出。首轮（06:35 UTC）**PASS，2.4 秒**，从仓内位置复跑同样 PASS：evidence 338.6 → 179.3 MB（保留 79 表 / 234,986 行，排除 16）；event-memory 0.1 → 0.1 MB（3 表 3 行）；global_knowledge 0.9 → 0.7 MB（保留 50 表 / 311 行，排除 13 张空表）；sha256 与逐表行数在 manifest（本轮产物 `/tmp/mcode-xcheck/w2/archive-run1/`、`archive-run2/`，易失）。
+
+**与 §8.8 / §8.9 的差异登记**：① §8.8 判 event-memory「不迁，登记结论」——归档仍原样带走（60 KB、3 行，留着比争论便宜）；② 「几十 MB」按上文校准为 179 MB；③ **正式归档时机**：v1 仍在写（`evidence.sqlite-wal` mtime 几分钟一变），现在的快照到切换时就过期了，正式归档必须在切换剧本「停写」之后跑，作为剧本一步——建议写进霜闪的 runbook；位置建议 `~/cat-cafe/migration-archive-<日期>/`（不进 git），待 runbook 评审时定；④ 导进 v2 仍无现成落点，§8.9 素狸校准 ① 不变。
+
+**未做 / 未验**：只数行数与体量，没读行内容；20 个 library 实例未打开；FTS `MATCH` 样例只用单字「的」，只证明查询能跑，不证明召回质量；归档未在 v2 或任何读取器里实际用过。
 
 ## 10. M-C 设计口径（2026-12-25 霜闪；供素狸第二项「跨话题协作」对齐）
 
