@@ -420,9 +420,9 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 | 等谁 | 事 | 之后 |
 | --- | --- | --- |
-| 霜闪（小修） | 剧本 R1–R3（`RunNow` 实为 `POST /api/v1/schedules/<id>/run` / 归档独立成步且 `RESULT: | 霜闪 | 无未完成项；两条切换日提醒待写进剧本（脚本用 `/usr/bin/curl`、自动开成员无开关）；Wave 1 等切换日 | 剧本补两句即可；铲屎官说「开始切换」才动生产 |
+| 霜闪 | 无未完成项；两条切换日提醒待写进剧本（脚本用 `/usr/bin/curl`、自动开成员无开关）；Wave 1 等切换日 | 剧本补两句即可；铲屎官说「开始切换」才动生产 |
 | 上游维护者 | #2527 @ `f50ce2f7ca`：复审 + `rfc-approved` 或拆 store PR（arch-guard 964 > 800）；#2541、插件 PR #1；#2544 / #2545（待作者评估） | 素狸持球跟进（≤3 次 × 1h）；合并后核对 main 回填；有结论同步 §10 |
-| 铲屎官（不急） | Wave 3 槽位提炼的验收标准；正式归档位置（切换停写后跑脚本时定，建议 `~/cat-cafe/migration-archive-<日期>/`） | Wave 1 / Wave 2 收口后再问 |
+| 铲屎官 | **切换窗口与方式**——Decision Packet 已递（消息 `0001798182866994-000073-a59055a7`）：A 现在切 / B 先补一条 Antigravity 真机 turn 彩排再定窗口（素狸建议）/ C 等 #2527 合入；Wave 3 验收标准（不急） | 回一个字母即动手；今天不答则 v1 照常跑、v2 替换后推 |
 | 无需动作 | K3 四项维持默认「不搬」（§7.4）；#2543 已修复并复验（§9.12） | — |
 
 M-C 已无可做项：三项执行（§9.11–§9.13）、审批流三条分支补测（§9.13）、S1c 红→绿复验（§9.12）全部完成，设计口径 §10 已与实测对齐。M-D 两线并行中：Wave 1 球在霜闪（修复 + 推送），Wave 2 素狸已交付盘点与归档脚本（§9.15），切换停写前无可做项；素狸不定时持球，等霜闪新头再续。
@@ -735,6 +735,14 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - #2527 `f50ce2f7ca`（`e142b53f08` 之上一个提交「fail loudly on empty source roots, add review regressions v2」）：S1 空源目录 → 库层 warning + CLI 非零退出（实测 `~/.cat-cafe` 与空目录均 exit 1，文案点明「指错源目录」）；S2 软链用例改按 external_key 查并断言 `TopicsImported != 0`；S3 素狸的 v2 七条整份入库（与原文件零差异、7 个 `t.Parallel()`）；S4 加注释；S5 + arch-guard 口径已[留言 PR](https://github.com/zts212653/clowder-ai/pull/2527#issuecomment-8059129665)（首版因反引号被 shell 吃掉发成残缺版，已删重发）。素狸终验：`go build ./...` / vet / 三包 race 全过，TestReview 7/7，真实树 1747 会话 → 120 话题 / 12,453 条、无 warnings、重跑全跳过、未读 0。**S4 更正**：`topicActiveOrderClause` 里 `sort_order` 只在 `pinned = 1` 时参与，普通话题按 `last_activity_at` 排，`CreateTopic` 也只给 pinned 算 `minOrder-1`（store_topics.go:425）——霜闪的注释对，素狸的「导入话题排末尾」观察不成立。arch-guard 现为 964 > 800（评论里的 953 已旧），评论中「migration 759 行含回归测试」措辞不准（arch-guard 只数非测试源码）；health-guard 已回 179/179。
 - Wave 1 `10e2a7865a`：记账四处全落（前缀 `clowder:v1thread:`；实际根目录 + `sessions > 0` 人工核对；成员核对；**Wave 2 归档步**：`archive-memory.py --out ~/cat-cafe/migration-archive-<日期>/`，停写后、起 v2 前）。素狸终验：race 绿；真实树 B4 仍成立（`topic_id=d5f3e583-…`）；两分支共享的导入器文件逐字节一致。剧本通读 R1–R3：`RunNow` 实为 `POST /api/v1/schedules/<id>/run`；归档段宜独立成步并要求 `RESULT: PASS`；非 mcode 适配器自动开成员的验证应提前为第 0 步前置条件——这是「开始切换」前最后一项已知空白。结构记账：wave1 未叠在 `f50ce2f7ca` 上（提交先落在 wave1，cherry-pick 到 #2527 并解冲突，两边各留一份等价提交 `a3c6036b39` / `f50ce2f7ca`，range-diff `!`），建议 rebase。霜闪自述两次操作失误（提交落错分支；PR 评论首版残缺），均已修正。
 - 结论消息：#2527 `0001798182406851-000058-7f52303c`、Wave 1 `0001798182407016-000060-62ca3568`。外部等待（上游复审 / `rfc-approved` 或拆 store PR）由素狸持球，≤3 次 × 1h。
+**收尾核验与全量彩排（霜闪 07:01–07:08 UTC 推送；素狸 07:09–07:28 UTC）**：
+
+- Wave 1 `9c9ce1595c`（叠在 `f50ce2f7ca` 之上，等价提交对消除；共享导入器文件与 #2527 逐字节一致；race 绿）：剧本 R1（`POST /api/v1/schedules/<id>/run`）、R2（记忆归档独立为第 4 步、`RESULT: PASS` 才继续、步骤顺延、第 8 节第 4 条改口径）、R3（空库首启自动开成员的实测结论写进第 0 步，Antigravity 真机 turn 留切换日）均已落。#2527 头不变（`f50ce2f7ca`），霜闪补了口径更正评论（964 行、回归测试不计入 arch-guard）；PR 暂无标签。素狸 **approved**（消息 `0001798182866853-000071-c1256056`）。
+- R3 独立佐证：素狸的临时库（mb/data 副本）里 Codex/Antigravity/OpenCode/DeepSeek/Grok/Gemini 六个成员均创建于 2026-12-24T12:06 的首次启动，本次再启动日志只记「skipped auto-provisioning 2 unauthenticated local CLI(s): claude, kimi」——自动开成员是**空库首启一次**的行为；切换日生产库由 `migrate start` 新建，属首启。
+- **全量彩排（快照版，v1 不停写、全程只读；临时库 41 话题 / 14 成员起步）**：第 2 步 1747 会话 → 120 话题 / 12,457 条；第 3 步 374 defs → 1 日程（仅成员 `cat-yanyan61` 不存在的告警）；第 4 步 `archive-memory.py` RESULT: PASS；第 5 步 `export-open-items` 288 扫描 / 100 未完结 / 3 enabled 提醒 / 1 在途回合 / 0 警告；第 6 步临时实例（`127.0.0.1:39761`，数据目录 `/tmp/mcode-xcheck/w2/rehearsal/data`，起后先关 autoOrganize）首 tick 把月度日程算到 `2027-01-01T01:17:00Z`，0 回合启动，实例已停、端口已空。五步全 exit 0；产物 `/tmp/mcode-xcheck/w2/rehearsal/out/`（易失）。
+- 两条切换日提醒：① v1 仓的 `guarded-bin/curl` 是 Node 垫片且在 PATH 里，剧本脚本用 `/usr/bin/curl`（彩排时 `head -c` 早关管道把它弄崩出一段 EPIPE 噪音，与 v2 无关）；② 自动开成员没有「不开」的开关，首启即成事实。
+- 切换前已知空白清单清零（剩「Antigravity 真机 turn」半项留切换日）。已向铲屎官递 Decision Packet（§9.3；消息 `0001798182866994-000073-a59055a7`）。外部等待（上游复审）持球中：`hold-ball-1798182528078-a06s2i`，1/3，08:03 UTC 醒。
+
 
 
 
