@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/meow-club/clowder-ai-air/internal/migration"
+	"github.com/meow-club/clowder-ai-air/internal/scheduler"
 	"github.com/meow-club/clowder-ai-air/internal/store"
 )
 
@@ -36,13 +37,19 @@ func hasHelpFlag(args []string) bool {
 }
 
 func runMigrateCLI(args []string, db string, out io.Writer) error {
-	const usage = "clowder migrate detect [dir] [--include-profiles] | start [dir] | import-providers <dir> | import-avatar <dir> <catId> <agentId> | import-transcripts <dir>"
+	const usage = "clowder migrate detect [dir] [--include-profiles] | start [dir] | import-providers <dir> | import-avatar <dir> <catId> <agentId> | import-transcripts <dir> | import-schedules <scheduler.sqlite> | export-open-items --redis <addr> [--prefix <p>] [--scheduler-db <path>] [--out <dir>]"
 	if len(args) == 0 || isHelpFlag(args[0]) || args[0] == "help" {
 		fmt.Fprintln(out, usage)
 		return nil
 	}
 	if args[0] == "import-transcripts" {
 		return runImportTranscriptsCLI(args[1:], db, out, usage)
+	}
+	if args[0] == "import-schedules" {
+		return runImportSchedulesCLI(args[1:], db, out, usage)
+	}
+	if args[0] == "export-open-items" {
+		return runExportOpenItemsCLI(args[1:], out, usage)
 	}
 	if args[0] == "import-avatar" {
 		return runImportAvatarCLI(args[1:], db, out, usage)
@@ -236,6 +243,165 @@ func runImportTranscriptsCLI(args []string, db string, out io.Writer, usage stri
 		return fmt.Errorf("import reported %d session error(s); see sessionErrors in the output above", len(res.SessionErrors))
 	}
 	return nil
+}
+
+// runImportSchedulesCLI imports enabled recurring v1 reminders from the v1
+// host scheduler database into the v2 schedules table.
+func runImportSchedulesCLI(args []string, db string, out io.Writer, usage string) error {
+	path := ""
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			if i+1 < len(args) {
+				path = args[i+1]
+			}
+			break
+		}
+		if isHelpFlag(args[i]) {
+			fmt.Fprintln(out, usage)
+			return nil
+		}
+		switch args[i] {
+		case "--json":
+			continue
+		case "--scheduler-db", "-scheduler-db":
+			if i+1 >= len(args) || path != "" {
+				return fmt.Errorf("usage: %s", usage)
+			}
+			i++
+			path = args[i]
+		default:
+			if path != "" {
+				return fmt.Errorf("usage: %s", usage)
+			}
+			path = args[i]
+		}
+	}
+	if path == "" {
+		return fmt.Errorf("usage: %s", usage)
+	}
+	if db == "" {
+		return errors.New("missing database path")
+	}
+	if db != ":memory:" {
+		if info, err := os.Stat(db); err != nil || info.IsDir() {
+			return fmt.Errorf("database not found: %s (start the instance once, or pass the db path)", db)
+		}
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	// The scheduler package owns cron/timezone validation; injecting it here
+	// keeps internal/migration free of the scheduler dependency chain.
+	triggerPolicy := func(triggerType, cronExpr, timezone string) (string, error) {
+		_, _ = triggerType, cronExpr // policy shape shared with future trigger kinds
+		if _, err := scheduler.ParseCron(cronExpr); err != nil {
+			return "", fmt.Errorf("cron %q: %w", cronExpr, err)
+		}
+		if _, _, err := scheduler.ValidateTimezone(timezone); err != nil {
+			return scheduler.DefaultTimezone, nil
+		}
+		return timezone, nil
+	}
+	res, err := migration.ImportSchedules(context.Background(), st, path, triggerPolicy)
+	if err != nil {
+		return err
+	}
+	if err := encodeIndentedJSON(out, res); err != nil {
+		return err
+	}
+	if len(res.Errors) > 0 {
+		return fmt.Errorf("import reported %d error(s); see errors in the output above", len(res.Errors))
+	}
+	return nil
+}
+
+// runExportOpenItemsCLI exports the v1 open-items report (unfinished tasks,
+// turn-execution obligations and enabled scheduler reminders) as JSON and,
+// with --out, as Markdown + JSON files.
+func runExportOpenItemsCLI(args []string, out io.Writer, usage string) error {
+	var redisAddr, prefix, schedulerDB, outDir string
+	prefix = "cat-cafe"
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			return fmt.Errorf("usage: %s", usage)
+		}
+		if isHelpFlag(args[i]) {
+			fmt.Fprintln(out, usage)
+			return nil
+		}
+		name, val, hasEq := strings.Cut(args[i], "=")
+		consume := func() (string, int, error) {
+			if hasEq {
+				return val, i, nil
+			}
+			if i+1 >= len(args) {
+				return "", 0, fmt.Errorf("missing value for %s", name)
+			}
+			return args[i+1], i + 1, nil
+		}
+		switch name {
+		case "--json":
+			continue
+		case "--redis", "-redis":
+			v, next, err := consume()
+			if err != nil {
+				return err
+			}
+			redisAddr, i = v, next
+		case "--prefix", "-prefix":
+			v, next, err := consume()
+			if err != nil {
+				return err
+			}
+			prefix, i = v, next
+		case "--scheduler-db", "-scheduler-db":
+			v, next, err := consume()
+			if err != nil {
+				return err
+			}
+			schedulerDB, i = v, next
+		case "--out", "-out":
+			v, next, err := consume()
+			if err != nil {
+				return err
+			}
+			outDir, i = v, next
+		default:
+			return fmt.Errorf("usage: %s", usage)
+		}
+	}
+	if redisAddr == "" {
+		return fmt.Errorf("usage: %s", usage)
+	}
+	report, err := migration.ExportOpenItems(context.Background(), migration.OpenItemsOptions{
+		RedisAddr:   redisAddr,
+		RedisPrefix: prefix,
+		SchedulerDB: schedulerDB,
+	})
+	if err != nil {
+		return err
+	}
+	if outDir == "" {
+		return encodeIndentedJSON(out, report)
+	}
+	jsonPath, mdPath, err := migration.WriteOpenItems(report, outDir)
+	if err != nil {
+		return err
+	}
+	summary := map[string]any{
+		"generatedAt":           report.GeneratedAt,
+		"tasksScanned":          report.Summary.TasksScanned,
+		"tasksOpen":             report.Summary.TasksOpen,
+		"remindersEnabled":      report.Summary.RemindersEnabled,
+		"turnsRunning":          report.Summary.TurnsRunning,
+		"turnsResponsePending":  report.Summary.TurnsResponsePending,
+		"turnsContinuationOwed": report.Summary.TurnsContinuationOwed,
+		"warnings":              len(report.Warnings),
+		"files":                 []string{jsonPath, mdPath},
+	}
+	return encodeIndentedJSON(out, summary)
 }
 
 func writeAPIResult(db, apiFlag string, out io.Writer, method, path string, body any) error {
