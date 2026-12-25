@@ -12,6 +12,8 @@ SQLite 以 `mode=ro&query_only=ON` 打开），不会改动 v1 的 Redis 与文�
 - v1 host scheduler 库路径已知：`<evidence.sqlite 同目录>/evidence.sqlite.scheduler.sqlite`。
 - 保底：v1 的 `dump.rdb` 与会话目录完整保留，v1 二进制随时可回启（只读兜底）。
 - v2 空库首启会自动把本机已登录 CLI 开成成员（2026-12-25 实测：Codex/Antigravity/OpenCode/DeepSeek/Grok/Gemini 6 个注册成功，未认证 claude/kimi 跳过；`peer list` 走通、空实例 `peer peek` 正确报 not found；Antigravity 档位为默认，真机 turn 留切换日抽查）。
+- **自动开成员没有「不开」的开关**：v2 生产库首启即按本机已登录 CLI 注册成员——切换日前先定好成员名单（含是否排除某些 CLI），起 v2 前调整本机登录状态即为控制手段。
+- v1 仓的 `guarded-bin/curl` 是 Node 垫片且在 PATH 里：本剧本及切换脚本里的 `curl` 一律写绝对路径 `/usr/bin/curl`，避免垫片管道行为引入噪音。
 
 ## 1. 停 v1 写入
 
@@ -79,7 +81,7 @@ v2 没有任务系统：这些活**不迁明细**，由人和猫对照清单在 
 
 ## 6. 启动 v2 并抽查
 
-启动 v2 实例后逐项抽查：
+启动 v2 实例后逐项抽查（**首启即注册成员，名单已在第 0 步定好**）：
 
 - `schedules`：数量与内容正确、`next_run_at` 已被调度器算出；对迁入的日程调 `POST /api/v1/schedules/<id>/run` 触发一次，验证投递链路。
 - topics：数量与演练基线一致；随机抽 3 个历史话题读消息；确认 attachment/引用渲染正常。
