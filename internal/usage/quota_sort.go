@@ -32,7 +32,7 @@ func quotaCardSortTier(c QuotaCard) int {
 		return 1
 	case "grok":
 		if plan == "" || plan == "free" {
-			return 1
+			return 2
 		}
 	}
 	if plan == "free" {
