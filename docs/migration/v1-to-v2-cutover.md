@@ -22,10 +22,11 @@ SQLite 以 `mode=ro&query_only=ON` 打开），不会改动 v1 的 Redis 与文�
 clowder migrate import-transcripts <v1 数据目录>
 ```
 
-- 一个 v1 thread → 一个 v2 topic，ID 由 v2 生成；v1 归属记在话题 external_key（`v1thread:<threadId>`）可追溯。
+- 一个 v1 thread → 一个 v2 topic，ID 由 v2 生成；v1 归属记在话题 external_key（`clowder:v1thread:<threadId>`）可追溯。
 - 已存在（按 external_key 判定）的话题一律跳过：导入器绝不删除或重建 v2 内容，v2 里续聊过的话题不受影响；
   建议在停写后一次跑全量，避免「先导后聊再补导」的增量场景。
 - 源目录加固：只认标记文件、符号链接不允许逃出根目录；错误文本先脱敏再落库。
+- 本机实际源根目录是 `~/cat-cafe/cat-cafe-runtime/data/transcripts`（不是 `~/.cat-cafe`）；空源目录已会非零退出，仍人工核对输出 `sessions > 0`。
 - 输出里的 `sessionErrors` 非空时命令以非零退出——处理完再继续，不要带错切换。
 
 ## 3. 定时任务导入（幂等）
@@ -42,7 +43,16 @@ clowder migrate import-schedules <path>/evidence.sqlite.scheduler.sqlite
 - 引用的成员/话题在 v2 不存在时丢引用并记 `warnings`——悬空的复用话题在 v2 每次触发都会硬报错；
   先跑第 2 步再导入可保留原交付话题。
 - 时区非法回落默认时区会进 `warnings`，月度任务请逐条核对。
+- 导入后逐条核对日程的成员：v1 cat ID 在 v2 不存在会被移除（今天真实的月度任务就是空成员），在 v2 补建成员后重跑导入或手工挂载。
 - 导入后 v2 调度器首个 tick 会自动算出 `next_run_at`，无需手工触发。
+
+停写后追加正式记忆归档（Wave 2，只读三库、逐表对账、出 manifest）：
+
+```bash
+python3 ~/cat-cafe/clowder-ai-docs/scripts/v1-to-v2/archive-memory.py --out ~/cat-cafe/migration-archive-$(date +%Y%m%d)/
+```
+
+v1 还在写时归档会过期，必须在停写之后、起 v2 之前执行。
 
 ## 4. 未完结清单导出
 
