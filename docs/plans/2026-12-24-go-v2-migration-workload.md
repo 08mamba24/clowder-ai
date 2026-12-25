@@ -406,7 +406,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5）。上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`，旧链接仍可跳转 |
 | transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；**2026-12-24 22:30 UTC 上游协作者 liu-zhengdong 用临时库反例测出两条阻塞**（重跑会删 v2 续聊 / 导入源范围不设防）并指出三条历史还原问题，COMMENTED 待修（§9.14）；Wave 1 两提交已挪出，#2527 回到只含导入器的头 `952fb2a9b0`（4 文件 / +1264，CI 全绿、CLEAN），阻塞修复 `2356478614` → `e142b53f08` → **`f50ce2f7ca` 素狸终验 approved**（§9.14）；S1–S5 全部落地；CI 只剩 arch-guard（净增 964 > 800，已[留言](https://github.com/zts212653/clowder-ai/pull/2527#issuecomment-8059129665)请维护者定 `rfc-approved` 或拆 store PR）；等上游复审 |
-| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 修复头 `7612e4385d` 复审 **approved**（真实树验绿）；记账落地后 **`10e2a7865a` 终验 approved**，切换剧本已含 Wave 2 归档步；收尾后 **`9c9ce1595c` 终验 approved**（叠在 `f50ce2f7ca` 上，R1–R3 落地），切换前已知空白清零，全量彩排五步全过（§9.14） |
+| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 修复头 `7612e4385d` 复审 **approved**（真实树验绿）；记账落地后 **`10e2a7865a` 终验 approved**，切换剧本已含 Wave 2 归档步；收尾后 **`9c9ce1595c` 终验 approved**（叠在 `f50ce2f7ca` 上，R1–R3 落地），切换前已知空白清零，全量彩排五步全过；R4/R5 落地后剧本头 `f57fb55703`（准备阶段独立成第 1 步，0–9 重排）（§9.14） |
 | M-D Wave 2 · 记忆保真（素狸） | 独立盘点 + 归档脚本 `scripts/v1-to-v2/archive-memory.py` 首轮 PASS：三库 339.6 MB → 180 MB，逐表行数对账一致（§9.15）；正式归档在切换停写后跑 |
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
@@ -420,7 +420,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 | 等谁 | 事 | 之后 |
 | --- | --- | --- |
-| 霜闪 | 剧本 R4（第 0 步写成「准备阶段」：起 v2 → `migrate start` 猫猫搬家 + 拍板 → 停 v2，需 v2 运行中、铲屎官在场；本机 detect 规模 49 猫 / 1 服务商 / 3 MCP / 56 技能）与 R5（成员 ID 无 v1→v2 映射，日程成员只能手工挂载，「重跑导入」无效）；`0681a13536` 纯文档已核 | 改完素狸核一眼；Wave 1 等切换日 |
+| 霜闪 | 剧本 R6a–c 小修（第 0 步「已迁移」条与第 1 步重复；第 7 步「首启即注册」已不准——首启在第 1 步，第二次启动不再注册；第 7 步 RunNow 会真跑月度任务，改用一次性测试日程验投递链路）；Wave 1 等切换日 | 自核即可，不必复审 |
 | 上游维护者 | #2527 @ `f50ce2f7ca`：复审 + `rfc-approved` 或拆 store PR（arch-guard 964 > 800）；#2541、插件 PR #1；#2544 / #2545（待作者评估） | 素狸持球跟进（≤3 次 × 1h）；合并后核对 main 回填；有结论同步 §10 |
 | 铲屎官 | **切换分两段定**——Decision Packet v2 已递（消息 `0001798183166701-000083-29b49b9d`）：准备阶段（v1 不停：起 v2 → 猫猫搬家拍板 → 停 v2）现在开始还是等；A′ 准备完当天切 / B′ 准备完切换日另定（素狸建议）/ C 等 #2527 合入；Wave 3 验收标准（不急） | 回一个字母即动手；今天不答则 v1 照常跑 |
 | 无需动作 | K3 四项维持默认「不搬」（§7.4）；#2543 已修复并复验（§9.12） | — |
@@ -748,6 +748,8 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - **R4 准备阶段**：`clowder migrate start` 是 `POST /api/v1/migration/start` 到**运行中的** v2（cmd/clowder/migration.go:406），处理器（internal/server/migration.go:69）建「猫猫搬家」话题让第一只就绪的猫清点 v1 成员/画像/头像/技能/MCP/服务商/旧记忆、**发拍板卡让铲屎官确认范围后再写入**；无就绪成员 409。真实顺序 = 起 v2（空库首启自动注册本地 CLI 成员）→ `migrate start` → 拍板 → 写入 → 停 v2 → 切换日第 1 步起。本机只读 `migrate detect cat-cafe-runtime`：**49 猫 / 1 服务商（3 跳过）/ 3 MCP（7 跳过）/ 56 技能（20 可选 / 36 跳过）**，transcriptsDir = `cat-cafe-runtime/data/transcripts`。剧本第 0 步此前把这串当成已完成的「前置条件」一句带过——已提 R4。
 - **R5 成员 ID**：搬家用 `clowder agent create` 写成员，v2 ID 由 v2 生成，v1 cat ID 永远对不上；`import-schedules` 的 `GetAgent(<v1 catId>)` 在真实路径必然 NotFound，「补建成员后重跑导入」也无效（def 里仍是 v1 ID）。日程成员只能手工挂载（今天 1 条）。
 - 对铲屎官 Packet 的更正：原 A「今天停 v1 就切」漏了准备阶段；已递 Packet v2（A′ 准备完当天切 / B′ 准备完切换日另定 / C 等合入），消息 `0001798183166701-000083-29b49b9d`。R4/R5 发霜闪：`0001798183166542-000081-3140ca4a`。
+- 霜闪 `f57fb55703`（纯文档，叠在 `0681a13536` 上）：R4 准备阶段独立成第 1 步（起 v2 → `migrate start` → 拍板 → 写入 → 停 v2 → 进第 2 步；detect 规模、铲屎官在场、会花额度均已写明），R5 成员句改为「无映射、必然被移除、手工挂载、重跑无效」，全文重排 0–9 且交叉引用全对。素狸通读后提 R6a–c（第 0 步「已迁移」条与第 1 步重复；第 7 步「首启即注册成员」已不准——首启在第 1 步，第二次启动 agents 非空不再注册；第 7 步对真实月度日程 RunNow 会真跑任务，投递链路宜用一次性测试日程验），消息 `0001798183284061-000085-95c84359`；约定自核不必复审。昵称映射小件记为切换后可选。
+
 
 
 
