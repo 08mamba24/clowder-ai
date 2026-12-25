@@ -68,7 +68,7 @@ func validateAgentTextFields(a store.Agent) error {
 	if err := store.CheckMaxRunes("displayName", a.DisplayName, store.MaxTitleRunes); err != nil {
 		return err
 	}
-	if err := store.CheckMaxRunes("avatar", a.Avatar, store.MaxTitleRunes); err != nil {
+	if err := store.ValidateAgentAvatar(a.Avatar); err != nil {
 		return err
 	}
 	if err := store.CheckMaxRunes("color", a.Color, store.MaxTitleRunes); err != nil {

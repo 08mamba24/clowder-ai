@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -721,5 +722,74 @@ func TestGetAgentTemplatesAPIAndADR019ProfileBoundary(t *testing.T) {
 	}
 	if afterProfPatch.Profile.Personality != role.Personality {
 		t.Fatalf("expected personality preserved %q, got %q", role.Personality, afterProfPatch.Profile.Personality)
+	}
+}
+
+func TestPatchAgentCustomDataURLAvatar(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "agents-avatar.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	reg := runtime.NewDefaultRegistry()
+	eng := engine.New(st, reg)
+	srv := New(st, eng, reg)
+	defer srv.Close()
+
+	ag, err := st.CreateAgent(t.Context(), store.Agent{
+		ID:          "avatar-member",
+		Name:        "头像测试",
+		DisplayName: "头像测试",
+		CustomName:  true,
+		Adapter:     "codex",
+		Available:   true,
+	})
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+
+	// Build a valid WebP RIFF/VP8 payload > MaxTitleRunes (200) to confirm custom data URLs succeed.
+	payload := make([]byte, 240)
+	copy(payload[0:4], "RIFF")
+	// riffSize = len(payload) - 8 = 232 (little endian)
+	payload[4] = byte(len(payload) - 8)
+	copy(payload[8:12], "WEBP")
+	copy(payload[12:16], "VP8 ")
+	validWebP := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(payload)
+	if len(validWebP) <= store.MaxTitleRunes {
+		t.Fatalf("test fixture too short: %d", len(validWebP))
+	}
+
+	patch := func(avatar string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{"avatar": avatar})
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/agents/"+ag.ID, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := patch(validWebP); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH valid WebP data URL failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	got, err := st.GetAgent(t.Context(), ag.ID)
+	if err != nil || got.Avatar != validWebP {
+		t.Fatalf("expected persisted WebP data URL, got err=%v len=%d", err, len(got.Avatar))
+	}
+
+	for _, bad := range []struct {
+		name   string
+		avatar string
+	}{
+		{"svg", "data:image/svg+xml,<svg onload=alert(1)>"},
+		{"oversized_data", "data:image/png;base64," + strings.Repeat("A", store.MaxAgentAvatarBytes+64)},
+		{"long_non_data", "/avatars/family/" + strings.Repeat("a", store.MaxTitleRunes) + ".webp"},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			if rec := patch(bad.avatar); rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %s, got %d body=%s", bad.name, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

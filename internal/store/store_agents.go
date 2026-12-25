@@ -398,6 +398,26 @@ func (s *Store) GetAgent(ctx context.Context, id string) (Agent, error) {
 	return a, err
 }
 
+// MaxAgentAvatarBytes caps uploaded data:image/* base64 agent avatars
+// (aligned with migration.MaxAvatarDataURLBytes: 64 KiB).
+const MaxAgentAvatarBytes = 64 << 10
+
+// ValidateAgentAvatar validates an agent avatar value.
+// Custom raster data URLs (PNG/JPEG/WebP) are validated via SanitizeAvatarDataURL up to
+// MaxAgentAvatarBytes; all other data: URIs (such as SVG) are rejected; non-data identifiers
+// and paths remain capped at MaxTitleRunes.
+func ValidateAgentAvatar(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if strings.HasPrefix(strings.ToLower(s), "data:") {
+		_, err := SanitizeAvatarDataURL(s, MaxAgentAvatarBytes)
+		return err
+	}
+	return CheckMaxRunes("avatar", raw, MaxTitleRunes)
+}
+
 func validateAgentFields(a Agent) error {
 	if err := CheckMaxRunes("name", a.Name, MaxTitleRunes); err != nil {
 		return err
@@ -405,7 +425,7 @@ func validateAgentFields(a Agent) error {
 	if err := CheckMaxRunes("displayName", a.DisplayName, MaxTitleRunes); err != nil {
 		return err
 	}
-	if err := CheckMaxRunes("avatar", a.Avatar, MaxTitleRunes); err != nil {
+	if err := ValidateAgentAvatar(a.Avatar); err != nil {
 		return err
 	}
 	if err := CheckMaxRunes("color", a.Color, MaxTitleRunes); err != nil {
