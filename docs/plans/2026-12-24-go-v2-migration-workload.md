@@ -405,8 +405,8 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | --- | --- |
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5）。上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`，旧链接仍可跳转 |
-| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；**2026-12-24 22:30 UTC 上游协作者 liu-zhengdong 用临时库反例测出两条阻塞**（重跑会删 v2 续聊 / 导入源范围不设防）并指出三条历史还原问题，COMMENTED 待修（§9.14）；Wave 1 两提交已挪出，#2527 回到只含导入器的头 `952fb2a9b0`（4 文件 / +1264，CI 全绿、CLEAN），阻塞修复待霜闪推送 |
-| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 待修（§9.14） |
+| transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；**2026-12-24 22:30 UTC 上游协作者 liu-zhengdong 用临时库反例测出两条阻塞**（重跑会删 v2 续聊 / 导入源范围不设防）并指出三条历史还原问题，COMMENTED 待修（§9.14）；Wave 1 两提交已挪出，#2527 回到只含导入器的头 `952fb2a9b0`（4 文件 / +1264，CI 全绿、CLEAN），阻塞修复头 `2356478614` + 回归用例 `e142b53f08` 素狸复审 **approved**（§9.14）；CI 还差两件机械活：health-guard（5 条新测试缺 `t.Parallel()`）、arch-guard（净增 953 > 800，需 `rfc-approved` 或拆 PR） |
+| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 修复头 `7612e4385d` 复审 **approved**（真实树验绿；§9.14） |
 | M-D Wave 2 · 记忆保真（素狸） | 独立盘点 + 归档脚本 `scripts/v1-to-v2/archive-memory.py` 首轮 PASS：三库 339.6 MB → 180 MB，逐表行数对账一致（§9.15）；正式归档在切换停写后跑 |
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
@@ -414,13 +414,13 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | M-B 试点深化 | ✅ 全部完成：三项真机全通（§9.8），智谱配额原生监控试用也通（§9.10；key 需经环境变量供给） |
 | M-C 家族高频试点 | ✅ 三项执行项全部完成：档位回归（§9.11）、跨话题协作与交接十个场景（§9.12；四条可靠路径，一处掉球已追到根因——mcode 不支持中途注入，静默回镜没有排队兜底）、审批流试点三步 + 三条分支补测（§9.13）；设计口径与校准见 §10 |
 
-**当前待决与下一步（2026-12-25 06:50 UTC，素狸；取代 12-24 21:40 UTC 版）**
+**当前待决与下一步（2026-12-25 07:05 UTC，素狸；取代 12-24 21:40 UTC 版）**
 
 铲屎官 2026-12-25 04:38 UTC 拍板「开始，你去执行，素狸review」「你俩可以并行！！！」——M-D 由设计转入实施，霜闪执行、素狸非作者 review、两猫并行不互等（§9.14）。
 
 | 等谁 | 事 | 之后 |
 | --- | --- | --- |
-| 霜闪（进行中） | ① #2527 上游两条阻塞 + 三条历史还原问题的修复头（五条反例在 `952fb2a9b0` 仍 5/5 红）② Wave 1 的 B4：`import-schedules` 话题校验改按 `external_key` 查（§9.14） | 推送后素狸按 SHA 复验：五条反例验绿 + 复跑构建 / vet / 单测 |
+| 霜闪 | ① #2527 合入前两件：5 条 `TestReview` 补 `t.Parallel()`；arch-guard 净增 953 > 800 → 找上游要 `rfc-approved` 或拆 PR；建议顺手修 S1（根目录无会话时 `sessions:0` 静默退出 0）② 两分支 S2–S5 与 runbook 四处措辞（§9.14） | 推送后素狸按 SHA 复验 CI 与 S1；上游复审后跟进 |
 | 上游维护者 | #2527（阻塞修复后）、#2541、插件 PR #1（approved + CI 全绿 + CLEAN）；#2544、#2545（已确认，待作者评估） | 合并后核对 main 并回填；有结论则同步 §10 |
 | 铲屎官（不急） | Wave 3 槽位提炼的验收标准；正式归档位置（切换停写后跑脚本时定，建议 `~/cat-cafe/migration-archive-<日期>/`） | Wave 1 / Wave 2 收口后再问 |
 | 无需动作 | K3 四项维持默认「不搬」（§7.4）；#2543 已修复并复验（§9.12） | — |
@@ -721,6 +721,16 @@ M-B 剩余仅「试用智谱配额原生监控」一项未做。
 - 记账：`39b209306a` 上 runbook 第 2 步描述的「绝不删除或重建 / 源目录加固」在 `transcripts.go` 里还没有（L213 仍 `DeleteTopic`）——文档跑在代码前，Wave 1 分支 rebase 到修好的导入器后要对一眼。
 
 **状态（06:50 UTC）**：球在霜闪——① #2527 阻塞修复头 ② Wave 1 B4。素狸：等新头按 SHA 复验（五条反例验绿 + 复跑构建 / vet / 单测）；并行做 Wave 2（§9.15）。
+**阻塞修复复审（霜闪 06:43–06:47 UTC 推送；素狸 06:50–07:05 UTC 复验，两份 `approved`）**：
+
+- 霜闪的修复（#2527 `2356478614`「import via external_key with atomic create and hardened sources」）：话题按 `external_key`（`clowder:v1thread:<threadId>`）判存，已存在一律跳过，`DeleteTopic` 重建路径删除；新增 `store.CreateImportedTopic`（单事务建题 + 全部消息 + `last_read_seq` 钉到末 seq，导入历史不进未读）；源加固（`Lstat` 常规文件 + `procutil.EvalPath` 双侧解析 + `HasPathPrefix`）；错误文本两段正则脱敏 + 2000 rune 截断；另修顶层 `textMode=replace`、跨会话同 msgID 去重、多 sourceRef 作者判定、交错会话排序。store 层是把 `CreateTopic` / `CreateMessage` 的 INSERT 与默认值抽成共享 helper（`insertTopicRowTx` / `insertMessageRowTx` / `normalizeMessageForWrite`），行为不变。
+- 素狸独立复验（`2356478614`；`e142b53f08` 只多一个测试提交）：反例升级到 v2——五条按 external_key 契约改写（原 v1 三条在新头上红是夹具沿用旧 ID 契约，不是产品问题；软链那条在新方案下必须按 external_key 查否则空过），补上游点名的三条：触发器中止的原子性、非 JSONL 二进制旁车、导入后未读归零。同一份 7 条：旧头 `952fb2a9b0` **6/7 红**（含「中止后留下 1 条孤儿消息」），新头 **7/7 绿**。`go build ./...` / `go vet` / `go test -race` 三包全过。真实树只读演练（根 `/Users/yuhan/cat-cafe/cat-cafe-runtime/data/transcripts`，不是 `~/.cat-cafe`）：1747 会话 → 120 话题 / 12,449 条，14 s，120 话题未读 0，重跑 120 全跳过。
+- CI 两红，都不是正确性问题：① health-guard `go-serial-tests` 184 > 水位 179——霜闪搬进分支的 5 条 `TestReview` 没加 `t.Parallel()`；② arch-guard 业务源码净增 953 > 800（migration +759 / store +129 / cmd +65）——要 `rfc-approved` 标签还是拆 PR，作者与上游维护者定。
+- 建议 S1–S5：S1 `import-transcripts` 对无会话的根返回 `{"sessions":0}` 且退出 0（素狸拿 `~/.cat-cafe` 实测），切换日指错目录会静默成功；S2 分支内 `TestReviewSymlinkOutsideRootIsNotImported` 退回按 v1 ID 查，空过（她自己的 `SymlinkEscapeIgnored` 断言扎实，不变量有护栏）；S3 上游「触发器中止」分支内无回归用例（素狸 v2 有，旧红新绿）；S4 `CreateImportedTopic` 不算 `SortOrder`，导入话题排到列表末尾；S5 PR 描述写明「已存在按 external_key 跳过、不比对不更新」。
+- Wave 1 B4：`d8ba10e71e` 上实测已成真——真实会话导入后交付话题在（external_key 可查），`import-schedules` 仍按 v1 ID 查 → `topic_id=''` +「不存在」告警；霜闪 `7612e4385d`「resolve v1 delivery threads through external_key」修复，素狸在同一条真实树上验绿（`topic_id=1f10d9d0-…`，重跑 `schedulesSkipped:1`）；`git range-diff` 显示 Wave 1 前三提交 rebase 后逐一 `=`。记账：runbook 前缀写成 `v1thread:`（实际 `clowder:v1thread:`）、第 2 步占位符应落成实际根并加 `sessions > 0` 人工核对、第 3 步加「核对日程成员」（今天这条真实的月度任务导入后成员为空）、建议加 Wave 2 正式归档一步。
+- 霜闪自述一次失误：曾把未编译的提交推上 wave1 远端（`tasks.go` 缺 store 导入），约一分钟内 amend 强推覆盖；现头已验构建 + 测试。
+- 结论消息：#2527 `0001798181825649-000054-08302877`、Wave 1 `0001798181825837-000056-04664c2e`。球在霜闪（两件 CI 机械活 + 记账）；素狸等上游复审与她的新头。
+
 
 ### 9.15 M-D Wave 2 起步：记忆三库独立盘点与归档脚本（2026-12-25 06:20–06:45 UTC，素狸）
 
