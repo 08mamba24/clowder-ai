@@ -7,7 +7,7 @@ SQLite 以 `mode=ro&query_only=ON` 打开），不会改动 v1 的 Redis 与文�
 ## 0. 前置条件
 
 - v2 二进制已从本分支构建：`go build -trimpath -o bin/clowder ./cmd/clowder`。
-- v1 实例的账号/成员/Provider 已迁移（`clowder migrate detect` / `start` / `import-providers`，见 CLAUDE.md 迁移章）。
+- 成员/服务商迁移在第 1 步完成（需要 v2 运行中，不是离线前置）。
 - v1 Redis 处于运行状态且可读（默认 `127.0.0.1:6399`，键前缀 `cat-cafe`）。
 - v1 host scheduler 库路径已知：`<evidence.sqlite 同目录>/evidence.sqlite.scheduler.sqlite`。
 - 保底：v1 的 `dump.rdb` 与会话目录完整保留，v1 二进制随时可回启（只读兜底）。
@@ -92,13 +92,13 @@ v2 没有任务系统：这些活**不迁明细**，由人和猫对照清单在 
 
 ## 7. 启动 v2 并抽查
 
-启动 v2 实例后逐项抽查（**首启即注册成员，名单已在第 0 步定好**）：
+启动 v2 实例后逐项抽查（**成员已在第 1 步首启注册并经「猫猫搬家」补齐；本次是再次启动，agents 非空不会重复自动注册**——名单在第 0 步已定）：
 
-- `schedules`：数量与内容正确、`next_run_at` 已被调度器算出；对迁入的日程调 `POST /api/v1/schedules/<id>/run` 触发一次，验证投递链路。
+- `schedules`：数量与内容正确、`next_run_at` 已被调度器算出；投递链路用一条**一次性测试日程**（prompt 写「回复 OK」）调 `POST /api/v1/schedules/<id>/run` 触发验证——迁入的真实日程（如 DSH 双仓维护）只核 `next_run_at`，不真跑（会执行 watch 脚本、可能动 PR）。
 - topics：数量与演练基线一致；随机抽 3 个历史话题读消息；确认 attachment/引用渲染正常。
 - open-items 清单逐条过：仍需继续的活在 v2 建话题/日程；已收口的标记关闭。
 - 一次性提醒（`oneShotReminders`）逐条处置，不遗留。
-- 成员自动注册与 peer 链路已在第 0 步预验；切换日补一轮 Antigravity 真机 turn 抽查。
+- 成员自动注册与 peer 链路已在第 1 步预验；切换日补一轮 Antigravity 真机 turn 抽查。
 
 ## 8. 观察期与回滚
 
