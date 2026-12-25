@@ -406,7 +406,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 | M-A 档位丢失 | ✅ 结案（§9.1） |
 | #12 mcode 正式插件 | PR 已提，等上游维护者；霜闪已 Approve（§9.5）。上游 README（#2528）注明插件仓已更名为 `cat-cafe-plugins`，旧链接仍可跳转 |
 | transcripts 导入器（霜闪） | [#2527](https://github.com/zts212653/clowder-ai/pull/2527) 已 review：changes_requested（§9.4）；三轮复审后 **approved**（`3c4c9dc03e`，§9.7）；霜闪已 rebase 到 main `00987c2ee4`，新 head `6511712caf` 只差 rebase（完整导入逐行等价），approved 已挪到新头（§9.10）；**2026-12-24 22:30 UTC 上游协作者 liu-zhengdong 用临时库反例测出两条阻塞**（重跑会删 v2 续聊 / 导入源范围不设防）并指出三条历史还原问题，COMMENTED 待修（§9.14）；Wave 1 两提交已挪出，#2527 回到只含导入器的头 `952fb2a9b0`（4 文件 / +1264，CI 全绿、CLEAN），阻塞修复 `2356478614` → `e142b53f08` → **`f50ce2f7ca` 素狸终验 approved**（§9.14）；S1–S5 全部落地；CI 只剩 arch-guard（净增 964 > 800，已[留言](https://github.com/zts212653/clowder-ai/pull/2527#issuecomment-8059129665)请维护者定 `rfc-approved` 或拆 store PR）；等上游复审 |
-| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 修复头 `7612e4385d` 复审 **approved**（真实树验绿）；记账落地后 **`10e2a7865a` 终验 approved**，切换剧本已含 Wave 2 归档步（§9.14） |
+| M-D Wave 1 · 切换闭环（霜闪执行 / 素狸 review） | 代码落地：`clowder migrate import-schedules` + `export-open-items` + 切换剧本，分支 `feat/v2-wave1-migration-tools`；首轮 changes_requested（B1–B3），修复头 `39b209306a` 复审 **approved**，B4 修复头 `7612e4385d` 复审 **approved**（真实树验绿）；记账落地后 **`10e2a7865a` 终验 approved**，切换剧本已含 Wave 2 归档步；收尾后 **`9c9ce1595c` 终验 approved**（叠在 `f50ce2f7ca` 上，R1–R3 落地），切换前已知空白清零，全量彩排五步全过（§9.14） |
 | M-D Wave 2 · 记忆保真（素狸） | 独立盘点 + 归档脚本 `scripts/v1-to-v2/archive-memory.py` 首轮 PASS：三库 339.6 MB → 180 MB，逐表行数对账一致（§9.15）；正式归档在切换停写后跑 |
 | 测试泄漏修复（霜闪） | [#2541](https://github.com/zts212653/clowder-ai/pull/2541) 增量复审后 **approved**（`2a6b0b0e69`，含懒初始化 fail-closed 加固与守卫测试，§9.10）；CI 全绿；等维护者合并 |
 | 上游 v1（10 PR + 11 issue） | 全绿静置，等维护者 |
@@ -420,7 +420,7 @@ M-A（issue 先行，当天可做）→ M-B（并行）→ M-C（M-A 落地后�
 
 | 等谁 | 事 | 之后 |
 | --- | --- | --- |
-| 霜闪（小修） | 剧本 R1–R3（`RunNow` 实为 `POST /api/v1/schedules/<id>/run` / 归档独立成步且 `RESULT: PASS` 才继续 / 非 mcode 适配器自动开成员的验证提前为第 0 步前置条件）与 wave1 rebase 到 `f50ce2f7ca`；「开始切换」前最后一项已知验证：非 mcode 适配器在 v2 的自动开成员路径 | 改完素狸核一眼；铲屎官说「开始切换」才动生产 |
+| 霜闪（小修） | 剧本 R1–R3（`RunNow` 实为 `POST /api/v1/schedules/<id>/run` / 归档独立成步且 `RESULT: | 霜闪 | 无未完成项；两条切换日提醒待写进剧本（脚本用 `/usr/bin/curl`、自动开成员无开关）；Wave 1 等切换日 | 剧本补两句即可；铲屎官说「开始切换」才动生产 |
 | 上游维护者 | #2527 @ `f50ce2f7ca`：复审 + `rfc-approved` 或拆 store PR（arch-guard 964 > 800）；#2541、插件 PR #1；#2544 / #2545（待作者评估） | 素狸持球跟进（≤3 次 × 1h）；合并后核对 main 回填；有结论同步 §10 |
 | 铲屎官（不急） | Wave 3 槽位提炼的验收标准；正式归档位置（切换停写后跑脚本时定，建议 `~/cat-cafe/migration-archive-<日期>/`） | Wave 1 / Wave 2 收口后再问 |
 | 无需动作 | K3 四项维持默认「不搬」（§7.4）；#2543 已修复并复验（§9.12） | — |
