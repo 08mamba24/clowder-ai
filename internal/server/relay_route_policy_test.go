@@ -226,6 +226,7 @@ var relayRoutePolicyTable = map[string]relayRoutePolicy{
 	// --- Topic Interactions, Approvals, Queue, SSE, Storage & Attachments ---
 	"GET /api/v1/events":                                relayPolicyAllowedSSE,
 	"GET /api/v1/topics/{id}/messages":                  relayPolicyAllowed,
+	"GET /api/v1/topics/{id}/message-search":            relayPolicyLocalOnly,
 	"GET /api/v1/topics/{id}/messages/{msgId}/steps":    relayPolicyAllowed,
 	"POST /api/v1/topics/{id}/messages":                 relayPolicyAllowed,
 	"POST /api/v1/topics/{id}/dm":                       relayPolicyLocalOnly,
@@ -239,7 +240,9 @@ var relayRoutePolicyTable = map[string]relayRoutePolicy{
 	"GET /api/v1/inbox":                                 relayPolicyAllowed,
 	"GET /api/v1/approvals":                             relayPolicyAllowed,
 	"POST /api/v1/approvals":                            relayPolicyLocalOnly,
+	"GET /api/v1/approvals/{id}/evolution":              relayPolicyLocalOnly,
 	"POST /api/v1/approvals/{id}/resolve":               relayPolicyAllowed,
+	"POST /api/v1/approvals/{id}/undo":                  relayPolicyLocalOnly,
 	"POST /api/v1/approvals/{id}/cancel":                relayPolicyAllowed,
 	"POST /api/v1/topics/{id}/routing/preview":          relayPolicyAllowed,
 	"GET /api/v1/topics/{id}/queue":                     relayPolicyAllowed,

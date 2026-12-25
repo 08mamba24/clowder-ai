@@ -199,6 +199,7 @@ func (s *Server) registerTopicInteractionRoutes() {
 	// Messages, peer DMs, human ping, read/dismiss, routing preview, cancel, and SSE streams
 	s.mux.HandleFunc("GET /api/v1/events", s.handleGlobalEvents)
 	s.mux.HandleFunc("GET /api/v1/topics/{id}/messages", s.handleListMessages)
+	s.mux.HandleFunc("GET /api/v1/topics/{id}/message-search", s.handleTopicMessageSearch)
 	s.mux.HandleFunc("GET /api/v1/topics/{id}/messages/{msgId}/steps", s.handleGetMessageSteps)
 	s.mux.HandleFunc("POST /api/v1/topics/{id}/messages", s.handlePostMessage)
 	s.mux.HandleFunc("POST /api/v1/topics/{id}/dm", s.handleSendPeerDM)
@@ -213,7 +214,9 @@ func (s *Server) registerTopicInteractionRoutes() {
 	s.mux.HandleFunc("GET /api/v1/inbox", s.handleGetInbox)
 	s.mux.HandleFunc("GET /api/v1/approvals", s.handleListApprovals)
 	s.mux.HandleFunc("POST /api/v1/approvals", s.handleCreateApproval)
+	s.mux.HandleFunc("GET /api/v1/approvals/{id}/evolution", s.handleGetApprovalEvolution)
 	s.mux.HandleFunc("POST /api/v1/approvals/{id}/resolve", s.handleResolveApproval)
+	s.mux.HandleFunc("POST /api/v1/approvals/{id}/undo", s.handleUndoApproval)
 	s.mux.HandleFunc("POST /api/v1/approvals/{id}/cancel", s.handleCancelApproval)
 	s.mux.HandleFunc("POST /api/v1/topics/{id}/routing/preview", s.handlePreviewRouting)
 	s.mux.HandleFunc("GET /api/v1/topics/{id}/queue", s.handleGetTopicQueue)
