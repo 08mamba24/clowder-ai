@@ -218,6 +218,9 @@ func isolateQuotaServiceForTest(t *testing.T, st *store.Store) *QuotaService {
 	qs.piAgentDirFn = func() string { return emptyDir }
 	qs.openCodeAuthPathFn = func() string { return "" }
 	qs.envLookupFn = func(string) string { return "" }
+	// F003: 镜像探针默认读真实 ~/.config/usage-monitor/usage.json，测试一律断开，
+	// 需要快照的用例显式注入自己的夹具路径。
+	qs.usageMonitorPathFn = func() string { return "" }
 
 	return qs
 }

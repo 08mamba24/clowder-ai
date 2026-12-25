@@ -140,18 +140,22 @@ var (
 )
 
 // BuiltinQuotaSpecs returns the exhaustive ordered list of quota specs aligned with
-// runtime.BuiltinSpecs() plus standalone upstream plans (zai).
+// runtime.BuiltinSpecs() plus standalone upstream plans (zai) and the read-only
+// usage-monitor mirror cards (F003).
+// 注：Go 复合字面量不支持 slice 展开（... 仅用于 variadic 调用），因此镜像表在
+// 此处拼接到字面量之后，而不是写进 builtinQuotaSpecs 字面量本身。
 func BuiltinQuotaSpecs() []QuotaSpec {
-	out := make([]QuotaSpec, len(builtinQuotaSpecs))
-	for i, sp := range builtinQuotaSpecs {
+	out := make([]QuotaSpec, 0, len(builtinQuotaSpecs)+len(usageMonitorMirrors))
+	for _, sp := range builtinQuotaSpecs {
 		if len(sp.Aliases) > 0 {
 			sp.Aliases = append([]string(nil), sp.Aliases...)
 		}
 		if len(sp.InvalidateProviders) > 0 {
 			sp.InvalidateProviders = append([]string(nil), sp.InvalidateProviders...)
 		}
-		out[i] = sp
+		out = append(out, sp)
 	}
+	out = append(out, usageMonitorMirrorSpecs()...)
 	return out
 }
 

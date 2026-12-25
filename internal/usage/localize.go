@@ -44,6 +44,9 @@ var quotaLabelEn = map[string]string{
 	"月度共享额度":             "Monthly shared quota",
 	"已用占比":               "Usage share",
 	"Pi · 第三方 Agent 共享池": "Pi · 3rd-party shared pool",
+	"每周":                 "Weekly",
+	"积分":                 "Credits",
+	"明细":                 "Details",
 }
 
 // LocalizeQuotaText translates known built-in Chinese quota labels to English when loc is en.

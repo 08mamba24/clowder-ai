@@ -38,7 +38,7 @@ type QuotaWindow struct {
 // QuotaCard represents one local subscription provider's current quota status.
 type QuotaCard struct {
 	Lapsed    bool          `json:"lapsed,omitempty"`
-	Provider  string        `json:"provider"` // codex | agy | claude | devin | zai | kimi | deepseek | grok | gemini
+	Provider  string        `json:"provider"` // codex | agy | claude | devin | zai | kimi | deepseek | grok | gemini | um-* (usage-monitor mirrors)
 	Name      string        `json:"name"`
 	AccountID string        `json:"accountId,omitempty"`
 	Account   string        `json:"account,omitempty"`
@@ -115,6 +115,7 @@ type QuotaService struct {
 	zaiCNBaseURL, zaiGlobalURL       string
 	boundOpenCodeGo                  func(context.Context) (QuotaCard, bool)
 	openCodeAuthPathFn, piAgentDirFn func() string
+	usageMonitorPathFn               func() string
 	envLookupFn                      func(string) string
 }
 
@@ -130,7 +131,7 @@ func NewQuotaService(st *store.Store) *QuotaService {
 		bgInitDelay: defaultQuotaBgInitDelay,
 		bgInterval:  defaultQuotaBgInterval,
 		lifeCancel:  lifeCancel,
-		lifeCtx:     lifeCtx, zaiCNBaseURL: "https://open.bigmodel.cn", zaiGlobalURL: "https://api.z.ai", openCodeAuthPathFn: defaultOpenCodeAuthPath, piAgentDirFn: defaultPiAgentDir,
+		lifeCtx:     lifeCtx, zaiCNBaseURL: "https://open.bigmodel.cn", zaiGlobalURL: "https://api.z.ai", openCodeAuthPathFn: defaultOpenCodeAuthPath, piAgentDirFn: defaultPiAgentDir, usageMonitorPathFn: defaultUsageMonitorSnapshotPath,
 		envLookupFn: os.Getenv,
 	}
 	qs.loadCacheFromStore()

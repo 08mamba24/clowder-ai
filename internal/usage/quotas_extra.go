@@ -73,7 +73,12 @@ func (qs *QuotaService) discoverZaiCredential() (apiKey, baseURL, source string)
 func (qs *QuotaService) probeZai(ctx context.Context, now time.Time) (QuotaCard, bool) {
 	apiKey, baseURL, source := qs.discoverZaiCredential()
 	if apiKey == "" || baseURL == "" {
-		return QuotaCard{}, false
+		// 原生凭据拿不到（本机现状）：退回 usage-monitor 快照的 glm 行（F003 D3），
+		// 保住 GLM 卡；快照也没有 glm 时安静降级为无卡。
+		if usageMonitorMirrorProbe == nil {
+			return QuotaCard{}, false
+		}
+		return usageMonitorMirrorProbe(qs, "glm", "zai", "GLM Coding Plan", now)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
