@@ -74,6 +74,8 @@ func memberQuotaFailureKey(a store.Agent) agentQuotaFailureKey {
 	}
 	if adp == accounts.AdapterAntigravity {
 		k.modelGroup = accounts.QuotaModelGroupKey(a.Model)
+	} else {
+		k.modelGroup = accounts.MCodeExternalQuotaRoute(adp, a.Model)
 	}
 	if adp == "deepseek" && k.accountID == "" {
 		k.memberID = a.ID
@@ -459,7 +461,7 @@ func (s *Server) ReportAgentQuotaExhausted(agent store.Agent, _ string) {
 		return
 	}
 	now := time.Now().UTC()
-	hasProbe := s.adapterSupportsQuotaProbe(adapter)
+	hasProbe := accounts.MCodeExternalQuotaRoute(adapter, agent.Model) == "" && s.adapterSupportsQuotaProbe(adapter)
 
 	var resetAt *time.Time
 	expiresAt := now.Add(defaultRuntimeQuotaCooldown)
@@ -540,10 +542,15 @@ func (s *Server) ClearAdapterQuotaExhaustions(adapter string) bool {
 	s.harnessState.quotaExhaustedMu.Lock()
 	changed := false
 	for k := range s.harnessState.quotaExhaustions {
-		if needle == "" || k.adapter == needle {
-			delete(s.harnessState.quotaExhaustions, k)
-			changed = true
+		if needle != "" && k.adapter != needle {
+			continue
 		}
+		if needle != "" && accounts.MCodeExternalQuotaRoute(k.adapter, k.modelGroup) != "" {
+			// Switching or re-logging into MiniMax does not clear an external route cooldown.
+			continue
+		}
+		delete(s.harnessState.quotaExhaustions, k)
+		changed = true
 	}
 	s.harnessState.quotaExhaustedMu.Unlock()
 	return changed
@@ -596,6 +603,10 @@ func (s *Server) ReconcileQuotaObserverUpdates(ctx context.Context, views []acco
 			continue
 		}
 		if !refreshedAdapters[k.adapter] || s.accounts == nil {
+			continue
+		}
+		if accounts.MCodeExternalQuotaRoute(k.adapter, k.modelGroup) != "" {
+			// A MiniMax Plan refresh cannot clear or extend an external route cooldown.
 			continue
 		}
 		modelHint := ""

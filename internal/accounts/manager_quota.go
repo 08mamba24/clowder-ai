@@ -283,6 +283,9 @@ func (m *Manager) ProbeAll(ctx context.Context) ListSnapshot {
 // (force=true) to bypass the 2-minute quota cache TTL.
 func (m *Manager) MaybeAutoSwitchForModel(ctx context.Context, adapter, modelHint string, force bool) (switchedTo *AccountView, switched bool) {
 	adp := strings.ToLower(strings.TrimSpace(adapter))
+	if MCodeExternalQuotaRoute(adp, modelHint) != "" {
+		return nil, false
+	}
 	if _, ok := m.Driver(adp); !ok {
 		return nil, false
 	}
@@ -370,7 +373,7 @@ func (m *Manager) CheckAgentQuotaStatus(adapter, accountID, model string, now ti
 	}
 	adp := strings.ToLower(strings.TrimSpace(adapter))
 	accID := strings.TrimSpace(accountID)
-	if adp == "" {
+	if adp == "" || MCodeExternalQuotaRoute(adp, model) != "" {
 		return AgentQuotaStatus{}
 	}
 	if accID != "" {
@@ -458,6 +461,22 @@ func (m *Manager) CheckAgentQuotaStatus(adapter, accountID, model string, now ti
 		}
 	}
 	return AgentQuotaStatus{Exhausted: true, ResetAt: resetAt, ReadAt: activeQ.ReadAt}
+}
+
+// MCodeExternalQuotaRoute identifies an mcode custom_provider billing route,
+// excluding the reasoning-effort suffix. Its usage is not measured by the
+// MiniMax login probe. Keep the model ID: a single mcode provider alias can
+// serve multiple products with separate quotas.
+func MCodeExternalQuotaRoute(adapter, model string) string {
+	if strings.ToLower(strings.TrimSpace(adapter)) != "mcode" {
+		return ""
+	}
+	route, _, _ := strings.Cut(strings.TrimSpace(model), "#")
+	lower := strings.ToLower(route)
+	if strings.HasPrefix(lower, "custom_provider:") {
+		return lower
+	}
+	return ""
 }
 
 // QuotaModelGroupKey normalizes a model string into its shared quota bucket key when an adapter
