@@ -1,6 +1,6 @@
 # Wave 1 全家福头像
 
-这 27 张水彩头像与 3030 成员当前使用的 WebP 原图逐张一致，尺寸均为 160 × 160。
+这里收录 Wave 1 的 27 张水彩头像，以及后续加入的混元闪和露珀两张头像。文件使用 3030 对应成员的 WebP 版本，尺寸均为 160 × 160。
 
 ## 在内网使用
 
@@ -43,3 +43,5 @@ clowder agent update "目标成员ID" --avatar /avatars/wave1/yanyan.webp
 | OpenCode · 金渐层 | 金哥 | [jinge.webp](../../web/public/avatars/wave1/jinge.webp) |
 | Grok · 喜马拉雅猫 | 黑豆 | [heidou.webp](../../web/public/avatars/wave1/heidou.webp) |
 | Qwen · 俄罗斯蓝猫 | 银珀 | [yinpo.webp](../../web/public/avatars/wave1/yinpo.webp) |
+| Qwen · 俄罗斯蓝猫 | 露珀 | [lupo.webp](../../web/public/avatars/wave1/lupo.webp) |
+| 初光 · 阿比西尼亚猫 | 混元闪 | [hunyuanshan.webp](../../web/public/avatars/wave1/hunyuanshan.webp) |
