@@ -113,6 +113,17 @@ func (e *Engine) dispatchHandoffReturn(topicID, returnTo, senderName, returnGoal
 }
 
 func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Agent, reply store.Message, agents []store.Agent, returnToAgentID string, suppressReturn bool) {
+	// A same-topic DM reply must never become the trigger of a public handoff turn:
+	// external members can only read the public timeline back. Swap in a materialized
+	// public agent row carrying the same intent before dispatching or enqueueing.
+	if isSameTopicDMExplicitHandoff(reply) {
+		pub, err := e.materializeDMHandoffSource(topicID, speaker, reply)
+		if err != nil {
+			e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", strings.Join(reply.Action.Targets, ",")), fmt.Errorf("materialize public handoff source: %w", err), speaker.ID)
+			return
+		}
+		reply = pub
+	}
 	// Explicit actions.
 	if reply.Action != nil {
 		switch reply.Action.Action {
