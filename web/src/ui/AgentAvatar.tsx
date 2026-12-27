@@ -6,7 +6,7 @@ import {
   type AvatarCornerBrand,
 } from "../lib/modelBrand";
 import codebuddyIcon from "../assets/agent-icons/codebuddy-color.svg";
-import glmIcon from "../assets/agent-icons/glm-color.png";
+import glmIcon from "../assets/agent-icons/glm-color.svg";
 import hunyuanIcon from "../assets/agent-icons/hunyuan-color.svg";
 import minimaxIcon from "../assets/agent-icons/minimax-color.svg";
 import qianwenIcon from "../assets/agent-icons/qianwen.svg";
@@ -373,11 +373,13 @@ export function HarnessGlyph({
   if (glyphAdapter === "antigravity") return <AntigravityGlyph size={size} uid={uid} />;
   if (glyphAdapter === "gemini") return <GeminiGlyph size={size} uid={uid} />;
 
-  const imageGlyph = CORNER_BRAND_ICONS[glyphAdapter as AvatarCornerBrand];
+  const imageBrand = brand && brand !== "harness" ? brand : null;
+  const imageGlyph = imageBrand ? CORNER_BRAND_ICONS[imageBrand] : undefined;
   if (imageGlyph) {
     return (
       <img
         src={imageGlyph}
+        data-brand={imageBrand}
         width={size}
         height={size}
         alt=""
@@ -527,7 +529,7 @@ export function AgentAvatar({
         <span
           className="agent-avatar-corner"
           style={{ width: cornerSize, height: cornerSize }}
-          title={effectiveModel || getHarnessInfo(adapter).label}
+          title={getHarnessInfo(adapter).label}
         >
           <HarnessGlyph
             adapter={adapter}

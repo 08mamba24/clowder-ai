@@ -383,6 +383,7 @@ function AgentMessageRow({
     >
       <AgentAvatar
         agent={view.ag ?? buildFallbackAgentAvatar(m)}
+        model={m.usage?.model ?? m.usage?.requestedModel}
         size={AVATAR_SIZE.message}
         showHarnessCorner
       />
@@ -539,7 +540,12 @@ function GroupSpeakerRow({
       data-scroll-anchor={m.id}
     >
       {isCat ? (
-        <AgentAvatar agent={group.catAgent} size={AVATAR_SIZE.message} showHarnessCorner={group.kind === "cat" || group.known} />
+        <AgentAvatar
+          agent={group.catAgent}
+          model={m.usage?.model ?? m.usage?.requestedModel}
+          size={AVATAR_SIZE.message}
+          showHarnessCorner={group.kind === "cat" || group.known}
+        />
       ) : (
         <HumanAvatar
           name={group.ownerName}
