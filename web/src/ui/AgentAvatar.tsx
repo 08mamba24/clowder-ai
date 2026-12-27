@@ -31,6 +31,21 @@ const CORNER_BRAND_ICONS: Partial<Record<AvatarCornerBrand, string>> = {
   codebuddy: codebuddyIcon,
 };
 
+const CORNER_BRAND_LABELS: Partial<Record<AvatarCornerBrand, string>> = {
+  claude: "Claude",
+  openai: "OpenAI",
+  gemini: "Gemini",
+  deepseek: "DeepSeek",
+  glm: "GLM",
+  qwen: "Qwen",
+  minimax: "MiniMax",
+  kimi: "Kimi",
+  hunyuan: "Hunyuan",
+  grok: "Grok",
+  qoder: "Qoder",
+  codebuddy: "CodeBuddy",
+};
+
 export interface HarnessInfo {
   id: string;
   label: string;
@@ -470,6 +485,7 @@ export function AgentAvatar({
   const avatarVal = (agent?.avatar ?? "").trim();
   const adapter = agent?.adapter || "claude";
   const effectiveModel = model ?? agent?.model;
+  const cornerBrand = resolveAvatarCornerBrand(adapter, effectiveModel);
 
   let imgSrc = "";
   let text = "";
@@ -529,7 +545,7 @@ export function AgentAvatar({
         <span
           className="agent-avatar-corner"
           style={{ width: cornerSize, height: cornerSize }}
-          title={getHarnessInfo(adapter).label}
+          title={CORNER_BRAND_LABELS[cornerBrand] ?? getHarnessInfo(adapter).label}
         >
           <HarnessGlyph
             adapter={adapter}

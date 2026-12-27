@@ -568,9 +568,12 @@
   box-shadow: 0 0 0 1.5px var(--elevated), 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
-:root[data-theme="dark"] .agent-avatar-corner img[data-brand="qoder"],
 :root[data-theme="dark"] .agent-avatar-corner img[data-brand="qwen"] {
   filter: invert(1);
+}
+
+:root[data-theme="dark"] .agent-avatar-corner img[data-brand="qoder"] {
+  filter: invert(1) hue-rotate(180deg);
 }
 
 :root[data-theme="dark"] .agent-avatar-corner img[data-brand="glm"] {
