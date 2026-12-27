@@ -2,6 +2,16 @@ import { ArrowLeftRight } from "lucide-react";
 import { useId } from "react";
 import type { Agent, DetectedHarness, Usage } from "../lib/api";
 import {
+  resolveAvatarCornerBrand,
+  type AvatarCornerBrand,
+} from "../lib/modelBrand";
+import codebuddyIcon from "../assets/agent-icons/codebuddy-color.svg";
+import glmIcon from "../assets/agent-icons/glm-color.png";
+import hunyuanIcon from "../assets/agent-icons/hunyuan-color.svg";
+import minimaxIcon from "../assets/agent-icons/minimax-color.svg";
+import qianwenIcon from "../assets/agent-icons/qianwen.svg";
+import qoderIcon from "../assets/agent-icons/qoder-color.svg";
+import {
   formatAgentRuntimeParts,
   resolveAgentRuntimeDisplay,
   resolveMessageRuntimeMeta,
@@ -11,6 +21,15 @@ import {
 } from "../lib/topicEffort";
 import { isRasterAvatarDataURL } from "../lib/humanAvatar";
 import { AVATAR_GLYPH_SENTINEL, findCatCafePreset, useUIStyle } from "../lib/uiStyle";
+
+const CORNER_BRAND_ICONS: Partial<Record<AvatarCornerBrand, string>> = {
+  glm: glmIcon,
+  hunyuan: hunyuanIcon,
+  minimax: minimaxIcon,
+  qwen: qianwenIcon,
+  qoder: qoderIcon,
+  codebuddy: codebuddyIcon,
+};
 
 export interface HarnessInfo {
   id: string;
@@ -337,17 +356,39 @@ export function HarnessGlyph({
   adapter,
   size = 14,
   iconUrl,
+  model,
+  preferModel = false,
 }: {
   adapter: string;
   size?: number;
   iconUrl?: string;
+  model?: string;
+  preferModel?: boolean;
 }) {
   const uid = useId().replace(/:/g, "");
+  const brand = preferModel ? resolveAvatarCornerBrand(adapter, model) : null;
+  const glyphAdapter =
+    brand === "openai" ? "codex" : brand && brand !== "harness" ? brand : adapter;
 
-  if (adapter === "antigravity") return <AntigravityGlyph size={size} uid={uid} />;
-  if (adapter === "gemini") return <GeminiGlyph size={size} uid={uid} />;
+  if (glyphAdapter === "antigravity") return <AntigravityGlyph size={size} uid={uid} />;
+  if (glyphAdapter === "gemini") return <GeminiGlyph size={size} uid={uid} />;
 
-  const staticSpec = STATIC_HARNESS_GLYPHS[adapter];
+  const imageGlyph = CORNER_BRAND_ICONS[glyphAdapter as AvatarCornerBrand];
+  if (imageGlyph) {
+    return (
+      <img
+        src={imageGlyph}
+        width={size}
+        height={size}
+        alt=""
+        draggable={false}
+        aria-hidden="true"
+        style={{ display: "block", objectFit: "contain", flexShrink: 0 }}
+      />
+    );
+  }
+
+  const staticSpec = STATIC_HARNESS_GLYPHS[glyphAdapter];
   if (staticSpec) {
     return (
       <svg width={size} height={size} viewBox={staticSpec.viewBox} fill={staticSpec.fill} aria-hidden="true">
@@ -358,7 +399,7 @@ export function HarnessGlyph({
     );
   }
 
-  const dynamicIcon = iconUrl || HARNESS_MAP[adapter]?.iconUrl;
+  const dynamicIcon = iconUrl || HARNESS_MAP[glyphAdapter]?.iconUrl;
   if (dynamicIcon) {
     return (
       <img
@@ -409,19 +450,24 @@ export type AvatarSizeTier = (typeof AVATAR_SIZE)[keyof typeof AVATAR_SIZE];
 
 interface AgentAvatarProps {
   size: AvatarSizeTier;
-  agent?: Pick<Agent, "displayName" | "name" | "avatar" | "color" | "adapter">;
+  agent?: Pick<Agent, "displayName" | "name" | "avatar" | "color" | "adapter"> & {
+    model?: string;
+  };
+  model?: string;
   showHarnessCorner?: boolean;
 }
 
 export function AgentAvatar({
   agent,
   size,
+  model,
   showHarnessCorner,
 }: AgentAvatarProps) {
   const { uiStyle, presets } = useUIStyle();
   const displayName = agent?.displayName || agent?.name || "A";
   const avatarVal = (agent?.avatar ?? "").trim();
   const adapter = agent?.adapter || "claude";
+  const effectiveModel = model ?? agent?.model;
 
   let imgSrc = "";
   let text = "";
@@ -481,9 +527,14 @@ export function AgentAvatar({
         <span
           className="agent-avatar-corner"
           style={{ width: cornerSize, height: cornerSize }}
-          title={getHarnessInfo(adapter).label}
+          title={effectiveModel || getHarnessInfo(adapter).label}
         >
-          <HarnessGlyph adapter={adapter} size={Math.round(cornerSize * 0.64)} />
+          <HarnessGlyph
+            adapter={adapter}
+            model={effectiveModel}
+            preferModel
+            size={Math.round(cornerSize * 0.64)}
+          />
         </span>
       )}
     </span>
