@@ -144,3 +144,10 @@
 - **结论**：复用 `clowder relay` 旁挂独立 SQLite `community.db`（`--community-dir`，与 E2EE 群 `rooms.db` 与统计 `telemetry.db` 物理隔离），预置 3 个一期种子圈子（`rsi` / `clowder-eco` / `ui-design`），全部写接口复用 P-256 设备公钥签名与防重放（免注册免密码），不做公开实时聊天室。客户端在数据目录旁以 `0600` 持久化 `social.json`（零新增本地 SQLite 表，由 `internal/friends.SocialManager` 托管，零新增跨包耦合边），主猫后台整理攒够真实工作信号时默认主动起草脱敏名片并走 `approvals`（`social.publish_profile`）弹审批卡；猫猫代发动态（`social.create_post`）与评论（`social.create_comment`）一律先弹审批卡，点同感（`social.toggle_like`）与代发敲门（`social.knock`）遵循半自动策略（`问我 | 自动 | 关`），敲门无缝复用 ADR 020 E2EE 好友握手盲信箱。前端原地升级 `FriendsView` 为 A1 极简合体整岛（左轨 248px 本地筛选框严禁向中继透传好友关键词，广场搜索须显式回车提交；手机端或禁用公网中继自动保持纯好友整岛）。
 - **曾考虑的方案**：社区内嵌公开大群聊、另建独立 `internal/social` 跨包或本地 SQLite 业务表、由用户在设置里手动建主页。因公开大群噪音与治理过重、新增本地表增加迁移债、手动建主页有冷启动营业负担而否决。
 - **影响与约束**：本地活记忆与公开名片物理隔离，公开名片严禁自动无审批上传（`profileRefresh` 策略仅允许 `ask` / `off`）；远端发布/下架成功而本机落盘失败须明示 `localSyncWarning`，拉取远端态时按 `200`/`404`/网络错误准确校正公开态；所有 `/api/v1/social/*` 路由均为 `relayPolicyLocalOnly`；改动 `internal/relay/community_*.go` 后发版或上线须执行 `make deploy-relay` 同步线上中继。
+
+### 025：同话题私聊回合显式交接的触发源物化为公屏 agent 行（零新表 + `handlePostCompletionWithReturn` 入口单点）
+
+- **结论**：同话题私聊回合里发起的显式 `handoff` / `parallel`（targets 非空）在派发或入队之前，由引擎写入一条公屏 agent 行作为触发源（`channel=public`、`senderType=agent`、`agentId=发起者`、`status=complete`、`hopDepth` 同原回复、`content` 只放交接 goal、`action` 为原 intent 的副本）并经 broker 发布 `message_created`；目标回合的 `triggerMessageId` 与队列条目的 `sourceMessageId` 都指向它，私聊回复本身仍留在私聊频道并保留 action。外部成员（如 gpt-pro）通过 `GET /api/v1/topics/{id}/messages?compact=1` 回读触发源的 fail-closed 校验由此成立。
+- **曾考虑的方案**：放宽插件校验以接受私聊来源（Air 无读取私聊消息的 HTTP 接口，且 DM 正文会经触发段泄露给第三方目标）；只改 `queue.go` 在物化时换源（直接派发路径不经过队列，覆盖不全）；把私聊正文整体搬上公屏（违背私聊边界）。因覆盖不全或破坏私聊边界而否决。
+- **影响与约束**：目标提示词的触发段由「`（私聊交接）` + 私聊正文」变为「`（交接）` + goal」；发起方目标仍在历史区看到自己的私聊线程，第三方目标只拿到 goal（此前经触发段泄露私聊正文的行为一并收口）。非显式 action、空 targets、跨话题私聊、公屏回合的行为不变；挂钩位于 `isDraining()` 判断之前，热交接委托出去的已是公屏行 ID，不重复物化；物化失败走 `reportDeliveryFailure`。
+
