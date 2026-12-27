@@ -528,3 +528,82 @@ func TestEngineCancelForDrainTimeoutSurfacesNeedsReplyAndPreservesState(t *testi
 		t.Fatalf("quiet DM drain timeout should not mark idle topic needs_reply: %+v", tpDMAfter)
 	}
 }
+
+func TestDrainBridgePublicSteerGuardUsesLiveChannel(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "clowder.db")
+	stOld, engOld, oldMock := newSharedMockNode(t, dbPath)
+	_, engNew, _ := newSharedMockNode(t, dbPath)
+	started, release, steered := make(chan struct{}), make(chan struct{}), make(chan string, 2)
+	oldMock.SteerHandler = func(ctx context.Context, _ runtime.RunRequest, steerCh <-chan string, emit func(runtime.Event)) {
+		close(started)
+		select {
+		case s := <-steerCh:
+			steered <- s
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "steered:" + s})
+		case <-release:
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "dm-done"})
+		case <-ctx.Done():
+			return
+		}
+	}
+	seedAgents(t, stOld, defaultTestAgents()...)
+	tp := mustTopic(t, stOld, store.Topic{Title: "Bridge Live Channel Guard", PreferredAgentIDs: []string{"codex"}})
+	if _, err := engOld.SendPeerDM(context.Background(), PeerDMInput{TopicID: tp.ID, FromAgentID: "claude", ToAgentID: "codex", Content: "dm body"}); err != nil {
+		t.Fatalf("SendPeerDM: %v", err)
+	}
+	waitSignal(t, started, "timed out waiting for DM turn")
+	bs := startBridge(t, filepath.Join(newBridgeSockDir(t, "clowder-dm-guard-*"), "b"), engOld, true)
+	defer bs.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	engNew.AttachUpstreams(ctx, []handoff.UpstreamBridge{{BridgeSock: bs.SockPath(), ActiveSlots: []handoff.ActiveSlot{
+		{TopicID: tp.ID, AgentID: "codex", MessageID: "stale-msg", Channel: string(store.ChannelPublic)},
+	}}})
+
+	u := mustPost(t, engNew, tp.ID, "@codex 公屏排队消息")
+	if len(u.Routing.SteeredAgentIDs) != 0 || u.QueuedEntry == nil || !strings.Contains(u.Message.RoutingNote, "发送时 Codex 正在处理私聊，消息已排队") {
+		t.Fatalf("stale public snapshot must be rejected by live receiver and queued: routing=%+v note=%q", u.Routing, u.Message.RoutingNote)
+	}
+	if res, err := engNew.SendPeerDM(context.Background(), PeerDMInput{TopicID: tp.ID, FromAgentID: "claude", ToAgentID: "codex", Content: "dm steer allowed"}); err != nil || res.Delivered != "steered" {
+		t.Fatalf("all-channel DM steer must not be blocked: res=%+v err=%v", res, err)
+	}
+	if got := waitSignal(t, steered, "timed out waiting for DM steer at receiver"); !strings.Contains(got, "dm steer allowed") {
+		t.Fatalf("unexpected DM steer payload: %q", got)
+	}
+	close(release)
+	engOld.Wait()
+}
+
+func TestStopRunningPredecessor(t *testing.T) {
+	t.Parallel()
+	db := filepath.Join(t.TempDir(), "bridge.db")
+	st, old, mock := newSharedMockNode(t, db)
+	_, next, _ := newSharedMockNode(t, db)
+	cleanupEngine(t, old)
+	cleanupEngine(t, next)
+	seedAgents(t, st, defaultTestAgents()...)
+	tp := mustTopicTitle(t, st, "draining")
+	started := make(chan struct{})
+	mock.Handler = func(ctx context.Context, _ runtime.RunRequest, _ func(runtime.Event)) {
+		close(started)
+		<-ctx.Done()
+	}
+	mustPost(t, old, tp.ID, "@claude run")
+	waitSignal(t, started, "predecessor did not start")
+	sock := filepath.Join(newBridgeSockDir(t, "stop-*"), "b")
+	bridge := startBridge(t, sock, old, true)
+	defer bridge.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	next.AttachUpstreams(ctx, []handoff.UpstreamBridge{{BridgeSock: sock, ActiveSlots: old.ActiveSlots()}})
+	if r := next.RunningTopics()[tp.ID]; r == nil || r.Members["claude"] != "public" {
+		t.Fatalf("missing predecessor: %+v", r)
+	}
+	if err := next.StopRunning("", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, func() bool {
+		return len(old.ActiveSlots()) == 0 && len(next.RunningTopics()) == 0 && mustGetTopic(t, st, tp.ID).Status == store.TopicIdle
+	}, "stop predecessor")
+}

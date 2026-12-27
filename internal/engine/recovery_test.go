@@ -32,6 +32,8 @@ func TestClassifyRuntimeError(t *testing.T) {
 		{name: "ended the response before it was complete", errText: "ended the response before it was complete", wantKind: ErrorKindTransient, wantRetryable: true},
 		{name: "Google interaction ended with status cancelled", errText: "Google interaction ended with status cancelled", wantKind: ErrorKindTransient, wantRetryable: true},
 		{name: "Google interaction ended with status failed", errText: "Google interaction ended with status failed", wantKind: ErrorKindTransient, wantRetryable: true},
+		{name: "DSH transport", errText: "DeepSeek Messages transport failed", wantKind: ErrorKindTransient, wantRetryable: true},
+		{name: "DSH permanent error", errText: "DeepSeek Messages transport failed: permission denied", wantKind: ErrorKindPermission},
 		{name: "ECONNRESET", errText: "ECONNRESET", wantKind: ErrorKindTransient, wantRetryable: true},
 		{name: "quota exceeded", errText: "quota exceeded: stream closed before response.completed", wantKind: ErrorKindQuotaExhausted},
 		{name: "permission denied", errText: "permission denied: stream ended before message_stop", wantKind: ErrorKindPermission},
@@ -415,24 +417,20 @@ func TestAgyConversationIDNotFoundRebuildsFullHistory(t *testing.T) {
 func TestCancelDuringTransientBackoffStopsImmediately(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int32
-	enteredBackoff := make(chan struct{})
 
 	eng, st := setupTestEngine(t, func(ctx context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
 		calls.Add(1)
 		emit(runtime.Event{Kind: runtime.EventError, Err: "NOT_FOUND (code 404): Requested entity was not found."})
-		go func() {
-			time.Sleep(20 * time.Millisecond)
-			select {
-			case enteredBackoff <- struct{}{}:
-			default:
-			}
-		}()
 	})
 	eng.SetTransientRetryDelays([]time.Duration{10 * time.Second})
 
 	tp := mustTopicTitle(t, st, "退避等待期间取消")
+	evCh, unsub := eng.Broker().Subscribe(tp.ID)
+	defer unsub()
 	mustPost(t, eng, tp.ID, "@claude 测试取消")
-	<-enteredBackoff
+	waitSSE(t, evCh, 10*time.Second, func(ev SSEEvent) bool {
+		return ev.Type == "tool_progress"
+	}, "transient retry backoff countdown")
 	start := time.Now()
 	eng.Cancel(tp.ID, "")
 	eng.Wait()

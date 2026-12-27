@@ -13,9 +13,9 @@ import {
   analyzeCouplingGraph,
   analyzeGoSources,
   analyzeSourceBuffer,
-  analyzeWebCouplingGraph,
+  analyzeWebImports,
   applyAlterTableStatements,
-  buildWebModuleEdgeSet,
+  buildModuleTopology,
   classifyFile,
   computeComplexityIndex,
   computeHubs,
@@ -25,7 +25,6 @@ import {
   execGit,
   extractGoStringLiterals,
   extractSqliteTableNames,
-  findWebFoundationViolations,
   isBizNonCss,
   isDebtTracked,
   isInternalBizGo,
@@ -36,19 +35,8 @@ import {
   readFileIfFile,
   topModule,
 } from "./analyzer.mjs";
-import {
-  SEMANTIC_REVIEW_THRESHOLDS,
-  evaluateSemanticReviewWarning,
-  resolveReviewBase,
-  scanSemanticReviewDelta,
-} from "./review_warn.mjs";
-
-export {
-  SEMANTIC_REVIEW_THRESHOLDS,
-  evaluateSemanticReviewWarning,
-  resolveReviewBase,
-  scanSemanticReviewDelta,
-};
+import { SEMANTIC_REVIEW_THRESHOLDS, evaluateSemanticReviewWarning, resolveReviewBase, scanSemanticReviewDelta } from "./review_warn.mjs";
+export { SEMANTIC_REVIEW_THRESHOLDS, evaluateSemanticReviewWarning, resolveReviewBase, scanSemanticReviewDelta };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(__dirname, "../..");
@@ -62,6 +50,8 @@ export const DEFAULT_HEALTH_SELF_MAX_FILE_LOC = 1250;
 export const DEFAULT_LIMITS = {
   newFileMaxLoc: 800,
   fileBuffer: 50,
+  newFileMaxKB: 32,
+  fileKBBuffer: 2,
   newFuncMaxLoc: LONG_FUNC_MIN_LOC,
   funcBuffer: 20,
   newComponentMaxStates: 25,
@@ -69,6 +59,7 @@ export const DEFAULT_LIMITS = {
   agentsMdMaxKB: 14,
   bootDocsMaxKB: 24,
 };
+const fileSizeKB = (bytes) => Math.ceil(((bytes || 0) * 10) / 1024) / 10;
 
 const DOC_EXTERNAL_SCHEME_RE = /^(?:https?:|mailto:|tel:|data:|file:|clowder:)/i;
 const DOC_FENCE_RE = /^\s*(```|~~~)/;
@@ -187,10 +178,6 @@ export function scanCompatSunsets(rootDir, files, nowDate = formatLocalISODate()
   return markers;
 }
 
-export function parseStoreSchemaTableNames(schemaSrc, { includeVirtual = true } = {}) {
-  return new Set(extractSqliteTableNames(schemaSrc, { includeVirtual }));
-}
-
 export function scanStoreTableColumns(rootDir, files) {
   const relFiles = (files || []).map((f) => f.replace(/\\/g, "/")).filter(isInternalBizGo).sort();
   if (!relFiles.length) return [];
@@ -238,12 +225,16 @@ function listWorkspaceFiles(rootDir) {
 export function scanWorkspace(rootDir = DEFAULT_ROOT, opts = {}) {
   const files = opts.files || listWorkspaceFiles(rootDir);
   const bizFiles = new Map(), goFuncs = new Map(), webFuncs = new Map(), webComponents = new Map();
-  const webImportsByFile = new Map(), debtByFile = new Map(), healthSelfFiles = new Map();
+  const webImportsByFile = new Map(), webRuntimeImportsByFile = new Map(), debtByFile = new Map(), healthSelfFiles = new Map();
   const goPerfIssues = [], sqliteTableKeys = new Set(), knownWebFiles = new Set(), edgeSet = new Set();
   const dupTracker = new DuplicationTracker();
   const sources = new Map(), goTestSources = new Map();
   let bootBytes = 0, agentsBytes = 0, debtMarkers = 0, codeDebtMarkers = 0, testSkips = 0, healthSelfLoc = 0;
 
+  const recordDebt = (rel, cd, ts) => {
+    if (cd + ts <= 0) return;
+    codeDebtMarkers += cd; testSkips += ts; debtMarkers += cd + ts; debtByFile.set(rel, cd + ts);
+  };
   for (const rel of files) {
     const normRel = rel.replace(/\\/g, "/");
     const abs = path.join(rootDir, rel);
@@ -271,14 +262,7 @@ export function scanWorkspace(rootDir = DEFAULT_ROOT, opts = {}) {
     if (!biz) {
       if (debtTracked) {
         const txt = buf.toString("utf8");
-        const cd = countCodeDebtMarkers(txt);
-        const ts = isTestFile(rel) ? countTestSkips(txt) : 0;
-        if (cd + ts > 0) {
-          codeDebtMarkers += cd;
-          testSkips += ts;
-          debtMarkers += cd + ts;
-          debtByFile.set(rel, cd + ts);
-        }
+        recordDebt(rel, countCodeDebtMarkers(txt), isTestFile(rel) ? countTestSkips(txt) : 0);
       }
       continue;
     }
@@ -287,31 +271,34 @@ export function scanWorkspace(rootDir = DEFAULT_ROOT, opts = {}) {
 
   const goBatch = new Map(sources);
   for (const [rel, buf] of goTestSources) goBatch.set(rel, buf);
-  const go = analyzeGoSources(goBatch);
+  const go = analyzeGoSources(goBatch, { symbols: Boolean(opts.includeSymbols) });
   const goSerialTests = [];
   for (const rel of [...goTestSources.keys()].sort()) {
     for (const st of go.get(rel)?.SerialTests || []) goSerialTests.push({ path: rel, name: st.name, line: st.line });
   }
 
+  const httpRouteSet = new Set();
+  let goBranches = 0, webBranches = 0, goDepEdges = 0;
   for (const [rel, buf] of sources) {
     const info = analyzeSourceBuffer(rel, buf, go.get(rel));
     if (!info) continue;
-    if (info.debtCount > 0) {
-      codeDebtMarkers += info.codeDebtCount || 0;
-      testSkips += info.testSkipCount || 0;
-      debtMarkers += info.debtCount;
-      debtByFile.set(rel, info.debtCount);
-    }
+    recordDebt(rel, info.codeDebtCount || 0, info.testSkipCount || 0);
     const { cat } = classifyFile(rel);
     bizFiles.set(rel, { path: rel, loc: info.loc, bytes: info.bytes, kind: cat === "go_biz" ? "Go" : "Web" });
     if (info.dup) dupTracker.updateFile(rel, info.dup);
     for (const fn of info.goFuncDetails) goFuncs.set(fn.key, { ...fn, path: rel });
     for (const issue of info.goPerfIssues || []) goPerfIssues.push(issue);
     for (const fn of info.webFuncDetails) webFuncs.set(fn.key, { ...fn, path: rel });
-    if (cat === "web_biz") {
+    if (cat === "go_biz") {
+      goBranches += info.branches || 0;
+      goDepEdges += info.edges.length;
+    } else if (cat === "web_biz") {
+      webBranches += info.branches || 0;
       knownWebFiles.add(rel);
       if (info.webImports.length > 0) webImportsByFile.set(rel, info.webImports);
+      if (info.webRuntimeImports.length > 0) webRuntimeImportsByFile.set(rel, info.webRuntimeImports);
     }
+    for (const r of info.httpRoutes || []) httpRouteSet.add(r);
     if (info.sqliteTables?.length) {
       const pkg = topModule(rel);
       for (const tbl of info.sqliteTables) sqliteTableKeys.add(`${pkg}::${tbl}`);
@@ -322,8 +309,7 @@ export function scanWorkspace(rootDir = DEFAULT_ROOT, opts = {}) {
     for (const e of info.edges) edgeSet.add(e);
   }
 
-  const webEdgeSet = buildWebModuleEdgeSet(webImportsByFile, knownWebFiles);
-  const webFoundationViolations = findWebFoundationViolations(webImportsByFile, knownWebFiles);
+  const { webEdgeSet, webDepEdges, webFoundationViolations, webCouplingGraph } = analyzeWebImports(webImportsByFile, knownWebFiles);
 
   let locSum = 0, locSqSum = 0, bigFiles = 0;
   for (const f of bizFiles.values()) {
@@ -334,10 +320,11 @@ export function scanWorkspace(rootDir = DEFAULT_ROOT, opts = {}) {
   const wFileLoc = locSum > 0 ? Math.round(locSqSum / locSum) : 0;
   const goLongFuncs = goFuncs.size, webLongFuncs = webFuncs.size, longFuncs = goLongFuncs + webLongFuncs;
   const couplingGraph = analyzeCouplingGraph(edgeSet);
-  const webCouplingGraph = analyzeWebCouplingGraph(webEdgeSet);
   const totalNetCouplingEdges = couplingGraph.coupling + webCouplingGraph.coupling;
+  const branches = goBranches + webBranches, depEdges = goDepEdges + webDepEdges;
+  const routes = httpRouteSet.size, surface = routes + sqliteTableKeys.size;
   const bootKB = bootBytes / 1024, agentsKB = agentsBytes / 1024;
-  const complexity = computeComplexityIndex({ wFileLoc, longFuncs, coupling: totalNetCouplingEdges, bootKB: Number(bootKB.toFixed(1)) });
+  const complexity = computeComplexityIndex({ surface, branches, depEdges, bootKB: Number(bootKB.toFixed(1)) });
   const dupSummary = dupTracker.getSummary();
   const goHardPerfIssues = goPerfIssues.filter((i) => HARD_GO_PERF_RULES.has(i.rule)).length;
   const goLoopStringConcat = goPerfIssues.filter((i) => i.rule === "loop-string-concat").length;
@@ -350,13 +337,14 @@ export function scanWorkspace(rootDir = DEFAULT_ROOT, opts = {}) {
         baseRef: typeof opts.reviewBase === "string" ? opts.reviewBase : "",
         env: opts.env,
         workspaceFiles: files,
-        parseStoreTables: parseStoreSchemaTableNames,
+        parseStoreTables: extractSqliteTableNames,
       })
     : null;
 
   return {
     summary: {
-      complexity, wFileLoc, longFuncs, goLongFuncs, webLongFuncs, bigFiles,
+      complexity, surface, routes, branches, goBranches, webBranches, depEdges, goDepEdges, webDepEdges,
+      wFileLoc, longFuncs, goLongFuncs, webLongFuncs, bigFiles,
       couplingEdges: couplingGraph.coupling, totalCouplingEdges: couplingGraph.totalEdges, maxChainDepth: couplingGraph.maxDepth,
       webCouplingEdges: webCouplingGraph.coupling, webTotalCouplingEdges: webCouplingGraph.totalEdges,
       webCycleNodes: webCouplingGraph.cycleNodes, webFoundationViolations: webFoundationViolations.length,
@@ -383,6 +371,7 @@ export function scanWorkspace(rootDir = DEFAULT_ROOT, opts = {}) {
     webMutualPairs: webCouplingGraph.mutualPairs, webFoundationViolations,
     pkgHubs: computeHubs(edgeSet), webPkgHubs: computeHubs(webEdgeSet),
     debtByFile, dupTracker,
+    ...(opts.includeSymbols ? { topology: buildModuleTopology({ goEdgeSet: edgeSet, webEdgeSet, bizFiles, goMap: go, webImportsByFile, webRuntimeImportsByFile, knownWebFiles }) } : {}),
   };
 }
 
@@ -414,6 +403,7 @@ export function buildInitialRatchet(scan, limits = DEFAULT_LIMITS) {
         : {}),
     },
     files: pickMap([...scan.bizFiles.values()].map((f) => [f.path, f.loc]), (v) => v > limits.newFileMaxLoc),
+    fileBytesKB: pickMap([...scan.bizFiles.values()].map((f) => [f.path, fileSizeKB(f.bytes)]), (v) => v > limits.newFileMaxKB),
     goFuncs: pickMap([...scan.goFuncs.values()].map((fn) => [fn.key, fn.loc]), (v) => v >= limits.newFuncMaxLoc),
     webFuncs: pickMap([...(scan.webFuncs?.values() || [])].map((fn) => [fn.key, fn.loc]), (v) => v >= limits.newFuncMaxLoc),
     webStates: pickMap([...scan.webComponents.values()].map((c) => [c.path, c.states + (c.refs || 0)]), (v) => v >= limits.newComponentMaxStates),
@@ -515,6 +505,26 @@ export function evaluateRatchet(scan, ratchet) {
   for (const oldPath of Object.keys(ratchet.files || {})) {
     if (!seenFiles.has(oldPath)) improvements.push(`存量巨石 ${oldPath} 已删除或拆分（可移除水位）`);
   }
+  if (typeof lim.newFileMaxKB === "number") {
+    const kbBuf = lim.fileKBBuffer ?? 2;
+    const seenKB = evalMapRatchet({
+      items: scan.bizFiles.values(), baseMap: ratchet.fileBytesKB || {}, newMax: lim.newFileMaxKB, inclusive: true,
+      buffer: kbBuf, minDrop: 4, legacyRule: "legacy-file-bytes-growth", newRule: "new-file-bytes", violations, improvements,
+      meta: (f) => {
+        const kb = fileSizeKB(f.bytes);
+        return {
+          key: f.path, val: kb, file: f.path, target: f.path,
+          legacyMsg: (b, m) => `${f.path} 体积增至 ${kb} KB，超过存量水位 ${b} KB（+${kbBuf} 缓冲 = ${m} KB）；请按领域拆分`,
+          newMsg: `业务文件 ${f.path} 达 ${kb} KB，超过单文件字节上限 ${lim.newFileMaxKB} KB（防长行文案绕过行数门禁）；请按领域拆分`,
+          gradMsg: `文件 ${f.path} 体积已降至 ${kb} KB（可移除字节豁免）`,
+          slimMsg: (b) => `文件 ${f.path} 体积已瘦身 ${b} -> ${kb} KB`,
+        };
+      },
+    });
+    for (const oldPath of Object.keys(ratchet.fileBytesKB || {})) {
+      if (!seenKB.has(oldPath)) improvements.push(`存量高字节文件 ${oldPath} 已删除或拆分（可移除字节水位）`);
+    }
+  }
 
   for (const cfg of [
     { items: scan.goFuncs.values(), baseMap: ratchet.goFuncs || {}, legacyRule: "legacy-func-growth", newRule: "new-long-func", label: "函数", newLabel: "Go 函数" },
@@ -564,72 +574,49 @@ export function evaluateRatchet(scan, ratchet) {
     }
   }
 
+  const pushV = (rule, target, actual, limit, message, file) =>
+    violations.push({ rule, ...(file ? { file } : {}), target, actual, limit, message });
+
   if (typeof lim.healthSelfMaxFileLoc === "number" && scan.healthSelfFiles) {
     for (const [file, loc] of [...scan.healthSelfFiles.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       if (loc > lim.healthSelfMaxFileLoc) {
-        violations.push({
-          rule: "health-self-file-size", file, target: file, actual: loc, limit: lim.healthSelfMaxFileLoc,
-          message: `看门狗文件 ${file} 达 ${loc} 行，超过单文件上限 ${lim.healthSelfMaxFileLoc} 行；请拆分或精简`,
-        });
+        pushV("health-self-file-size", file, loc, lim.healthSelfMaxFileLoc, `看门狗文件 ${file} 达 ${loc} 行，超过单文件上限 ${lim.healthSelfMaxFileLoc} 行；请拆分或精简`, file);
       }
     }
   }
 
   if ((scan.summary.webCycleNodes ?? 0) > 0) {
     const cycleDesc = (scan.webCycles || []).slice(0, 3).map((c) => c.join(" <-> ")).join(" | ");
-    violations.push({
-      rule: "web-coupling-cycles", target: "web/src/*", actual: scan.summary.webCycleNodes, limit: 0,
-      message: `web/src/* 检测到 ${scan.summary.webCycleNodes} 个模块存在循环依赖（硬红线 = 0，不允许放水）：${cycleDesc || "请运行 make health-hotspots 查看环详情"}`,
-    });
+    pushV("web-coupling-cycles", "web/src/*", scan.summary.webCycleNodes, 0, `web/src/* 检测到 ${scan.summary.webCycleNodes} 个模块存在循环依赖（硬红线 = 0，不允许放水）：${cycleDesc || "请运行 make health-hotspots 查看环详情"}`);
   }
   for (const fv of scan.webFoundationViolations || []) {
-    violations.push({
-      rule: "web-foundation-reverse-dep", file: fv.fromFile, target: fv.fromFile, actual: 1, limit: 0,
-      message: `基础层 ${fv.srcMod} 禁止反向依赖上层模块 ${fv.dstMod}（${fv.fromFile} -> ${fv.toFile}）；请将共享逻辑/类型下沉至 web/src/lib 或通过 props/回调注入`,
-    });
+    pushV("web-foundation-reverse-dep", fv.fromFile, 1, 0, `基础层 ${fv.srcMod} 禁止反向依赖上层模块 ${fv.dstMod}（${fv.fromFile} -> ${fv.toFile}）；请将共享逻辑/类型下沉至 web/src/lib 或通过 props/回调注入`, fv.fromFile);
   }
   if (typeof lim.agentsMdMaxKB === "number" && scan.summary.agentsKB > lim.agentsMdMaxKB) {
-    violations.push({
-      rule: "agents-md-size", file: "AGENTS.md", target: "AGENTS.md", actual: scan.summary.agentsKB, limit: lim.agentsMdMaxKB,
-      message: `AGENTS.md 膨胀至 ${scan.summary.agentsKB} KB（上限 ${lim.agentsMdMaxKB} KB）；请删旧写新控制开机规则税`,
-    });
+    pushV("agents-md-size", "AGENTS.md", scan.summary.agentsKB, lim.agentsMdMaxKB, `AGENTS.md 膨胀至 ${scan.summary.agentsKB} KB（上限 ${lim.agentsMdMaxKB} KB）；请删旧写新控制开机规则税`, "AGENTS.md");
   }
   if (typeof lim.bootDocsMaxKB === "number" && scan.summary.bootKB > lim.bootDocsMaxKB) {
-    violations.push({
-      rule: "boot-docs-size", target: "AGENTS.md + DESIGN.md + CONTRIBUTING.md", actual: scan.summary.bootKB, limit: lim.bootDocsMaxKB,
-      message: `开机规则文档总计膨胀至 ${scan.summary.bootKB} KB（上限 ${lim.bootDocsMaxKB} KB）；请精简热启动文档或将低频/子系统细则下沉至 docs/`,
-    });
+    pushV("boot-docs-size", "AGENTS.md + DESIGN.md + CONTRIBUTING.md", scan.summary.bootKB, lim.bootDocsMaxKB, `开机规则文档总计膨胀至 ${scan.summary.bootKB} KB（上限 ${lim.bootDocsMaxKB} KB）；请精简热启动文档或将低频/子系统细则下沉至 docs/`);
   }
 
   // 5-6. Go hard perf, doc links, compat sunsets
   for (const issue of scan.goPerfIssues || []) {
     if (!HARD_GO_PERF_RULES.has(issue.rule)) continue;
-    violations.push({
-      rule: `go-perf:${issue.rule}`, file: issue.path, target: `${issue.path}:${issue.line}`, actual: 1, limit: 0,
-      message: `${issue.path}:${issue.line} 命中性能红线 [${issue.rule}]：${issue.detail}`,
-    });
+    pushV(`go-perf:${issue.rule}`, `${issue.path}:${issue.line}`, 1, 0, `${issue.path}:${issue.line} 命中性能红线 [${issue.rule}]：${issue.detail}`, issue.path);
   }
   for (const issue of scan.docLinkIssues || []) {
-    violations.push({
-      rule: "doc-broken-link", file: issue.file, target: `${issue.file}:${issue.line}`, actual: 1, limit: 0,
-      message: `${issue.file}:${issue.line} 引用了不存在的仓内路径 ${issue.target}`,
-    });
+    pushV("doc-broken-link", `${issue.file}:${issue.line}`, 1, 0, `${issue.file}:${issue.line} 引用了不存在的仓内路径 ${issue.target}`, issue.file);
   }
   for (const m of scan.compatSunsets || []) {
+    const loc = `${m.file}:${m.line}`;
     if (m.status === "invalid") {
-      violations.push({
-        rule: "compat-sunset-invalid", file: m.file, target: `${m.file}:${m.line}`, actual: 1, limit: 0,
-        message: `${m.file}:${m.line} 的 compat(sunset: ${m.sunset}) 日期格式无效，请使用合法的 YYYY-MM-DD 自然日`,
-      });
+      pushV("compat-sunset-invalid", loc, 1, 0, `${loc} 的 compat(sunset: ${m.sunset}) 日期格式无效，请使用合法的 YYYY-MM-DD 自然日`, m.file);
     } else if (m.status === "expired") {
-      violations.push({
-        rule: "compat-sunset-expired", file: m.file, target: `${m.file}:${m.line}`, actual: Math.abs(m.daysLeft ?? 0), limit: 0,
-        message: `${m.file}:${m.line} 历史兼容代码已过退役日 ${m.sunset}（当前 ${m.today}，已超期 ${Math.abs(m.daysLeft ?? 0)} 天），请清理历史包袱`,
-      });
+      pushV("compat-sunset-expired", loc, Math.abs(m.daysLeft ?? 0), 0, `${loc} 历史兼容代码已过退役日 ${m.sunset}（当前 ${m.today}，已超期 ${Math.abs(m.daysLeft ?? 0)} 天），请清理历史包袱`, m.file);
     } else if (m.status === "soon") {
       warnings.push({
-        rule: "compat-sunset-soon", target: `${m.file}:${m.line}`, actual: m.daysLeft ?? 0, limit: COMPAT_SUNSET_WARN_DAYS,
-        message: `${m.file}:${m.line} 历史兼容代码将于 ${m.sunset} 退役（剩余 ${m.daysLeft ?? 0} 天），请提前安排清理`,
+        rule: "compat-sunset-soon", target: loc, actual: m.daysLeft ?? 0, limit: COMPAT_SUNSET_WARN_DAYS,
+        message: `${loc} 历史兼容代码将于 ${m.sunset} 退役（剩余 ${m.daysLeft ?? 0} 天），请提前安排清理`,
       });
     }
   }
@@ -688,6 +675,7 @@ export function computeRatcheted(scan, ratchet) {
     version: ratchet.version || 1,
     limits: nextLimits,
     files: tightenMap(ratchet.files, (p) => scan.bizFiles.get(p)?.loc ?? null, (v) => v <= lim.newFileMaxLoc),
+    fileBytesKB: tightenMap(ratchet.fileBytesKB, (p) => (scan.bizFiles.has(p) ? fileSizeKB(scan.bizFiles.get(p).bytes) : null), (v) => v <= lim.newFileMaxKB),
     goFuncs: tightenMap(ratchet.goFuncs, (k) => scan.goFuncs.get(k)?.loc ?? null, (v) => v < lim.newFuncMaxLoc),
     webFuncs: tightenMap(ratchet.webFuncs, (k) => scan.webFuncs?.get(k)?.loc ?? null, (v) => v < lim.newFuncMaxLoc),
     webStates: tightenMap(ratchet.webStates, (p) => { const c = scan.webComponents.get(p); return c ? c.states + (c.refs || 0) : null; }, (v) => v < lim.newComponentMaxStates),
@@ -744,7 +732,7 @@ function formatGithubSummary(scan, result, ratchet) {
   const lines = [
     "## Anti-Rot & AI Complexity Gate", "",
     `- Gate status: **${result.passed ? "PASS" : "FAIL"}**`,
-    `- System complexity: \`${s.complexity.toFixed(2)}x\` (weighted file \`${s.wFileLoc} LOC\`, ≥${LONG_FUNC_MIN_LOC}-line funcs \`${s.longFuncs}\` [Go \`${s.goLongFuncs ?? 0}\` + Web \`${s.webLongFuncs ?? 0}\`], Go net coupling \`${s.couplingEdges}/${lim.maxCouplingEdges}\` [total \`${s.totalCouplingEdges}\`, depth \`${s.maxChainDepth}/${lim.maxChainDepth ?? s.maxChainDepth}\`], Web net coupling \`${s.webCouplingEdges ?? 0}/${lim.maxWebCouplingEdges ?? s.webCouplingEdges ?? 0}\` [total \`${s.webTotalCouplingEdges ?? 0}\`, cycle modules \`${s.webCycleNodes ?? 0}/0\`, foundation reverse \`${s.webFoundationViolations ?? 0}/0\`], \`AGENTS.md\` \`${s.agentsKB}/${lim.agentsMdMaxKB} KB\`, boot docs \`${s.bootKB}/${lim.bootDocsMaxKB ?? DEFAULT_LIMITS.bootDocsMaxKB} KB\`)`,
+    `- System complexity: \`${s.complexity.toFixed(3)}x\` (surface \`${s.surface ?? 0}\` [routes \`${s.routes ?? 0}\` + tables \`${s.sqliteTables ?? 0}\`], branches \`${s.branches ?? 0}\` [Go \`${s.goBranches ?? 0}\` + Web \`${s.webBranches ?? 0}\`], dep edges \`${s.depEdges ?? 0}\` [Go \`${s.goDepEdges ?? 0}\` + Web \`${s.webDepEdges ?? 0}\`], weighted file \`${s.wFileLoc} LOC\`, ≥${LONG_FUNC_MIN_LOC}-line funcs \`${s.longFuncs}\` [Go \`${s.goLongFuncs ?? 0}\` + Web \`${s.webLongFuncs ?? 0}\`], Go net coupling \`${s.couplingEdges}/${lim.maxCouplingEdges}\` [total \`${s.totalCouplingEdges}\`, depth \`${s.maxChainDepth}/${lim.maxChainDepth ?? s.maxChainDepth}\`], Web net coupling \`${s.webCouplingEdges ?? 0}/${lim.maxWebCouplingEdges ?? s.webCouplingEdges ?? 0}\` [total \`${s.webTotalCouplingEdges ?? 0}\`, cycle modules \`${s.webCycleNodes ?? 0}/0\`, foundation reverse \`${s.webFoundationViolations ?? 0}/0\`], \`AGENTS.md\` \`${s.agentsKB}/${lim.agentsMdMaxKB} KB\`, boot docs \`${s.bootKB}/${lim.bootDocsMaxKB ?? DEFAULT_LIMITS.bootDocsMaxKB} KB\`)`,
     `- Monolith files (≥1,000 LOC): \`${s.bigFiles}\` · Cross-file duplication: \`${(s.dupRate ?? 0).toFixed(1)}%\` (\`${s.dupLines ?? 0}/${lim.maxDupLines ?? "-"}\` norm lines) · Debt markers: \`${s.debtMarkers}/${lim.maxDebtMarkers}\` · Go perf: hard \`${s.goHardPerfIssues ?? 0}/0\`, loop-concat \`${s.goLoopStringConcat ?? 0}/${lim.maxGoLoopStringConcat ?? s.goLoopStringConcat ?? 0}\` · Go serial tests: \`${s.goSerialTests ?? 0}/${lim.maxGoSerialTests ?? s.goSerialTests ?? 0}\``,
   ];
   const pushSec = (title, items, fmt) => { if (items?.length) lines.push("", `### ${title}`, "", ...items.map(fmt)); };
@@ -802,7 +790,7 @@ async function runCli() {
     };
     console.log(
       `Clowder-L Complexity Radar${r.filterDir ? ` [${r.filterDir}]` : ""} (${Date.now() - t0}ms)\n` +
-      `  系统复杂度 ${s.complexity.toFixed(2)}x | 加权文件长 ${s.wFileLoc} 行 | 长函数 ${s.longFuncs} (Go ${s.goLongFuncs ?? 0} + Web ${s.webLongFuncs ?? 0}) | Go净耦合 ${s.couplingEdges} 边 (总${s.totalCouplingEdges}·深${s.maxChainDepth}层) | Web净耦合 ${s.webCouplingEdges ?? 0} 边 (总${s.webTotalCouplingEdges ?? 0}·环${s.webCycleNodes ?? 0}模块) | 相似重复 ${(s.dupRate ?? 0).toFixed(1)}% (${s.dupLines ?? 0}行) | AGENTS.md ${s.agentsKB} KB / 开机文档 ${s.bootKB} KB | 放水标记 ${s.debtMarkers}`
+      `  系统复杂度 ${s.complexity.toFixed(3)}x (表面积 ${s.surface ?? 0} · 分支 ${s.branches ?? 0} · 细依赖 ${s.depEdges ?? 0}) | 加权文件长 ${s.wFileLoc} 行 | 长函数 ${s.longFuncs} (Go ${s.goLongFuncs ?? 0} + Web ${s.webLongFuncs ?? 0}) | Go净耦合 ${s.couplingEdges} 边 (总${s.totalCouplingEdges}·深${s.maxChainDepth}层) | Web净耦合 ${s.webCouplingEdges ?? 0} 边 (总${s.webTotalCouplingEdges ?? 0}·环${s.webCycleNodes ?? 0}模块) | 相似重复 ${(s.dupRate ?? 0).toFixed(1)}% (${s.dupLines ?? 0}行) | AGENTS.md ${s.agentsKB} KB / 开机文档 ${s.bootKB} KB | 放水标记 ${s.debtMarkers}`
     );
     printSec(`Top ${r.hotspots.length} 复杂度病灶（推荐优先拆分）`, r.hotspots, (h) => `[${h.kind.padEnd(9)}] ${h.location}  ${h.symbol}  ->  ${h.metric}`);
     printSec(`Top ${Math.min(10, r.monoliths.length)} 巨石文件`, r.monoliths.slice(0, 10), (f) => `[${f.kind.padEnd(3)}] ${f.path}  (${f.loc} 行)`);
@@ -848,7 +836,7 @@ async function runCli() {
   if (result.passed) {
     const selfPart = typeof lim.maxHealthSelfLoc === "number" ? ` | 自检 ${s.healthSelfLoc}/${lim.maxHealthSelfLoc}行` : "";
     console.log(
-      `[health-guard] PASS (${ms}ms) · 复杂度 ${s.complexity.toFixed(2)}x | 加权文件 ${s.wFileLoc} 行 | 长函数 ${s.longFuncs}(Go ${s.goLongFuncs ?? 0}+Web ${s.webLongFuncs ?? 0}) | 巨石 ${s.bigFiles} | Go耦合 ${s.couplingEdges}/${lim.maxCouplingEdges}(深${s.maxChainDepth}/${lim.maxChainDepth ?? s.maxChainDepth}) | Web耦合 ${s.webCouplingEdges ?? 0}/${lim.maxWebCouplingEdges ?? s.webCouplingEdges ?? 0}(环${s.webCycleNodes ?? 0}/0·底座反引${s.webFoundationViolations ?? 0}/0) | 重复 ${(s.dupRate ?? 0).toFixed(1)}%(${s.dupLines ?? 0}/${lim.maxDupLines ?? "-"}行) | AGENTS.md ${s.agentsKB}/${lim.agentsMdMaxKB}KB | 开机文档 ${s.bootKB}/${lim.bootDocsMaxKB ?? DEFAULT_LIMITS.bootDocsMaxKB}KB | 债务标记 ${s.debtMarkers}/${lim.maxDebtMarkers} | Go性能红线 ${s.goHardPerfIssues ?? 0}/0(循环拼接 ${s.goLoopStringConcat ?? 0}/${lim.maxGoLoopStringConcat ?? s.goLoopStringConcat ?? 0}) | 串行测试 ${s.goSerialTests ?? 0}/${lim.maxGoSerialTests ?? s.goSerialTests ?? 0}${selfPart}`
+      `[health-guard] PASS (${ms}ms) · 复杂度 ${s.complexity.toFixed(3)}x (表面积 ${s.surface ?? 0}·分支 ${s.branches ?? 0}·细依赖 ${s.depEdges ?? 0}) | 加权文件 ${s.wFileLoc} 行 | 长函数 ${s.longFuncs}(Go ${s.goLongFuncs ?? 0}+Web ${s.webLongFuncs ?? 0}) | 巨石 ${s.bigFiles} | Go耦合 ${s.couplingEdges}/${lim.maxCouplingEdges}(深${s.maxChainDepth}/${lim.maxChainDepth ?? s.maxChainDepth}) | Web耦合 ${s.webCouplingEdges ?? 0}/${lim.maxWebCouplingEdges ?? s.webCouplingEdges ?? 0}(环${s.webCycleNodes ?? 0}/0·底座反引${s.webFoundationViolations ?? 0}/0) | 重复 ${(s.dupRate ?? 0).toFixed(1)}%(${s.dupLines ?? 0}/${lim.maxDupLines ?? "-"}行) | AGENTS.md ${s.agentsKB}/${lim.agentsMdMaxKB}KB | 开机文档 ${s.bootKB}/${lim.bootDocsMaxKB ?? DEFAULT_LIMITS.bootDocsMaxKB}KB | 债务标记 ${s.debtMarkers}/${lim.maxDebtMarkers} | Go性能红线 ${s.goHardPerfIssues ?? 0}/0(循环拼接 ${s.goLoopStringConcat ?? 0}/${lim.maxGoLoopStringConcat ?? s.goLoopStringConcat ?? 0}) | 串行测试 ${s.goSerialTests ?? 0}/${lim.maxGoSerialTests ?? s.goSerialTests ?? 0}${selfPart}`
     );
     if (result.improvements.length > 0) {
       console.log(`[health-guard] 检测到 ${result.improvements.length} 项瘦身进展，可运行 \`make health-ratchet\` 单向锁死新水位：`);

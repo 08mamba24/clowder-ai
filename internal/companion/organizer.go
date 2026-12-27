@@ -274,7 +274,7 @@ func (m *Manager) OrganizeNow(ctx context.Context, manual bool) (res OrganizeRes
 	res.ScannedTopics = scannedTopics
 	res.ScannedMsgs = len(deltaMsgs)
 
-	if err := m.runOrganizerTurn(ctx, loc, st, mainAgent, deltaMsgs, loopTopicMsgs); err != nil {
+	if err := m.runOrganizerTurn(ctx, loc, st, mainAgent, deltaMsgs, loopTopicMsgs, since); err != nil {
 		runErr = err
 		return OrganizeResult{}, err
 	}
@@ -440,10 +440,7 @@ func (m *Manager) collectLoopTopicMessages(ctx context.Context, loops []OpenLoop
 	return loopTopicMsgs
 }
 
-// organizerLoopSelection mirrors the loops that organizerContext renders: every pending
-// (non-done) loop plus the most recently closed ones after the last organize pass (≤20).
-// Only those loops enter the organizer prompt, so only their source topics need a lookup.
-func organizerLoopSelection(loops []OpenLoop, lastOrganizedAt string) []OpenLoop {
+func recentClosedLoops(loops []OpenLoop, lastOrganizedAt string) []OpenLoop {
 	since, _ := time.Parse(time.RFC3339, lastOrganizedAt)
 	type closedLoop struct {
 		loop OpenLoop
@@ -459,16 +456,24 @@ func organizerLoopSelection(loops []OpenLoop, lastOrganizedAt string) []OpenLoop
 		}
 	}
 	sort.SliceStable(closed, func(i, j int) bool { return closed[i].at.After(closed[j].at) })
+	selected := make([]OpenLoop, 0, min(20, len(closed)))
+	for _, item := range closed[:min(20, len(closed))] {
+		selected = append(selected, item.loop)
+	}
+	return selected
+}
+
+// organizerLoopSelection mirrors the loops that organizerContext renders: every pending
+// (non-done) loop plus the most recently closed ones after the last organize pass (≤20).
+// Only those loops enter the organizer prompt, so only their source topics need a lookup.
+func organizerLoopSelection(loops []OpenLoop, lastOrganizedAt string) []OpenLoop {
 	selected := make([]OpenLoop, 0, len(loops))
 	for _, lp := range loops {
 		if lp.Status != "done" {
 			selected = append(selected, lp)
 		}
 	}
-	for _, item := range closed[:min(20, len(closed))] {
-		selected = append(selected, item.loop)
-	}
-	return selected
+	return append(selected, recentClosedLoops(loops, lastOrganizedAt)...)
 }
 
 // promptSafeLoops returns a copy of loops with source topic titles replaced by the live
@@ -528,7 +533,7 @@ func summarizeOrganizeInputs(deltaMsgs []store.RecentCrossTopicMessage, loopTopi
 	return len(topicSeen), latestEffective
 }
 
-func (m *Manager) runOrganizerTurn(ctx context.Context, loc i18n.Locale, st organizeRunState, agent store.Agent, deltaMsgs []store.RecentCrossTopicMessage, loopTopicMsgs map[string][]store.RecentCrossTopicMessage) error {
+func (m *Manager) runOrganizerTurn(ctx context.Context, loc i18n.Locale, st organizeRunState, agent store.Agent, deltaMsgs []store.RecentCrossTopicMessage, loopTopicMsgs map[string][]store.RecentCrossTopicMessage, since time.Time) error {
 	if agent.ID == "" {
 		var err error
 		agent, err = m.store.GetAgent(ctx, st.cfg.MainAgentID)
@@ -580,6 +585,42 @@ func (m *Manager) runOrganizerTurn(ctx context.Context, loc i18n.Locale, st orga
 			cleanup = binding.Cleanup
 		}
 	}
+	scopeMsgIDs := map[string]bool{}
+	earliest := time.Time{}
+	for _, dm := range deltaMsgs {
+		if dm.MessageID != "" {
+			scopeMsgIDs[dm.MessageID] = true
+		}
+		if eff := effectiveMessageTime(dm); !eff.IsZero() && (earliest.IsZero() || eff.Before(earliest)) {
+			earliest = eff
+		}
+	}
+	for _, msgs := range loopTopicMsgs {
+		for _, dm := range msgs {
+			if dm.MessageID != "" {
+				scopeMsgIDs[dm.MessageID] = true
+			}
+			if eff := effectiveMessageTime(dm); !eff.IsZero() && (earliest.IsZero() || eff.Before(earliest)) {
+				earliest = eff
+			}
+		}
+	}
+	evidenceSince := since
+	if evidenceSince.IsZero() {
+		evidenceSince = earliest
+	}
+	m.mu.Lock()
+	m.organizeScopeMsgIDs = scopeMsgIDs
+	m.organizeScopeSince = evidenceSince
+	m.organizeScopeActive = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.organizeScopeActive = false
+		m.organizeScopeMsgIDs = nil
+		m.organizeScopeSince = time.Time{}
+		m.mu.Unlock()
+	}()
 	if cleanup != nil {
 		defer cleanup()
 	}
@@ -717,25 +758,9 @@ func organizerContext(loc i18n.Locale, version string, startedAt time.Time, last
 	if !startedAt.IsZero() {
 		fmt.Fprintln(&b, label("服务启动时间（不代表已部署或验证）", "Service started (does not prove deployment or verification)"), startedAt.Format(time.RFC3339))
 	}
-	since, _ := time.Parse(time.RFC3339, last)
-	type closedLoop struct {
-		loop OpenLoop
-		at   time.Time
-	}
-	var closed []closedLoop
-	for _, lp := range loops {
-		if lp.Status != "done" {
-			continue
-		}
-		if at, err := time.Parse(time.RFC3339, lp.UpdatedAt); err == nil && !at.Before(since) {
-			closed = append(closed, closedLoop{lp, at})
-		}
-	}
-	if len(closed) > 0 {
-		sort.SliceStable(closed, func(i, j int) bool { return closed[i].at.After(closed[j].at) })
+	if closed := recentClosedLoops(loops, last); len(closed) > 0 {
 		fmt.Fprintln(&b, label("近期已关闭，除非明确提出新要求，否则不要重建", "Recently closed. Do not recreate without an explicit new request."))
-		for _, item := range closed[:min(20, len(closed))] {
-			lp := item.loop
+		for _, lp := range closed {
 			fmt.Fprintf(&b, "- %s [%s %s] %s\n", lp.ID, lp.SourceTopicID, lp.SourceTopicTitle, lp.Title)
 		}
 	}

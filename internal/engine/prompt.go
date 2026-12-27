@@ -191,16 +191,23 @@ func writeSystemIdentity(b *strings.Builder, self store.Agent, topic store.Topic
 	if cliEnabled {
 		cliDiagHint = c.cliDiagHint
 	}
-	writeFeedbackPromptLine(b, c, cliDiagHint)
+	writeFeedbackPromptLine(b, c, cliEnabled, cliDiagHint)
+	if cliEnabled && c.feedbackDraftRule != "" {
+		b.WriteString(c.feedbackDraftRule)
+	}
 	if c.languageLine != "" {
 		b.WriteString(c.languageLine)
 	}
 }
 
-func writeFeedbackPromptLine(b *strings.Builder, c *systemPromptCopy, cliDiagHint string) {
+func writeFeedbackPromptLine(b *strings.Builder, c *systemPromptCopy, cliEnabled bool, cliDiagHint string) {
 	ov := activeFeedbackTarget()
 	if ov == nil {
-		fmt.Fprintf(b, c.officialRepoFmt, DefaultOfficialRepo, DefaultOfficialRepo, cliDiagHint, DefaultOfficialRepo)
+		if cliEnabled {
+			fmt.Fprintf(b, c.officialRepoFmt, DefaultOfficialRepo, DefaultOfficialRepo, cliDiagHint)
+		} else {
+			fmt.Fprintf(b, c.officialRepoNoCLIFmt, DefaultOfficialRepo, DefaultOfficialRepo)
+		}
 		return
 	}
 	provider := strings.TrimSpace(ov.Provider)
@@ -212,11 +219,10 @@ func writeFeedbackPromptLine(b *strings.Builder, c *systemPromptCopy, cliDiagHin
 	if issuesURL == "" {
 		issuesURL = repoURL
 	}
-	cmdHint := strings.TrimSpace(ov.PromptCommandHint)
-	if cmdHint != "" {
-		fmt.Fprintf(b, c.customFeedbackWithCmdFmt, provider, repoURL, issuesURL, cliDiagHint, cmdHint)
+	if cliEnabled {
+		fmt.Fprintf(b, c.customFeedbackWithCmdFmt, provider, repoURL, issuesURL, cliDiagHint)
 	} else {
-		fmt.Fprintf(b, c.customFeedbackNoCmdFmt, provider, repoURL, issuesURL, cliDiagHint)
+		fmt.Fprintf(b, c.customFeedbackNoCmdFmt, provider, repoURL, issuesURL, "")
 	}
 }
 
@@ -231,39 +237,49 @@ func writeSystemProjectsAndLineage(b *strings.Builder, topic store.Topic, lineag
 			}
 		}
 	}
-	if strings.TrimSpace(topic.SourceTopicID) == "" && len(lineage.Relations) == 0 {
+	hasLineage := strings.TrimSpace(topic.SourceTopicID) != "" || len(lineage.Relations) > 0
+	hasReturnHook := strings.TrimSpace(topic.ReturnTopicID) != "" && strings.TrimSpace(topic.ReturnAgentID) != ""
+	if !hasLineage && !hasReturnHook {
 		return
 	}
-	b.WriteString(c.lineageHeading)
-	if strings.TrimSpace(topic.SourceTopicID) != "" {
-		if strings.TrimSpace(lineage.SourceTopicTitle) != "" {
-			fmt.Fprintf(b, c.spawnWithTitleFmt, lineage.SourceTopicTitle, topic.SourceTopicID)
-		} else {
-			fmt.Fprintf(b, c.spawnNoTitleFmt, topic.SourceTopicID)
-		}
-		if strings.TrimSpace(lineage.SourceMessage) != "" {
-			author := strings.TrimSpace(lineage.SourceAuthor)
-			if author == "" {
-				author = c.sourceAuthorFallback
+	if hasLineage {
+		b.WriteString(c.lineageHeading)
+		if strings.TrimSpace(topic.SourceTopicID) != "" {
+			if strings.TrimSpace(lineage.SourceTopicTitle) != "" {
+				fmt.Fprintf(b, c.spawnWithTitleFmt, lineage.SourceTopicTitle, topic.SourceTopicID)
+			} else {
+				fmt.Fprintf(b, c.spawnNoTitleFmt, topic.SourceTopicID)
 			}
-			fmt.Fprintf(b, c.originExcerptFmt, author, strings.ReplaceAll(lineage.SourceMessage, "\n", "\n> "))
+			if strings.TrimSpace(lineage.SourceMessage) != "" {
+				author := strings.TrimSpace(lineage.SourceAuthor)
+				if author == "" {
+					author = c.sourceAuthorFallback
+				}
+				fmt.Fprintf(b, c.originExcerptFmt, author, strings.ReplaceAll(lineage.SourceMessage, "\n", "\n> "))
+			}
+		}
+		if len(lineage.Relations) > 0 {
+			b.WriteString(c.relationsHeading)
+			b.WriteString(c.relationsTableHead)
+			for _, rel := range lineage.Relations {
+				roleLabel := c.roleSibling
+				switch rel.Role {
+				case store.TopicRelParent:
+					roleLabel = c.roleParent
+				case store.TopicRelChild:
+					roleLabel = c.roleChild
+				}
+				fmt.Fprintf(b, "| %s | %s | `%s` | `%s` |\n", roleLabel, strings.ReplaceAll(rel.Topic.Title, "|", "\\|"), rel.Topic.ID, rel.Topic.Status)
+			}
 		}
 	}
-	if len(lineage.Relations) > 0 {
-		b.WriteString(c.relationsHeading)
-		b.WriteString(c.relationsTableHead)
-		for _, rel := range lineage.Relations {
-			roleLabel := c.roleSibling
-			switch rel.Role {
-			case store.TopicRelParent:
-				roleLabel = c.roleParent
-			case store.TopicRelChild:
-				roleLabel = c.roleChild
-			}
-			fmt.Fprintf(b, "| %s | %s | `%s` | `%s` |\n", roleLabel, strings.ReplaceAll(rel.Topic.Title, "|", "\\|"), rel.Topic.ID, rel.Topic.Status)
+	if hasReturnHook {
+		if !hasLineage {
+			b.WriteString(c.returnHookHeading)
 		}
+		b.WriteString(c.returnHookGuide)
 	}
-	if cliEnabled {
+	if hasLineage && cliEnabled {
 		fmt.Fprintf(b, c.onDemandSyncFmt, sv.cliCmd, sv.cliCmd, sv.cliCmd)
 	}
 }
@@ -348,7 +364,6 @@ func writeSystemLeadSection(b *strings.Builder, self store.Agent, topic store.To
 		fmt.Fprintf(b, c.endlessIntroFmt, maxInt(1, topic.EndlessRounds))
 		b.WriteString(c.endlessNoStop)
 		b.WriteString(c.endlessKeepPushing)
-		b.WriteString(c.endlessAnchorGoal)
 	}
 }
 
@@ -563,12 +578,16 @@ func truncateHeadTail(s string, maxRunes int) string {
 }
 
 func truncateHeadTailForLocale(s string, maxRunes int, loc i18n.Locale) string {
+	return truncateHeadTailPctForLocale(s, maxRunes, 40, loc)
+}
+
+func truncateHeadTailPctForLocale(s string, maxRunes, headPct int, loc i18n.Locale) string {
 	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
 	c := systemCopyForLocale(loc)
 	runes := []rune(s)
-	headLen := maxRunes * 40 / 100
+	headLen := maxRunes * headPct / 100
 	tailLen := maxRunes - headLen
 	dropped := len(runes) - maxRunes
 	return string(runes[:headLen]) + fmt.Sprintf(c.truncateOmittedFmt, dropped) + string(runes[len(runes)-tailLen:])

@@ -226,7 +226,8 @@ function AppSidebarSlot({
         onDetachTopic={(t) => void actions.handleDetachTopic(t)}
         onNewTopicWithProject={(projectId) => nav.startNewTopic(projectId)}
         onDeleteProject={actions.handleDeleteProject}
-        onOpenSearch={(q = "") => modals.openSearch(q)}
+        onOpenSearch={(q) => modals.openSearch(q)}
+        onSearchQueryChange={modals.setSidebarQuery}
       />
 
       <PaneResizer
@@ -298,7 +299,7 @@ function AppKnowledgeSecondaryView({
     return (
       <UsagePage
         quotaTarget={modals.quotaTarget}
-        onQuotaLocated={() => modals.setQuotaTarget(undefined)}
+        onQuotaLocated={modals.clearQuotaTarget}
         onOpenAccountSettings={(target) => {
           modals.setSettingsProvider(target);
           modals.setSettingsInitialTab("accounts");
@@ -601,7 +602,6 @@ export function AppWorkspaceShell(props: AppWorkspaceShellProps) {
             stream={stream}
             worktrees={worktrees}
             actions={actions}
-            windowState={windowState}
             openTopicById={nav.openTopicById}
             openWorkLibrary={nav.openWorkLibrary}
             onMigrationStarted={onMigrationStarted}

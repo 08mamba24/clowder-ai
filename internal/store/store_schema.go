@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS topics (
 	id TEXT PRIMARY KEY,
 	title TEXT NOT NULL,
 	title_source TEXT NOT NULL DEFAULT '',
+	title_history TEXT NOT NULL DEFAULT '',
 	external_key TEXT NOT NULL DEFAULT '',
 	schedule_id TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'idle',
@@ -57,7 +58,6 @@ CREATE TABLE IF NOT EXISTS topics (
 	pinned INTEGER NOT NULL DEFAULT 0,
 	sort_order INTEGER NOT NULL DEFAULT 0,
 	archived_at TEXT NOT NULL DEFAULT '',
-	dm_count_used INTEGER NOT NULL DEFAULT 0,
 	queue_paused INTEGER NOT NULL DEFAULT 0,
 	queue_pause_reason TEXT NOT NULL DEFAULT '',
 	queue_revision INTEGER NOT NULL DEFAULT 0,
@@ -91,9 +91,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	thinking TEXT NOT NULL DEFAULT '',
 	tool_events_json TEXT NOT NULL DEFAULT '[]',
 	action_json TEXT NOT NULL DEFAULT '',
-	decision_json TEXT NOT NULL DEFAULT '', -- deprecated (ADR 014): stop writing in this release; DROP COLUMN in next release
 	approval_id TEXT NOT NULL DEFAULT '',
-	work_ref_json TEXT NOT NULL DEFAULT '', -- deprecated (ADR 014): stop writing now; keep final backfill before DROP COLUMN in next release
 	work_refs_json TEXT NOT NULL DEFAULT '[]',
 	event_meta_json TEXT NOT NULL DEFAULT '',
 	schedule_meta_json TEXT NOT NULL DEFAULT '',
@@ -289,6 +287,7 @@ CREATE TABLE IF NOT EXISTS approvals (
 	title TEXT NOT NULL,
 	summary TEXT NOT NULL DEFAULT '',
 	payload_json TEXT NOT NULL DEFAULT '{}',
+	attention_json TEXT NOT NULL DEFAULT '',
 	preview_json TEXT NOT NULL DEFAULT '[]',
 	options_json TEXT NOT NULL DEFAULT '[]',
 	allow_note INTEGER NOT NULL DEFAULT 1,
@@ -318,7 +317,7 @@ CREATE TABLE IF NOT EXISTS cat_groups (
 	epoch INTEGER NOT NULL DEFAULT 1,
 	last_synced_seq INTEGER NOT NULL DEFAULT 0,
 	my_cat_ids_json TEXT NOT NULL DEFAULT '[]',
-	wake_policy TEXT NOT NULL DEFAULT 'all',
+	wake_policy TEXT NOT NULL DEFAULT 'confirm',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -364,3 +363,8 @@ var sortableTimestampColumns = []struct {
 	{"cat_groups", []string{"created_at", "updated_at"}},
 	{"cat_group_members", []string{"joined_at"}},
 }
+
+// Older databases acquire messages.channel during column migration.
+const usageIndexSQL = `CREATE INDEX IF NOT EXISTS idx_messages_agent_usage_cover
+ ON messages(sender_type, created_at, seq, topic_id, channel, agent_id, sender_name, status, error_text, usage_json, id)
+ WHERE sender_type = 'agent' AND status != 'streaming'`

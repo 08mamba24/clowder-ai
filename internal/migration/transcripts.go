@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/meow-club/clowder-ai-air/internal/procutil"
+	"github.com/meow-club/clowder-ai-air/internal/sqliteutil"
 	"github.com/meow-club/clowder-ai-air/internal/store"
 )
 
@@ -355,7 +356,7 @@ func readV1SessionEvents(ctx context.Context, root, dir string) (events []v1Enve
 // order. Individual rows that fail to parse are skipped and counted; only a
 // broken database aborts.
 func readV1CanonicalEnvelopes(ctx context.Context, path string) (events []v1Envelope, unreadable int, err error) {
-	dsn := store.SQLiteFileURI(path) + "?mode=ro&_pragma=busy_timeout(1000)&_pragma=query_only(ON)"
+	dsn := sqliteutil.FileURI(path) + "?mode=ro&_pragma=busy_timeout(1000)&_pragma=query_only(ON)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open v1 session db: %w", err)

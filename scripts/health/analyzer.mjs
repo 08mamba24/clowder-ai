@@ -312,10 +312,10 @@ export function countInnerFixCommits(body) {
 }
 
 export const LONG_FUNC_MIN_LOC = 200;
-export const COMPLEXITY_BASE = { wFileLoc: 600, longFuncs: 80, coupling: 16, bootKB: 24 };
+export const COMPLEXITY_BASE = { surface: 350, branches: 40000, depEdges: 2800, bootKB: 20 };
 export const ASSEMBLY_PKGS = new Set(["internal/server"]);
 export const LEAF_INFRA_PKGS = new Set([
-  "internal/procutil", "internal/applog", "internal/netproxy", "internal/i18n", "internal/opener",
+  "internal/procutil", "internal/sqliteutil", "internal/applog", "internal/netproxy", "internal/i18n", "internal/opener",
 ]);
 export const FOUNDATION_PKGS = new Set([
   ...LEAF_INFRA_PKGS, "internal/mcpstdio", "internal/handoff", "internal/runtime", "internal/store",
@@ -379,35 +379,23 @@ const JS_TO_TS_EXTS = {
   ".cjs": [".cts", ".cjs", ".ts"],
 };
 
-export function webModule(filePath) {
-  const parts = filePath.split("/");
-  if (parts[0] !== "web" || parts[1] !== "src") return topModule(filePath);
-  if (parts.length <= 3) return "web/src";
-  if (parts[2] === "components") return parts.length > 4 ? `web/src/components/${parts[3]}` : "web/src/components";
-  return `web/src/${parts[2]}`;
-}
+export const webModule = (filePath) => (filePath.startsWith("web/src/") ? subsystemOf(filePath) : topModule(filePath));
 
-export function resolveWebImport(fromFile, spec, knownFiles = null) {
+export function resolveWebImport(fromFile, spec, knownFiles) {
   if (!spec || (!spec.startsWith(".") && !spec.startsWith("@/")) || NON_CODE_ASSET_RE.test(spec)) return null;
   const base = spec.startsWith("@/")
     ? path.posix.normalize("web/src/" + spec.slice(2))
     : path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), spec));
   if (!base.startsWith("web/src")) return null;
   const extMatch = /\.(m?js|cjs|jsx)$/i.exec(base);
-  if (knownFiles) {
-    const candidates = [base];
-    if (extMatch) {
-      const stem = base.slice(0, -extMatch[0].length);
-      for (const ext of JS_TO_TS_EXTS[extMatch[0].toLowerCase()] || []) candidates.push(`${stem}${ext}`);
-    } else {
-      for (const suf of [".ts", ".tsx", ".mts", ".cts", "/index.ts", "/index.tsx"]) candidates.push(`${base}${suf}`);
-    }
-    return candidates.find((c) => knownFiles.has(c)) || null;
-  }
+  const candidates = [base];
   if (extMatch) {
-    return `${base.slice(0, -extMatch[0].length)}${JS_TO_TS_EXTS[extMatch[0].toLowerCase()]?.[0] || ".ts"}`;
+    const stem = base.slice(0, -extMatch[0].length);
+    for (const ext of JS_TO_TS_EXTS[extMatch[0].toLowerCase()] || []) candidates.push(`${stem}${ext}`);
+  } else {
+    for (const suf of [".ts", ".tsx", ".mts", ".cts", "/index.ts", "/index.tsx"]) candidates.push(`${base}${suf}`);
   }
-  return /\.(ts|tsx|mts|cts)$/.test(base) ? base : `${base}.ts`;
+  return candidates.find((c) => knownFiles.has(c)) || null;
 }
 
 export function isHealthyWebStructuralEdge(edge) {
@@ -418,33 +406,34 @@ export function isHealthyWebStructuralEdge(edge) {
   return (src === "web/src/ui" || src === "web/src/components/ui") && dst === "web/src/lib";
 }
 
-export function findWebFoundationViolations(webImportsByFile, knownWebFiles) {
-  const violations = [], seen = new Set();
+export function analyzeWebImports(webImportsByFile, knownWebFiles) {
+  const webEdgeSet = new Set(), violations = [], seenViol = new Set();
+  let webDepEdges = 0;
   for (const [filePath, specs] of webImportsByFile.entries()) {
     if (!specs?.length) continue;
-    const srcMod = webModule(filePath);
-    if (!WEB_FOUNDATION_PKGS.has(srcMod)) continue;
+    const srcMod = webModule(filePath), seenTargets = new Set();
     for (const spec of specs) {
       const resolved = resolveWebImport(filePath, spec, knownWebFiles);
-      if (!resolved) continue;
+      if (!resolved || resolved === filePath) continue;
+      seenTargets.add(resolved);
       const dstMod = webModule(resolved);
-      if (dstMod === srcMod || ((srcMod === "web/src/ui" || srcMod === "web/src/components/ui") && dstMod === "web/src/lib")) continue;
+      if (dstMod === srcMod) continue;
+      const edge = `${srcMod}->${dstMod}`;
+      webEdgeSet.add(edge);
+      if (!WEB_FOUNDATION_PKGS.has(srcMod) || isHealthyWebStructuralEdge(edge)) continue;
       const key = `${filePath}->${resolved}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      violations.push({ srcMod, dstMod, fromFile: filePath, toFile: resolved, spec });
+      if (!seenViol.has(key)) { seenViol.add(key); violations.push({ srcMod, dstMod, fromFile: filePath, toFile: resolved, spec }); }
     }
+    webDepEdges += seenTargets.size;
   }
-  return violations.sort((a, b) => a.fromFile.localeCompare(b.fromFile) || a.toFile.localeCompare(b.toFile));
+  violations.sort((a, b) => a.fromFile.localeCompare(b.fromFile) || a.toFile.localeCompare(b.toFile));
+  return { webEdgeSet, webDepEdges, webFoundationViolations: violations, webCouplingGraph: analyzeWebCouplingGraph(webEdgeSet) };
 }
 
-export function analyzeWebCouplingGraph(edgeSet) {
-  const allEdges = [...edgeSet].sort();
-  const netEdges = allEdges.filter((e) => !isHealthyWebStructuralEdge(e));
-  const { adj, nodes } = buildAdj(allEdges);
-
+export function findSccCycles(edgeSet) {
+  const allEdges = [...edgeSet].sort(), { adj, nodes } = buildAdj(allEdges);
   let nextIdx = 0;
-  const stack = [], onStack = new Set(), indices = new Map(), lowlink = new Map(), sccs = [], nodeToScc = new Map();
+  const stack = [], onStack = new Set(), indices = new Map(), lowlink = new Map(), sccs = [];
   function strongconnect(v) {
     indices.set(v, nextIdx);
     lowlink.set(v, nextIdx++);
@@ -459,11 +448,10 @@ export function analyzeWebCouplingGraph(edgeSet) {
       }
     }
     if (lowlink.get(v) === indices.get(v)) {
-      const comp = [], sccId = sccs.length;
+      const comp = [];
       while (true) {
         const w = stack.pop();
         onStack.delete(w);
-        nodeToScc.set(w, sccId);
         comp.push(w);
         if (w === v) break;
       }
@@ -471,53 +459,129 @@ export function analyzeWebCouplingGraph(edgeSet) {
     }
   }
   for (const n of [...nodes].sort()) if (!indices.has(n)) strongconnect(n);
+  const cycles = sccs.filter((c) => c.length > 1).sort((a, b) => b.length - a.length || a[0].localeCompare(b[0]));
+  return { allEdges, nodes, cycles, cycleNodes: cycles.reduce((sum, c) => sum + c.length, 0) };
+}
 
-  const cycles = sccs.filter((c) => c.length > 1);
-  const cycleNodes = cycles.reduce((sum, c) => sum + c.length, 0);
+export function analyzeWebCouplingGraph(edgeSet) {
+  const { allEdges, cycles, cycleNodes } = findSccCycles(edgeSet);
+  const netEdges = allEdges.filter((e) => !isHealthyWebStructuralEdge(e));
   const mutualPairs = [];
   for (const e of allEdges) {
     const [a, b] = e.split("->");
     if (a < b && edgeSet.has(`${b}->${a}`)) mutualPairs.push(`${a} <-> ${b}`);
   }
-
-  const dagAdj = Array.from({ length: sccs.length }, () => new Set());
-  for (const e of allEdges) {
-    const [src, dst] = e.split("->");
-    const u = nodeToScc.get(src), v = nodeToScc.get(dst);
-    if (u !== undefined && v !== undefined && u !== v) dagAdj[u].add(v);
-  }
-  const depthMemo = new Int32Array(sccs.length);
-  function dagDepth(u) {
-    if (depthMemo[u]) return depthMemo[u];
-    let best = 1;
-    for (const v of dagAdj[u]) best = Math.max(best, 1 + dagDepth(v));
-    return (depthMemo[u] = best);
-  }
-  let maxDepth = 0;
-  for (let u = 0; u < sccs.length; u++) maxDepth = Math.max(maxDepth, dagDepth(u));
-  return { totalEdges: allEdges.length, netEdges, coupling: netEdges.length, cycles, cycleNodes, mutualPairs, maxDepth };
+  return { totalEdges: allEdges.length, netEdges, coupling: netEdges.length, cycles, cycleNodes, mutualPairs };
 }
 
-export function buildWebModuleEdgeSet(webImportsByFile, knownWebFiles) {
-  const edgeSet = new Set();
-  for (const [filePath, specs] of webImportsByFile.entries()) {
-    if (!specs?.length) continue;
-    const srcMod = webModule(filePath);
-    for (const spec of specs) {
-      const resolved = resolveWebImport(filePath, spec, knownWebFiles);
-      if (!resolved) continue;
-      const dstMod = webModule(resolved);
-      if (dstMod !== srcMod) edgeSet.add(`${srcMod}->${dstMod}`);
+export function countTrackedModules(paths, edgeSet, webEdgeSet) {
+  const mods = new Set();
+  for (const p of paths) {
+    if (isInternalBizGo(p)) mods.add(topModule(p));
+    else if (p.startsWith("web/src/") && !p.endsWith(".css")) mods.add(webModule(p));
+  }
+  for (const e of [...(edgeSet || []), ...(webEdgeSet || [])]) {
+    const [s, d] = e.split("->");
+    if (s) mods.add(s);
+    if (d) mods.add(d);
+  }
+  return mods.size;
+}
+
+export function buildModuleTopology({ goEdgeSet, webEdgeSet, bizFiles, goMap, webImportsByFile, webRuntimeImportsByFile, knownWebFiles }) {
+  const modMap = new Map(), goByPkg = new Map(), webByMod = new Map();
+  const ensureMod = (id, k) => {
+    if (!modMap.has(id)) modMap.set(id, { id, k, fi: 0, fo: 0, ni: 0, no: 0, files: 0, w1: 0, allCyc: 0 });
+    return modMap.get(id);
+  };
+  const pushFile = (map, key, item) => { if (!map.has(key)) map.set(key, []); map.get(key).push(item); };
+  for (const [p, f] of bizFiles.entries()) {
+    if (isInternalBizGo(p)) { const pkg = topModule(p); ensureMod(pkg, "g"); pushFile(goByPkg, pkg, { p, loc: f.loc || 0 }); }
+    else if (p.startsWith("web/src/") && !p.endsWith(".css")) { const m = webModule(p); ensureMod(m, "w"); pushFile(webByMod, m, { p, loc: f.loc || 0 }); }
+  }
+
+  const webScc = findSccCycles(webEdgeSet || new Set()), webCycSccOf = new Map();
+  webScc.cycles.forEach((c, ci) => c.forEach((m) => webCycSccOf.set(m, ci)));
+
+  const rawOuterEdges = [];
+  for (const [set, k, isHealthy] of [[goEdgeSet, "g", isHealthyStructuralEdge], [webEdgeSet, "w", isHealthyWebStructuralEdge]]) {
+    for (const e of [...(set || [])].sort()) {
+      const [src, dst] = e.split("->");
+      if (!src || !dst) continue;
+      const a = ensureMod(src, k), b = ensureMod(dst, k);
+      const isCyc = k === "w" && webCycSccOf.has(src) && webCycSccOf.get(src) === webCycSccOf.get(dst);
+      const isNet = !isCyc && !isHealthy(e);
+      a.fo++; b.fi++;
+      if (isNet) { a.no++; b.ni++; }
+      rawOuterEdges.push([src, dst, isCyc ? 2 : isNet ? 1 : 0]);
     }
   }
-  return edgeSet;
+
+  const inner = {};
+  for (const [mod, files] of webByMod.entries()) {
+    const rel = (p) => (mod === "web/src" ? p.slice(8) : p.startsWith(mod + "/") ? p.slice(mod.length + 1) : path.posix.basename(p));
+    const nodes = files.map((f) => ({ id: f.p, lbl: rel(f.p), loc: f.loc })).sort((a, b) => a.lbl.localeCompare(b.lbl));
+    const nIdx = new Map(nodes.map((n, i) => [n.id, i])), edgeMap = new Map();
+    for (const f of files) {
+      const rtSet = new Set(webRuntimeImportsByFile?.get(f.p) || []);
+      for (const spec of webImportsByFile?.get(f.p) || []) {
+        const dst = resolveWebImport(f.p, spec, knownWebFiles);
+        if (!dst || dst === f.p || webModule(dst) !== mod || !nIdx.has(dst)) continue;
+        const k = `${f.p}->${dst}`, rt = rtSet.has(spec) ? 1 : 0;
+        if (!edgeMap.has(k)) edgeMap.set(k, { s: nIdx.get(f.p), d: nIdx.get(dst), rt, k });
+        else if (rt) edgeMap.get(k).rt = 1;
+      }
+    }
+    const eList = [...edgeMap.values()];
+    const rtScc = findSccCycles(new Set(eList.filter((e) => e.rt).map((e) => e.k)));
+    const allScc = findSccCycles(new Set(eList.map((e) => e.k)));
+    inner[mod] = {
+      k: "w", n: nodes.map((x) => [x.lbl, x.loc]), e: eList.map((x) => [x.s, x.d, x.rt]),
+      rc: rtScc.cycles.map((c) => c.map((id) => nIdx.get(id))), ac: allScc.cycles.map((c) => c.map((id) => nIdx.get(id))),
+    };
+    Object.assign(modMap.get(mod), { files: nodes.length, w1: rtScc.cycleNodes, allCyc: allScc.cycleNodes });
+  }
+
+  for (const [pkg, files] of goByPkg.entries()) {
+    const nodes = files.map((f) => ({ id: f.p, lbl: path.posix.basename(f.p), loc: f.loc })).sort((a, b) => a.lbl.localeCompare(b.lbl));
+    const nIdx = new Map(nodes.map((n, i) => [n.id, i])), declOwner = new Map();
+    for (const n of nodes) for (const fn of goMap?.get(n.id)?.TopFuncs || []) declOwner.set(fn, n.id);
+    const eSet = new Set(), eList = [];
+    for (const n of nodes) {
+      const byDst = new Map();
+      for (const ident of goMap?.get(n.id)?.Idents || []) {
+        const owner = declOwner.get(ident);
+        if (owner && owner !== n.id) pushFile(byDst, owner, ident);
+      }
+      for (const [dst, syms] of [...byDst.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        eSet.add(`${n.id}->${dst}`);
+        eList.push([nIdx.get(n.id), nIdx.get(dst), syms.sort().slice(0, 4)]);
+      }
+    }
+    const scc = findSccCycles(eSet), mc = scc.cycles[0]?.length || 0;
+    inner[pkg] = { k: "g", n: nodes.map((x) => [x.lbl, x.loc]), e: eList, c: scc.cycles.map((c) => c.map((id) => nIdx.get(id))), cn: scc.cycleNodes, mc };
+    Object.assign(modMap.get(pkg), { files: nodes.length, w1: mc });
+  }
+
+  const ordered = [...modMap.values()].sort((a, b) => (a.k !== b.k ? (a.k === "g" ? -1 : 1) : (b.fi + b.fo) - (a.fi + a.fo) || a.id.localeCompare(b.id)));
+  const oIdx = new Map(ordered.map((m, i) => [m.id, i]));
+  const totalMods = ordered.length, cycleNodes = webScc.cycleNodes;
+  return {
+    outer: {
+      m: ordered.map((m) => [m.id, m.k, m.fi, m.fo, m.ni, m.no, m.files, m.w1, m.allCyc, webCycSccOf.has(m.id) ? 1 : 0]),
+      e: rawOuterEdges.map(([s, d, t]) => [oIdx.get(s), oIdx.get(d), t]),
+      cycleNodes, cycleRate: totalMods > 0 ? Number(((cycleNodes / totalMods) * 100).toFixed(1)) : 0,
+      netCount: rawOuterEdges.filter((x) => x[2] === 1).length,
+    },
+    inner,
+  };
 }
 
-export function analyzeGoSources(buffers, { historical = false } = {}) {
+export function analyzeGoSources(buffers, { historical = false, symbols = false } = {}) {
   const keys = [...buffers.keys()].filter((k) => k.endsWith(".go") && buffers.get(k));
   if (!keys.length) return new Map();
   const script = fileURLToPath(new URL("./scan.go", import.meta.url));
-  const output = execFileSync("go", ["run", script], {
+  const output = execFileSync("go", ["run", script, ...(symbols ? ["-symbols"] : [])], {
     input: keys.map((k) => JSON.stringify(buffers.get(k).toString("utf8"))).join("\n"),
     encoding: "utf8",
     maxBuffer: 128 * 1024 * 1024,
@@ -532,7 +596,6 @@ export function analyzeGoSources(buffers, { historical = false } = {}) {
 
 export const CODE_DEBT_RE = /\b(?:TODO|FIXME|HACK)\b|@ts-ignore|@ts-expect-error|eslint-disable|oxlint-disable/g;
 export const TEST_SKIP_RE = /\bt\.Skip(?:f|Now)?\s*\(/g;
-export const DEBT_MARKER_RE = /\b(?:TODO|FIXME|HACK)\b|@ts-ignore|@ts-expect-error|eslint-disable|oxlint-disable|\bt\.Skip(?:f|Now)?\s*\(/g;
 export const DUP_WINDOW = 12;
 export const DUP_MIN_WINDOW_CHARS = 220;
 export const DUP_MAX_IDIOM_FILES = 8;
@@ -763,8 +826,8 @@ function pushUniqueFuncs(target, filePath, items) {
 export function analyzeSourceBuffer(filePath, buf, go) {
   if (!buf) return null;
   const base = {
-    bytes: buf.length, loc: 0, longFuncs: 0, goLongFuncs: 0, webLongFuncs: 0,
-    edges: [], webImports: [], states: 0, refs: 0, effects: 0,
+    bytes: buf.length, loc: 0, branches: 0, longFuncs: 0, goLongFuncs: 0, webLongFuncs: 0,
+    edges: [], webImports: [], webRuntimeImports: [], states: 0, refs: 0, effects: 0,
     codeDebtCount: 0, testSkipCount: 0, debtCount: 0,
     goFuncDetails: [], webFuncDetails: [], goPerfIssues: [], httpRoutes: [], sqliteTables: [], dup: null,
   };
@@ -782,6 +845,7 @@ export function analyzeSourceBuffer(filePath, buf, go) {
   }
 
   if (filePath.endsWith(".go") && !filePath.endsWith("_test.go")) {
+    base.branches = go.Branches || 0;
     pushUniqueFuncs(base.goFuncDetails, filePath, (go.Functions ?? []).map((fn) => ({
       name: fn.Name, displayName: fn.DisplayName, line: fn.Line, endLine: fn.EndLine,
       loc: fn.EndLine - fn.Line + 1, branches: fn.Branches,
@@ -794,10 +858,12 @@ export function analyzeSourceBuffer(filePath, buf, go) {
     }
   } else if (TS_SOURCE.test(filePath)) {
     const tsInfo = analyzeTsSource(filePath, text, { minFuncLines: LONG_FUNC_MIN_LOC });
+    base.branches = tsInfo.branches || 0;
     base.states = tsInfo.states;
     base.refs = tsInfo.refs || 0;
     base.effects = tsInfo.effects;
     base.webImports = tsInfo.imports.filter((s) => s.startsWith(".") || s.startsWith("@/"));
+    base.webRuntimeImports = tsInfo.runtimeImports.filter((s) => s.startsWith(".") || s.startsWith("@/"));
     pushUniqueFuncs(base.webFuncDetails, filePath, tsInfo.functions);
     base.webLongFuncs = base.webFuncDetails.length;
   }
@@ -807,13 +873,7 @@ export function analyzeSourceBuffer(filePath, buf, go) {
   return base;
 }
 
-export function computeComplexityIndex({ wFileLoc, longFuncs, coupling, bootKB }) {
-  const r = (v, b) => Math.max(0.2, v / b);
-  return Number(Math.pow(
-    r(wFileLoc, COMPLEXITY_BASE.wFileLoc) *
-    r(Math.max(1, longFuncs), COMPLEXITY_BASE.longFuncs) *
-    r(Math.max(1, coupling), COMPLEXITY_BASE.coupling) *
-    r(Math.max(1, bootKB), COMPLEXITY_BASE.bootKB),
-    0.25,
-  ).toFixed(2));
+export function computeComplexityIndex({ surface = 0, branches = 0, depEdges = 0, bootKB = 0 }) {
+  const { surface: bS, branches: bB, depEdges: bD, bootKB: bK } = COMPLEXITY_BASE;
+  return Number(((surface / bS + branches / bB + depEdges / bD + bootKB / bK) / 4).toFixed(3));
 }

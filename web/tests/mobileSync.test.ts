@@ -1,0 +1,451 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { TopicQueueSnapshot } from "../src/lib/api/topicsTypes.ts";
+import { loadMobileHostAppearance } from "../src/lib/mobileHostAppearance.ts";
+import {
+  buildSafeDownloadHref,
+  isLocalGroupFile,
+  isRelayTunneledMediaPath,
+  isStalePostSendEcho,
+} from "../src/lib/mobileSheet.ts";
+import { MobileStartupStream } from "../src/lib/mobileStartupStream.ts";
+import {
+  mergeMobileReconciledSnapshot,
+  mergeMonotonicTopicQueue,
+  reconcileHostTopicsSnapshot,
+  reconcileTopicActiveAgentsSnapshot,
+  reconcileTopicApprovalsSnapshot,
+  reconcileTopicQueueSnapshot,
+} from "../src/lib/mobileSyncReconcile.ts";
+import { FakeEventSource, createMinimalReactDom, makeApproval, makeMessage, makeTopic, withViteSSR } from "./_helpers.ts";
+
+const seqMsg = (seq: number, overrides: Parameters<typeof makeMessage>[0] = {}) =>
+  makeMessage({ id: `m-${seq}`, topicId: "tp-1", seq, content: `msg-${seq}`, ...overrides });
+
+test("MobileStartupStream requires uninterrupted subscription and invalidates on disconnect, reorder, or profile edit", async () => {
+  const stream = new MobileStartupStream("a");
+  const pending = stream.beforeRead();
+  stream.setReady(true);
+  const rev = await pending;
+  assert.equal(stream.coversRead(rev, stream, 1), true);
+  assert.equal(stream.coversRead(rev, stream, 2), false);
+  assert.equal(stream.coversRead(rev, new MobileStartupStream("a"), 1), false);
+
+  // Disconnect mid-read invalidates snapshot even after reconnect.
+  stream.setReady(false);
+  stream.setReady(true);
+  assert.equal(stream.coversRead(rev, stream, 1), false);
+
+  // Reorder, profile edit, and resync invalidate active startup read.
+  let resyncs = 0;
+  const events = stream.handlers(() => {
+    resyncs += 1;
+  });
+  events.onReady();
+  for (const update of [events.onTopicsReordered, events.onUserProfileUpdated, events.onResync]) {
+    const r = await stream.beforeRead();
+    update();
+    assert.equal(stream.coversRead(r, stream, 1), false);
+  }
+  events.onDisconnect();
+  events.onReconnect();
+  assert.equal(resyncs, 2);
+
+  // Missing/timed-out ready event never suppresses recovery.
+  const cold = new MobileStartupStream("b");
+  assert.equal(await cold.beforeRead(1), null);
+  cold.setReady(true);
+  assert.equal(cold.coversRead(null, cold, 1), false);
+});
+
+test("mergeMobileReconciledSnapshot prevents gaps across page boundaries, mid-fetch arrivals, and stale streaming", () => {
+  // 1. Disconnected past page boundary (cached 1..30, reconnect 36..50): drop older prefix to prevent 31..35 gap.
+  const cached = Array.from({ length: 30 }, (_, i) => seqMsg(i + 1, i === 29 ? { status: "streaming", content: "half" } : {}));
+  const gapLatest = Array.from({ length: 15 }, (_, i) => seqMsg(36 + i));
+  const outGap = mergeMobileReconciledSnapshot(cached, "tp-1", gapLatest, true);
+  assert.equal(outGap.keptOlder, false);
+  assert.deepEqual([outGap.merged[0].seq, outGap.merged.at(-1)?.seq], [36, 50]);
+
+  // 2. New message@51 arrives during reconnect fetch: overlap must check against raw 36..50, not 36..51.
+  const baseline = Array.from({ length: 30 }, (_, i) => seqMsg(i + 1));
+  const reconciledLatest = [...gapLatest, seqMsg(51, { status: "streaming", content: "new" })];
+  const outMidFetch = mergeMobileReconciledSnapshot(baseline, "tp-1", reconciledLatest, true, gapLatest);
+  assert.equal(outMidFetch.keptOlder, false);
+  assert.deepEqual([outMidFetch.merged[0].seq, outMidFetch.merged.at(-1)?.seq], [36, 51]);
+
+  // 3. Overlapping window without stale streaming retains older pages and updates seq 30.
+  const overlap = Array.from({ length: 15 }, (_, i) => seqMsg(21 + i, 21 + i === 30 ? { status: "complete", content: "done" } : {}));
+  const outOverlap = mergeMobileReconciledSnapshot(cached, "tp-1", overlap, true);
+  assert.equal(outOverlap.keptOlder, true);
+  assert.equal(outOverlap.merged.length, 35);
+  assert.equal(outOverlap.merged[29].status, "complete");
+
+  // 4. Retained older message still marked streaming forces drop of older prefix.
+  const stuckOld = Array.from({ length: 30 }, (_, i) => seqMsg(i + 1, i === 9 ? { status: "streaming" } : {}));
+  const outStuck = mergeMobileReconciledSnapshot(stuckOld, "tp-1", overlap, true);
+  assert.equal(outStuck.keptOlder, false);
+  assert.equal(outStuck.merged[0].seq, 21);
+
+  // 5. Full window (latestHasMore=false) never resurrects server-deleted leading messages.
+  const afterDelete = cached.slice(1);
+  const outFull = mergeMobileReconciledSnapshot(cached, "tp-1", afterDelete, true, afterDelete, false);
+  assert.equal(outFull.keptOlder, false);
+  assert.equal(outFull.merged[0].seq, 2);
+});
+
+test("SSE-over-slow-HTTP reconciliation preserves newer agents, queue, approvals, and topic status", () => {
+  const agentsRes = reconcileTopicActiveAgentsSnapshot(
+    ["claude"],
+    { claude: { agentId: "claude", messageId: "m1", lastEventAt: "2026-12-21T00:00:01Z" } },
+    [{ type: "agent_status", status: { agentId: "claude", status: "idle" } }],
+  );
+  assert.deepEqual(agentsRes.activeAgents, []);
+  assert.deepEqual(agentsRes.activeStates, {});
+
+  // Buffered earlier working timestamp for same message must not regress newer snapshot lastEventAt.
+  const monoAgents = reconcileTopicActiveAgentsSnapshot(
+    ["claude"],
+    { claude: { agentId: "claude", messageId: "m1", startedAt: "2026-12-21T03:15:00Z", lastEventAt: "2026-12-21T03:15:30Z" } },
+    [{ type: "agent_status", status: { agentId: "claude", status: "working", messageId: "m1", lastEventAt: "2026-12-21T03:15:10Z" } }],
+  );
+  assert.equal(monoAgents.activeStates.claude?.lastEventAt, "2026-12-21T03:15:30Z");
+
+  const staleQ: TopicQueueSnapshot = { topicId: "tp-1", revision: 1, paused: false, items: [], activeAgentIds: ["claude"] };
+  const newerQ: TopicQueueSnapshot = { topicId: "tp-1", revision: 2, paused: true, items: [], activeAgentIds: [] };
+  const qOut = reconcileTopicQueueSnapshot(staleQ, newerQ);
+  assert.equal(qOut?.revision, 2);
+  assert.equal(qOut?.paused, true);
+  assert.equal(mergeMonotonicTopicQueue(newerQ, staleQ), newerQ);
+  assert.equal(mergeMonotonicTopicQueue(newerQ, null), null);
+  const otherTopicQ: TopicQueueSnapshot = { topicId: "tp-2", revision: 1, paused: false, items: [], activeAgentIds: [] };
+  assert.equal(mergeMonotonicTopicQueue(newerQ, otherTopicQ), otherTopicQ);
+
+  const staleApr = makeApproval({ id: "apr-1", topicId: "tp-1", kind: "decision", updatedAt: "2026-12-21T00:00:01.000000000Z" });
+  const newerApr = makeApproval({ id: "apr-1", topicId: "tp-1", kind: "decision", status: "approved", chosenOption: "A", updatedAt: "2026-12-21T00:00:02.000000000Z" });
+  const aprMap = reconcileTopicApprovalsSnapshot([staleApr], [newerApr]);
+  assert.equal(aprMap["apr-1"].status, "approved");
+
+  const staleTopic = makeTopic({ id: "tp-1", status: "working", updatedAt: "2026-12-21T00:00:01.000000000Z" });
+  const newerTopic = makeTopic({ id: "tp-1", status: "idle", updatedAt: "2026-12-21T00:00:02.000000000Z" });
+  const topicsOut = reconcileHostTopicsSnapshot([staleTopic], new Map([["tp-1", newerTopic]]), new Set());
+  assert.equal(topicsOut[0].status, "idle");
+});
+
+test("mobile relay media URL safety, local group file isolation, and IME post-send echo guard", () => {
+  assert.equal(isRelayTunneledMediaPath("/api/v1/attachments/abc"), true);
+  assert.equal(isRelayTunneledMediaPath("blob:https://clowder.example/123"), false);
+  assert.equal(isRelayTunneledMediaPath("data:image/png;base64,abc"), false);
+
+  assert.equal(buildSafeDownloadHref("/api/v1/attachments/abc"), "/api/v1/attachments/abc?download=1");
+  assert.equal(buildSafeDownloadHref("/api/v1/topics/t1/file?path=a.png&raw=1"), "/api/v1/topics/t1/file?path=a.png&raw=1&download=1");
+  assert.equal(buildSafeDownloadHref("blob:https://clowder.example/uuid-1"), "blob:https://clowder.example/uuid-1");
+  assert.equal(buildSafeDownloadHref("data:image/png;base64,AAAA"), "data:image/png;base64,AAAA");
+
+  assert.equal(isLocalGroupFile("/api/v1/groups/g/files/p?download=1"), true);
+  assert.equal(isLocalGroupFile("/api/v1/topics/t/attachments/p"), false);
+  assert.equal(isLocalGroupFile(undefined), false);
+
+  // Voice dictation trailing punctuation rebound vs genuine follow-up edits.
+  assert.equal(isStalePostSendEcho("手机端发送还是有一个问题。", "手机端发送还是有一个问题", 1400, 1900), true);
+  assert.equal(isStalePostSendEcho("真的吗？！", "真的吗", 1400, 1900), true);
+  assert.equal(isStalePostSendEcho("再补一句", "你好世界", 1050, 1900), false);
+  assert.equal(isStalePostSendEcho("你好世界2", "你好世界", 1050, 1900), false);
+  assert.equal(isStalePostSendEcho("。", "！", 1050, 1900), false);
+  assert.equal(isStalePostSendEcho("你好世界", "你好世界", 1901, 1900), false);
+});
+
+test("loadMobileHostAppearance skips fallback listAgents after host switch", async () => {
+  let stale = false;
+  let listCalls = 0;
+  const styleDeferred = Promise.withResolvers<null>();
+  const pending = loadMobileHostAppearance(
+    {
+      getUIStyle: () => styleDeferred.promise as never,
+      listAgents: async () => {
+        listCalls += 1;
+        return [];
+      },
+    },
+    () => stale,
+  );
+  stale = true;
+  styleDeferred.resolve(null);
+  const res = await pending;
+  assert.equal(listCalls, 0);
+  assert.equal(res.agents, null);
+});
+
+test("mobile search deep jump uses bounded range pages and survives cache, resync, and weak-network races", async (t) => {
+  FakeEventSource.reset();
+  let scrolledId = "";
+  const classes = new Set<string>();
+  const makeTarget = (id: string) => ({
+    closest: () => null,
+    scrollIntoView: () => { scrolledId = id; },
+    offsetWidth: 100,
+    classList: { add: (c: string) => classes.add(c), remove: (c: string) => classes.delete(c) },
+  });
+  const dom = createMinimalReactDom({
+    getElementById: (id) => (id.startsWith("msg-") ? makeTarget(id.slice(4)) : null),
+  });
+  const restore = dom.install();
+
+  const pageUrls: string[] = [];
+  let customMsgHandler: ((url: URL) => Promise<Response> | Response | null) | null = null;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname.endsWith("/messages")) {
+      const override = customMsgHandler ? await customMsgHandler(url) : null;
+      if (override) return override;
+      const tid = url.pathname.split("/")[4];
+      const before = Number(url.searchParams.get("beforeSeq") || "0");
+      const after = Number(url.searchParams.get("afterSeq") || "0");
+      const limit = Number(url.searchParams.get("limit") || "15");
+      if (before > 0) pageUrls.push(url.search);
+      const hi = before > 0 ? before - 1 : 420;
+      const lo = Math.max(after + 1, hi - limit + 1);
+      const msgs = Array.from({ length: Math.max(0, hi - lo + 1) }, (_, i) => seqMsg(lo + i, { topicId: tid }));
+      return Response.json({ messages: msgs, hasMore: lo > after + 1, oldestSeq: msgs[0]?.seq ?? 0, activeAgents: [] });
+    }
+    if (url.pathname.endsWith("/approvals")) return Response.json({ approvals: [] });
+    if (url.pathname.endsWith("/works")) return Response.json({ works: [] });
+    return Response.json({});
+  });
+
+  try {
+    await withViteSSR(async (vite) => {
+      const { useMobileTopicSession } = (await vite.ssrLoadModule("/src/components/mobile/useMobileTopicSession.ts")) as typeof import("../src/components/mobile/useMobileTopicSession.ts");
+      const { useMobileTimelineScroll } = (await vite.ssrLoadModule("/src/components/mobile/useMobileTimelineScroll.ts")) as typeof import("../src/components/mobile/useMobileTimelineScroll.ts");
+      const toastMod = (await vite.ssrLoadModule("/src/lib/toast.ts")) as typeof import("../src/lib/toast.ts");
+      toastMod.resetToastsForTest();
+      toastMod.toast.error("old jump err", { id: "chat-jump-seq" });
+
+      const topics = [makeTopic({ id: "tp-1" }), makeTopic({ id: "tp-2" })];
+      const handled: number[] = [];
+      let latestSession!: ReturnType<typeof useMobileTopicSession>;
+      const noop = () => {};
+      const noopAsync = async () => {};
+      const pickZh = (zh: string) => zh;
+      const onHandled = (s?: number) => { if (s !== undefined) handled.push(s); };
+
+      function MobileHarness({ focusId, focusTargetSeq, focusSeq }: { focusId?: string; focusTargetSeq?: number; focusSeq?: number }) {
+        const session = useMobileTopicSession({
+          activeHostId: "host-1", activeHostSessionReady: true, topics,
+          setTopics: noop, refreshAllHostsInbox: noopAsync, showToast: noop,
+          L: pickZh, onCapturePrependAnchor: noop, onClearPrependAnchor: noop,
+          onPinToBottomNext: noop, onResetScrollForTopic: noop, onCloseSheet: noop,
+        });
+        latestSession = session;
+        useMobileTimelineScroll({
+          activeTopicId: session.activeTopic?.id ?? "",
+          messagesTopicId: session.messagesTopicId,
+          initialSyncPending: session.initialSyncPending,
+          messages: session.messages,
+          hasMoreMessages: session.hasMoreMessages,
+          loadingOlder: session.loadingOlder,
+          onLoadOlder: session.handleLoadOlderMessages,
+          onLoadMessagesToSeq: session.handleLoadMessagesToSeq,
+          focusMessageId: focusId ?? null,
+          focusTargetSeq,
+          focusMessageSeq: focusSeq ?? 0,
+          onFocusMessageHandled: onHandled,
+        });
+        return null;
+      }
+
+      const root = createRoot(dom.container as unknown as Element);
+      const drain = async (pred?: () => boolean) => {
+        for (let i = 0; i < 30; i += 1) {
+          await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+          if (pred?.()) return;
+        }
+      };
+      try {
+        // 1. 420 -> #10 uses 2 range requests (compact=1&limit=200), highlights target, clears lingering jump toast.
+        await act(async () => { root.render(React.createElement(MobileHarness, { focusId: "m-10", focusTargetSeq: 10, focusSeq: 1 })); });
+        await drain(() => handled.includes(1));
+        assert.deepEqual(pageUrls, ["?compact=1&limit=200&beforeSeq=406", "?compact=1&limit=200&beforeSeq=206"]);
+        assert.equal(latestSession.messages.length, 415);
+        assert.equal(scrolledId, "m-10");
+        assert.equal(classes.has("is-jump-highlight"), true);
+        assert.equal(toastMod.getToasts().some((x) => x.key === "chat-jump-seq"), false);
+
+        // 2. Cached topic A (415 msgs) -> switch to B -> search A #10: must wait for initial snapshot before finishing.
+        await act(async () => { latestSession.selectTopic("tp-2"); });
+        await drain(() => latestSession.messagesTopicId === "tp-2" && !latestSession.initialSyncPending);
+        const initialSnapA = Promise.withResolvers<Response>();
+        let snapAIntercepted = false;
+        customMsgHandler = (url) => {
+          if (url.pathname.includes("/tp-1/") && !url.searchParams.get("beforeSeq") && !snapAIntercepted) {
+            snapAIntercepted = true;
+            return initialSnapA.promise;
+          }
+          return null;
+        };
+        pageUrls.length = 0;
+        await act(async () => {
+          latestSession.selectTopic("tp-1");
+          root.render(React.createElement(MobileHarness, { focusId: "m-10", focusTargetSeq: 10, focusSeq: 2 }));
+        });
+        await drain();
+        assert.equal(handled.includes(2), false, "cached hit must wait for initial snapshot before marking handled");
+        await act(async () => {
+          initialSnapA.resolve(Response.json({
+            messages: Array.from({ length: 15 }, (_, i) => seqMsg(406 + i, { topicId: "tp-1" })),
+            hasMore: true, oldestSeq: 406, activeAgents: [],
+          }));
+        });
+        await drain(() => handled.includes(2));
+        assert.equal(pageUrls.length, 2);
+        assert.equal(latestSession.messages.some((m) => m.id === "m-10"), true);
+
+        // 3. Initial refresh 500 on cached topic unlocks subsequent search; resync during backfill neither sticks loadingOlder nor drops jump.
+        await act(async () => { latestSession.selectTopic("tp-2"); });
+        await drain(() => latestSession.messagesTopicId === "tp-2" && !latestSession.initialSyncPending);
+        let failFirstSnap = true;
+        customMsgHandler = (url) => {
+          if (url.pathname.includes("/tp-1/") && !url.searchParams.get("beforeSeq") && failFirstSnap) {
+            failFirstSnap = false;
+            return Response.json({ error: "net" }, { status: 500 });
+          }
+          return null;
+        };
+        await act(async () => { latestSession.selectTopic("tp-1"); });
+        await drain(() => !latestSession.initialSyncPending);
+        const lateOldPage = Promise.withResolvers<Response>();
+        let holdOnce = true;
+        let resyncFails = true;
+        customMsgHandler = (url) => {
+          if (url.searchParams.get("beforeSeq") && holdOnce) {
+            holdOnce = false;
+            return lateOldPage.promise;
+          }
+          if (!url.searchParams.get("beforeSeq") && resyncFails) {
+            resyncFails = false;
+            return Response.json({ error: "resync-500" }, { status: 500 });
+          }
+          return null;
+        };
+        await act(async () => { root.render(React.createElement(MobileHarness, { focusId: "m-1", focusTargetSeq: 1, focusSeq: 3 })); });
+        await drain(() => latestSession.loadingOlder);
+        // Trigger resync 500 -> loadingOlder must release; then resync succeeds while old page resolves late -> jump retries & succeeds.
+        const es1 = FakeEventSource.instances.at(-1)!;
+        await act(async () => { es1.emit("resync", {}); });
+        await drain(() => !latestSession.loadingOlder);
+        assert.equal(latestSession.loadingOlder, false, "failed resync must release loadingOlder");
+        await act(async () => { es1.emit("resync", {}); });
+        await drain();
+        await act(async () => { lateOldPage.resolve(Response.json({ messages: [], hasMore: true })); });
+        await drain(() => handled.includes(3));
+        assert.equal(latestSession.messages.some((m) => m.id === "m-1"), true);
+
+        // 4. Superseded delayed 500 never re-pops toast; legacy non-search jump stops after 1 failed 500.
+        const slow500 = Promise.withResolvers<Response>();
+        let legacyCalls = 0;
+        customMsgHandler = (url) => {
+          if (!url.searchParams.get("beforeSeq")) return null;
+          if (Number(url.searchParams.get("limit")) === 200) return slow500.promise;
+          legacyCalls += 1;
+          return Response.json({ error: "500" }, { status: 500 });
+        };
+        await act(async () => { latestSession.selectTopic("tp-2"); });
+        await drain(() => latestSession.messagesTopicId === "tp-2" && !latestSession.initialSyncPending);
+        await act(async () => { root.render(React.createElement(MobileHarness, { focusId: "m-10", focusTargetSeq: 10, focusSeq: 4 })); });
+        await act(async () => { root.render(React.createElement(MobileHarness, { focusId: "m-415", focusTargetSeq: 415, focusSeq: 5 })); });
+        await act(async () => { slow500.resolve(Response.json({ error: "500" }, { status: 500 })); });
+        await drain(() => handled.includes(5));
+        assert.equal(handled.includes(4), false);
+        assert.equal(toastMod.getToasts().some((x) => x.key === "chat-jump-seq"), false);
+
+        await act(async () => { root.render(React.createElement(MobileHarness, { focusId: "m-legacy-missing", focusSeq: 6 })); });
+        await drain();
+        assert.equal(legacyCalls, 1, "legacy non-search focus must stop after 1 failed page instead of looping");
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("mobile composer requests a newline key, omits restrictive accept filter and enforces direct vs remote upload size limits", async () => {
+  const dom = createMinimalReactDom();
+  const restore = dom.install();
+  try {
+    await withViteSSR(async (vite) => {
+      const { MobileComposer } = (await vite.ssrLoadModule("/src/components/mobile/MobileComposer.tsx")) as typeof import("../src/components/mobile/MobileComposer.tsx");
+      const { useMobileComposerAttachments } = (await vite.ssrLoadModule("/src/components/mobile/useMobileComposerAttachments.ts")) as typeof import("../src/components/mobile/useMobileComposerAttachments.ts");
+      const { relayClient } = (await vite.ssrLoadModule("/src/lib/relayClient.ts")) as typeof import("../src/lib/relayClient.ts");
+      const { api } = (await vite.ssrLoadModule("/src/lib/api.ts")) as typeof import("../src/lib/api.ts");
+
+      const toasts: string[] = [];
+      const uploaded: string[] = [];
+      const origUpload = api.uploadAttachment;
+      const origIsRemote = relayClient.isRemoteMode;
+      let remoteMode = false;
+      relayClient.isRemoteMode = () => remoteMode;
+      api.uploadAttachment = async (file: File) => {
+        uploaded.push(file.name);
+        return { id: "att-1", name: file.name, mimeType: file.type || "video/mp4", size: file.size, isImage: false, isText: false, url: "/api/v1/attachments/att-1" };
+      };
+
+      let handler!: ReturnType<typeof useMobileComposerAttachments>;
+      const draftRef = { current: { text: "", attachments: [] as never[] } };
+      function Harness() {
+        handler = useMobileComposerAttachments({
+          topicId: "tp-1",
+          draftRef,
+          onDraftChange: (next) => { draftRef.current = typeof next === "function" ? next(draftRef.current) : next; },
+          onToast: (m) => toasts.push(m),
+        });
+        return null;
+      }
+
+      const root = createRoot(dom.container as unknown as Element);
+      const makeSizedFile = (name: string, type: string, size: number) =>
+        Object.defineProperty(new File(["x"], name, { type }), "size", { value: size });
+      try {
+        const html = renderToStaticMarkup(React.createElement(MobileComposer, {
+          draftKey: "mobile-video-test", topicId: "tp-1", agents: [], harnesses: [], agentEfforts: {},
+          onChangeAgentEfforts: async () => {}, activeAgents: [], isWorking: false, queue: null,
+          onQueueChange: () => {}, onSend: async () => ({}), onCancel: async () => {},
+          onFocusChange: () => {}, onToast: () => {}, onOpenLightbox: () => {},
+        }));
+        assert.match(html, /<textarea[^>]*enterkeyhint="enter"/i, "mobile keyboards should offer a newline");
+        const fileInputTag = html.match(/<input[^>]*type="file"[^>]*>/i)?.[0] ?? "";
+        assert.ok(fileInputTag, "expected hidden file input in MobileComposer");
+        assert.equal(/\baccept=/i.test(fileInputTag), false, "mobile file input must not block video via accept whitelist");
+
+        await act(async () => { root.render(React.createElement(Harness)); });
+
+        // Remote mode: 9 MB video rejected with 8 MB / 32 MB hint; 4 MB video accepted.
+        remoteMode = true;
+        await act(async () => {
+          handler.handleFileInputChange({ target: { files: [makeSizedFile("big.mov", "video/quicktime", 9 * 1024 * 1024)], value: "" } } as never);
+          handler.handleFileInputChange({ target: { files: [makeSizedFile("short.mp4", "video/mp4", 4 * 1024 * 1024)], value: "" } } as never);
+        });
+        assert.deepEqual(uploaded, ["short.mp4"]);
+        assert.match(toasts[0] ?? "", /8 MB.*32 MB/);
+
+        // Direct mode: 9 MB video accepted; 33 MB video rejected with 32 MB hint.
+        remoteMode = false;
+        await act(async () => {
+          handler.handleFileInputChange({ target: { files: [makeSizedFile("lan.mov", "video/quicktime", 9 * 1024 * 1024)], value: "" } } as never);
+          handler.handleFileInputChange({ target: { files: [makeSizedFile("huge.mp4", "video/mp4", 33 * 1024 * 1024)], value: "" } } as never);
+        });
+        assert.deepEqual(uploaded, ["short.mp4", "lan.mov"]);
+        assert.match(toasts[1] ?? "", /32 MB/);
+      } finally {
+        api.uploadAttachment = origUpload;
+        relayClient.isRemoteMode = origIsRemote;
+        await act(async () => { root.unmount(); });
+      }
+    });
+  } finally {
+    restore();
+  }
+});

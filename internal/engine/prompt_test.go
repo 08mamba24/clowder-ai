@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -171,6 +172,28 @@ func TestBuildSystemPromptWindowsSilentBackgroundRule(t *testing.T) {
 	}
 }
 
+func TestBuildSystemPromptHumanInput(t *testing.T) {
+	t.Parallel()
+	self := store.Agent{ID: "codex", Name: "codex", Available: true}
+	for _, goos := range []string{"windows", "darwin"} {
+		for _, enabled := range []bool{true, false} {
+			for _, loc := range []i18n.Locale{i18n.LocaleZhCN, i18n.LocaleEn} {
+				prompt := buildSystemPromptForOSLocale(self, store.Topic{}, []store.Agent{self}, enabled, nil, "", TopicLineageContext{}, goos, loc)
+				rule := "禁止只写正文"
+				if loc == i18n.LocaleEn {
+					rule = "Never wait on the user via prose alone"
+				}
+				cmd := cliCommandForOS(goos)
+				for _, fragment := range []string{rule, cmd + " ask ", cmd + " ping "} {
+					if strings.Contains(prompt, fragment) != enabled {
+						t.Errorf("%s %v CLI=%t: unexpected presence of %q", goos, loc, enabled, fragment)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestBuildSystemPromptWithFallbackInstructions(t *testing.T) {
 	t.Parallel()
 	self := store.Agent{ID: "codex", Name: "codex", DisplayName: "砚砚", Adapter: "codex", Available: true}
@@ -273,12 +296,15 @@ func TestBuildSystemPromptHostEnvironmentAndCLIOverview(t *testing.T) {
 		"`ping`",
 		"https://github.com/" + DefaultOfficialRepo,
 		"https://github.com/" + DefaultOfficialRepo + "/issues",
-		"gh issue create -R " + DefaultOfficialRepo,
+		"clowder approve propose --action feedback.draft",
 		"`clowder status` / `clowder logs`",
 	} {
 		if !strings.Contains(withCLI, want) {
 			t.Errorf("system prompt with CLI missing %q:\n%s", want, withCLI)
 		}
+	}
+	if strings.Contains(withCLI, "gh issue create") {
+		t.Errorf("system prompt with CLI should prefer feedback.draft over gh issue create:\n%s", withCLI)
 	}
 
 	withoutCLI := buildSystemPromptForOS(self, topic, []store.Agent{self}, false, nil, "", TopicLineageContext{}, "darwin")
@@ -290,6 +316,9 @@ func TestBuildSystemPromptHostEnvironmentAndCLIOverview(t *testing.T) {
 	}
 	if strings.Contains(withoutCLI, "`clowder status` / `clowder logs`") {
 		t.Fatalf("expected CLI diagnostic hint omitted when cliEnabled=false")
+	}
+	if strings.Contains(withoutCLI, "clowder approve propose --action feedback.draft") || strings.Contains(withoutCLI, "feedback.draft") {
+		t.Fatalf("expected feedback.draft omitted when cliEnabled=false")
 	}
 	if strings.Contains(withoutCLI, "`clowder` 能力速览") || strings.Contains(withoutCLI, "`clowder docs`") {
 		t.Fatalf("expected CLI overview and docs hint omitted when cliEnabled=false")
@@ -323,25 +352,28 @@ func TestBuildSystemPromptFeedbackTargetOverride(t *testing.T) {
 	for _, want := range []string{
 		"官方仓库与反馈（GitForge）",
 		"https://git.example.com/org/clowder-ai",
-		"forge-cli issue create -p org/clowder-ai",
+		"feedback.draft",
 	} {
 		if !strings.Contains(zh, want) {
 			t.Errorf("zh prompt missing %q:\n%s", want, zh)
 		}
 	}
-	if strings.Contains(zh, "gh issue create") {
-		t.Errorf("zh prompt should not mention gh issue create when overridden:\n%s", zh)
+	if strings.Contains(zh, "gh issue create") || strings.Contains(zh, "forge-cli issue create") {
+		t.Errorf("zh prompt should route custom feedback through feedback.draft instead of direct CLI command:\n%s", zh)
 	}
 
 	en := buildSystemPromptForOSLocale(self, topic, []store.Agent{self}, true, nil, "", TopicLineageContext{}, "darwin", i18n.LocaleEn)
-	if !strings.Contains(en, "Official repo & feedback (GitForge)") || !strings.Contains(en, "forge-cli issue create") {
-		t.Errorf("en prompt missing overridden feedback target:\n%s", en)
+	if !strings.Contains(en, "Official repo & feedback (GitForge)") || strings.Contains(en, "forge-cli issue create") {
+		t.Errorf("en prompt should route overridden feedback target through feedback.draft:\n%s", en)
+	}
+	if !strings.Contains(en, "clowder approve propose --action feedback.draft") {
+		t.Errorf("en prompt missing feedback.draft rule:\n%s", en)
 	}
 
 	SetFeedbackTargetOverride(nil)
 	restored := buildSystemPromptForOSLocale(self, topic, []store.Agent{self}, true, nil, "", TopicLineageContext{}, "darwin", i18n.LocaleZhCN)
-	if !strings.Contains(restored, "gh issue create -R "+DefaultOfficialRepo) {
-		t.Errorf("expected default GitHub feedback hint restored:\n%s", restored)
+	if !strings.Contains(restored, "clowder approve propose --action feedback.draft") || strings.Contains(restored, "gh issue create") {
+		t.Errorf("expected default feedback.draft hint restored without gh bypass:\n%s", restored)
 	}
 }
 
@@ -539,7 +571,7 @@ func TestBuildSystemPromptLeadCoordinatorAndTeammateEffort(t *testing.T) {
 	solo := topic
 	solo.EndlessMode = true
 	single := buildSystemPromptForOS(lead, solo, []store.Agent{lead}, true, nil, "", TopicLineageContext{}, "darwin")
-	if strings.Contains(single, "主动协调与闭环验收") || !strings.Contains(single, "无穷模式运行铁律") {
+	if strings.Contains(single, "主动协调与闭环验收") || !strings.Contains(single, "RSI 模式硬边界") {
 		t.Fatal(single)
 	}
 	peerPrompt := buildSystemPromptForOS(peer, topic, []store.Agent{lead, peer}, true, nil, "", TopicLineageContext{}, "darwin")
@@ -778,8 +810,8 @@ func TestHistoryPromptTerminalStatusBudgetAndOmission(t *testing.T) {
 		t.Fatalf("raw error leaked under budget omission:\n%s", res.Prompt)
 	}
 	for _, m := range msgs {
-		if !containsID(res.DeliveredMessageIDs, m.ID) {
-			t.Errorf("DeliveredMessageIDs missing filtered message %q: %v", m.ID, res.DeliveredMessageIDs)
+		if containsID(res.DeliveredMessageIDs, m.ID) != strings.Contains(res.Prompt, fmt.Sprintf("[#%d ·", m.Seq)) {
+			t.Errorf("delivery mismatch for %q: %v", m.ID, res.DeliveredMessageIDs)
 		}
 	}
 	if !containsID(res.DeliveredMessageIDs, "trigger") || countID(res.DeliveredMessageIDs, "trigger") != 1 {
@@ -799,8 +831,8 @@ func TestHistoryPromptTerminalStatusBudgetAndOmission(t *testing.T) {
 	if enRes.OmittedHistoryCount <= 0 || !strings.Contains(enRes.Prompt, "older omitted") {
 		t.Fatalf("expected en omitted notice, omitted=%d prompt:\n%s", enRes.OmittedHistoryCount, enRes.Prompt)
 	}
-	if !containsID(enRes.DeliveredMessageIDs, "m05") {
-		t.Errorf("en DeliveredMessageIDs missing empty terminal: %v", enRes.DeliveredMessageIDs)
+	if containsID(enRes.DeliveredMessageIDs, "m05") || !containsID(enRes.DeliveredMessageIDs, "m40") {
+		t.Errorf("en terminal delivery mismatch: %v", enRes.DeliveredMessageIDs)
 	}
 }
 
@@ -879,6 +911,19 @@ func TestBuildSystemPromptReasonableBudgetAndNoLegacyVars(t *testing.T) {
 	if !strings.Contains(en, "`clowder docs`") {
 		t.Fatalf("expected on-demand clowder docs hint in en prompt:\n%s", en)
 	}
+	for _, want := range []string{"类型/lint/回归单测", "companion memory set", "agent profile set", "--expected-version", "授权卡", "未锁定且未固定", "不把 `lessons` 全量注入 L0"} {
+		if !strings.Contains(zh, want) {
+			t.Errorf("zh prompt missing zero-bloat three-tier ladder contract %q", want)
+		}
+	}
+	for _, want := range []string{"structural gates", "companion memory set", "agent profile set", "--expected-version", "authorization card", "locked or pinned", "never inject the full `lessons` table into L0"} {
+		if !strings.Contains(en, want) {
+			t.Errorf("en prompt missing zero-bloat three-tier ladder contract %q", want)
+		}
+	}
+	if strings.Contains(zh, "%!") || strings.Contains(en, "%!") {
+		t.Errorf("format verb placeholder mismatch in prompt copy (zh=%v en=%v)", strings.Contains(zh, "%!"), strings.Contains(en, "%!"))
+	}
 	// Anti-bloat budget ceiling (preserves full fluency while preventing unbounded growth).
 	const maxCoreBytes = 14000
 	if len(zh) > maxCoreBytes {
@@ -886,5 +931,342 @@ func TestBuildSystemPromptReasonableBudgetAndNoLegacyVars(t *testing.T) {
 	}
 	if len(en) > maxCoreBytes {
 		t.Errorf("en core L0 prompt grew too large: %d bytes (limit %d)", len(en), maxCoreBytes)
+	}
+}
+
+func TestHistoryWindowInterruptedResume(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	e, st := setupTestEngine(t, nil)
+	topic := mustTopicTitle(t, st, "history")
+	var msgs []store.Message
+	for i := 1; i <= 26; i++ {
+		m := store.Message{TopicID: topic.ID, SenderType: store.SenderAgent, AgentID: "codex", Status: store.StatusComplete, Content: strings.Repeat("文", 1900)}
+		switch i {
+		case 1, 3, 13, 15:
+			m.SenderType, m.AgentID, m.Content = store.SenderUser, "", "旧约束"
+		case 25:
+			m.Content = strings.Repeat("长", 6000)
+		case 26:
+			m.SenderType, m.AgentID, m.Content = store.SenderUser, "", "继续"
+		}
+		saved, err := st.CreateMessage(ctx, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs = append(msgs, saved)
+	}
+	trigger := msgs[25]
+	cold := zhHistoryPrompt(t, msgs, trigger, false, nil, maxHistoryRunes, maxPerMsgRunes)
+	if cold.OmittedHistoryCount != len(msgs)-len(cold.DeliveredMessageIDs) || cold.OmittedHistoryCount == 0 || !strings.Contains(cold.Prompt, "中间省略") {
+		t.Fatalf("omitted=%d delivered=%v", cold.OmittedHistoryCount, cold.DeliveredMessageIDs)
+	}
+	checkHistoryBudget(t, cold)
+	tr := turnRunner{e: e, task: queuedTask{topicID: topic.ID}, agent: historyTestSelf(), promptRes: cold, hasModelProgress: true, newSessID: "resume"}
+	tr.persistSessionBinding(store.Message{Status: store.StatusInterrupted}, 0, false, nil)
+	seen, err := st.ListSeenMessageIDs(ctx, topic.ID, tr.agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if seen[m.ID] != containsID(cold.DeliveredMessageIDs, m.ID) || (m.SenderType == store.SenderUser && !seen[m.ID]) {
+			t.Errorf("seq %d seen=%t", m.Seq, seen[m.ID])
+		}
+	}
+	for i := 0; i < 3; i++ {
+		next := store.Message{ID: fmt.Sprintf("next%d", i), SenderType: store.SenderUser, Content: "继续"}
+		hot := zhHistoryPrompt(t, msgs, next, true, seen, maxHistoryRunes, maxPerMsgRunes)
+		if hot.OmittedHistoryCount != 0 || len(hot.DeliveredMessageIDs) != 1 || hot.DeliveredMessageIDs[0] != next.ID || strings.Contains(hot.Prompt, "[#") {
+			t.Fatalf("resume %d: %v", i, hot.DeliveredMessageIDs)
+		}
+	}
+	rebuilt := zhHistoryPrompt(t, msgs, trigger, false, nil, maxHistoryRunes, maxPerMsgRunes)
+	if rebuilt.Prompt != cold.Prompt {
+		t.Fatal("cold rebuild lost history")
+	}
+	fresh := append(msgs, store.Message{ID: "fresh", Seq: 27, SenderType: store.SenderUser, Content: "补充", CreatedAt: time.Now()})
+	resumed := zhHistoryPrompt(t, fresh, trigger, true, seen, maxHistoryRunes, maxPerMsgRunes)
+	if resumed.OmittedHistoryCount != 0 || !strings.Contains(resumed.Prompt, "本轮补充 1 条") || !containsID(resumed.DeliveredMessageIDs, "fresh") {
+		t.Fatal(resumed.DeliveredMessageIDs)
+	}
+	other := testBuildTurnPrompt(store.Agent{ID: "gemini"}, historyTestNames(), msgs, nil, false, trigger, false, "", maxHistoryRunes, maxPerMsgRunes, i18n.LocaleZhCN, nil)
+	if !containsID(other.DeliveredMessageIDs, msgs[24].ID) {
+		t.Fatal("fresh agent missed excerpt")
+	}
+}
+
+func TestHistoryWindowLatePeer(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	msgs := []store.Message{
+		{ID: "late", Seq: 1, SenderType: store.SenderAgent, AgentID: "codex", Status: store.StatusStreaming, CreatedAt: now, Content: "迟到结果"},
+		{ID: "old", Seq: 2, SenderType: store.SenderUser, CreatedAt: now.Add(time.Second), Content: "旧约束"},
+		{ID: "recent", Seq: 3, SenderType: store.SenderUser, CreatedAt: now.Add(2 * time.Second), Content: strings.Repeat("文", 100)},
+	}
+	trigger := store.Message{ID: "trigger", SenderType: store.SenderUser, Content: "继续"}
+	cold := zhHistoryPrompt(t, msgs, trigger, false, nil, 135, 120)
+	if len(cold.DeliveredMessageIDs) != 2 || !containsID(cold.DeliveredMessageIDs, "recent") {
+		t.Fatal(cold.DeliveredMessageIDs)
+	}
+	msgs[0].Status = store.StatusComplete
+	msgs[0].UpdatedAt = now.Add(3 * time.Second)
+	seen := map[string]bool{"recent": true}
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("own%d", i)
+		msgs = append(msgs, store.Message{ID: id, Seq: int64(i + 4), SenderType: store.SenderAgent, AgentID: "claude", Status: store.StatusComplete, CreatedAt: now.Add(time.Duration(4+i) * time.Second), Content: strings.Repeat("长", 4000)})
+		seen[id] = true
+	}
+	hot := zhHistoryPrompt(t, msgs, trigger, true, seen, 135, 120)
+	if !strings.Contains(hot.Prompt, "迟到结果") || len(hot.DeliveredMessageIDs) != 2 || !containsID(hot.DeliveredMessageIDs, "late") {
+		t.Fatal(hot.Prompt)
+	}
+	seen["late"] = true
+	if again := zhHistoryPrompt(t, msgs, trigger, true, seen, 135, 120); len(again.DeliveredMessageIDs) != 1 {
+		t.Fatal(again.DeliveredMessageIDs)
+	}
+}
+
+func TestHistoryWindowMaintenanceAndTies(t *testing.T) {
+	t.Parallel()
+	for _, stamp := range []time.Time{{}, time.Now()} {
+		msgs := []store.Message{
+			{ID: "attachment", Seq: 1, SenderType: store.SenderUser, CreatedAt: stamp, UpdatedAt: stamp.Add(time.Hour), Content: "附件"},
+			{ID: "restart", Seq: 2, SenderType: store.SenderAgent, AgentID: "codex", Status: store.StatusInterrupted, CreatedAt: stamp, UpdatedAt: stamp.Add(time.Hour), Content: "重启"},
+			{ID: "latest", Seq: 3, SenderType: store.SenderUser, CreatedAt: stamp, Content: "最新"},
+		}
+		res := zhHistoryPrompt(t, msgs, store.Message{ID: "trigger"}, false, nil, 10, 10)
+		if res.OmittedHistoryCount != 2 || !containsID(res.DeliveredMessageIDs, "latest") {
+			t.Fatal(res.Prompt)
+		}
+	}
+}
+
+func TestBuildTriggerMeta(t *testing.T) {
+	t.Parallel()
+	agents := defaultTestAgents()
+	names := map[string]string{"codex": "砚砚"}
+	for _, tc := range []struct {
+		text          string
+		direct, group bool
+	}{
+		{"@gemini 画只猫", true, false},
+		{"@all 看看", false, true},
+		{"@本话题 @gemini 看看", true, true},
+		{"@codex 看看", false, false},
+		{"发给 x@gemini.com 和 `@gemini`", false, false},
+	} {
+		msg := store.Message{SenderType: store.SenderUser, Content: tc.text}
+		got := buildTriggerMeta("t1", "gemini", names, agents, msg, i18n.LocaleZhCN)
+		if got == nil || got.ExplicitMention != tc.direct || got.GroupMention != tc.group {
+			t.Errorf("%q => %+v", tc.text, got)
+		}
+	}
+	dm := store.Message{ID: "m1", Channel: store.ChannelDM, SenderType: store.SenderAgent, AgentID: "codex", Content: "@gemini 帮查下"}
+	want := runtime.TriggerMeta{MessageID: "m1", TopicID: "t1", Channel: "dm", SenderType: "agent", SenderID: "codex", SenderName: "砚砚", Content: dm.Content}
+	if got := buildTriggerMeta("t1", "gemini", names, agents, dm, i18n.LocaleZhCN); got == nil || *got != want {
+		t.Errorf("dm => %+v, want %+v", got, want)
+	}
+	if buildTriggerMeta("t1", "gemini", names, agents, store.Message{}, i18n.LocaleZhCN) != nil {
+		t.Error("expected nil for empty trigger")
+	}
+}
+
+func TestEngineTriggerMetaAndImageOnlyReply(t *testing.T) {
+	t.Parallel()
+	const tinyPNGB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	var (
+		mu   sync.Mutex
+		reqs []runtime.RunRequest
+		mode string
+	)
+	eng, st := setupTestEngine(t, func(_ context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		mu.Lock()
+		reqs = append(reqs, req)
+		curMode := mode
+		mu.Unlock()
+		switch curMode {
+		case "reply_image":
+			emit(runtime.Event{
+				Kind: runtime.EventToolResult, ToolUseID: "acp-msg-img-1", ToolName: "image",
+				ToolStatus: "ok", ReplyImage: true,
+				ToolImages: []runtime.ToolImage{{MimeType: "image/png", Data: tinyPNGB64}},
+			})
+		case "non_reply_tool_image":
+			emit(runtime.Event{
+				Kind: runtime.EventToolResult, ToolUseID: "orphan-read", ToolName: "read_file",
+				ToolStatus: "ok",
+				ToolImages: []runtime.ToolImage{{MimeType: "image/png", Data: tinyPNGB64}},
+			})
+		default:
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "ok"})
+		}
+	})
+	eng.SetCLIEnv("http://127.0.0.1:0", "/bin/echo", filepath.Join(t.TempDir(), "clowder.db"))
+	popReq := func() runtime.RunRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		r := reqs[len(reqs)-1]
+		return r
+	}
+
+	// 1. Direct human @mention + image-only reply (ReplyImage: true) succeeds without empty-reply retry.
+	tp := mustTopicTitle(t, st, "trigger-meta-img")
+	mode = "reply_image"
+	mustPostInput(t, eng, PostInput{TopicID: tp.ID, SenderName: "刘政东", Content: "@gemini 直接画张图"})
+	eng.Wait()
+	if tr := popReq().Trigger; tr == nil || !tr.ExplicitMention || tr.GroupMention || tr.SenderName != "刘政东" || tr.Content != "@gemini 直接画张图" {
+		t.Fatalf("unexpected direct Trigger: %+v", tr)
+	}
+	if reply := waitAgentComplete(t, st, tp.ID, "gemini"); len(reply.ToolEvents) != 1 || len(reply.ToolEvents[0].Images) != 1 {
+		t.Fatalf("expected completed image-only reply, got %+v", reply)
+	}
+
+	// 2. Non-reply orphan tool image (ReplyImage: false) must still trip empty-reply guard (2 attempts).
+	before := len(reqs)
+	mode = "non_reply_tool_image"
+	mustPostInput(t, eng, PostInput{TopicID: tp.ID, Content: "@gemini 只读图不说话"})
+	eng.Wait()
+	if len(reqs)-before != 2 {
+		t.Fatalf("non-reply tool image bypassed empty-reply guard: attempts=%d", len(reqs)-before)
+	}
+
+	// 3. SystemGenerated post, agent-spawned subtopic, and RetryAgent must never claim user direct @mention.
+	mode = "text"
+	mustPostInput(t, eng, PostInput{TopicID: tp.ID, Content: "@gemini 系统任务", SystemGenerated: true})
+	eng.Wait()
+	if tr := popReq().Trigger; tr == nil || tr.SenderType != "system" || tr.ExplicitMention {
+		t.Fatalf("SystemGenerated should not claim user explicitMention: %+v", tr)
+	}
+	subRes, err := eng.SpawnSubtopic(context.Background(), SpawnSubtopicRequest{
+		SourceTopicID: tp.ID, Title: "agent-spawn", Prompt: "@gemini 派生活",
+		Targets: []string{"gemini"}, FromAgent: true, FromAgentID: "codex",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	if tr := popReq().Trigger; tr == nil || tr.SenderType != "agent" || tr.SenderID != "codex" || tr.ExplicitMention {
+		t.Fatalf("FromAgent spawn should not claim user explicitMention: %+v", tr)
+	}
+	if err := eng.RetryAgent(context.Background(), subRes.Topic.ID, "gemini"); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	if tr := popReq().Trigger; tr != nil {
+		t.Fatalf("RetryAgent on DB history should omit TriggerMeta, got %+v", tr)
+	}
+}
+
+func TestConcurrentPeerIdentity(t *testing.T) {
+	t.Parallel()
+	names := map[string]string{"a": "Twin", "b": "Twin"}
+	var msgs []store.Message
+	for _, id := range []string{"a", "a", "b", "private"} {
+		msgs = append(msgs, store.Message{AgentID: id, SenderType: store.SenderAgent, Channel: store.ChannelPublic, Status: store.StatusStreaming})
+	}
+	msgs[3].Channel = store.ChannelDM
+	trigger := store.Message{ID: "trigger", SenderType: store.SenderUser}
+	got := testBuildTurnPrompt(store.Agent{ID: "self"}, names, msgs, nil, false, trigger, false, "", maxHistoryRunes, maxPerMsgRunes, i18n.LocaleZhCN, nil)
+	if strings.Count(got.Prompt, "`a`") != 1 || strings.Count(got.Prompt, "`b`") != 1 || strings.Contains(got.Prompt, "private") {
+		t.Fatalf("unexpected concurrent peers: %s", got.Prompt)
+	}
+}
+
+func TestHistoryWindowProactiveMessageOnHotResume(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	msgs := []store.Message{
+		{ID: "u1", Seq: 1, SenderType: store.SenderUser, Content: "早", CreatedAt: now},
+		{ID: "a1", Seq: 2, SenderType: store.SenderAgent, AgentID: "claude", Status: store.StatusComplete, Content: "普通回复", CreatedAt: now.Add(time.Second)},
+		{ID: "p1", Seq: 3, SenderType: store.SenderAgent, AgentID: "claude", RoutingNote: "proactive:无穷模式防空转拍板", Status: store.StatusComplete, Content: "顺嘴提一嘴 #2587", CreatedAt: now.Add(2 * time.Second)},
+		{ID: "p2", Seq: 4, SenderType: store.SenderAgent, AgentID: "claude", RoutingNote: "proactive", Status: store.StatusComplete, Content: "喝水了吗", CreatedAt: now.Add(3 * time.Second)},
+	}
+	trigger := store.Message{ID: "u2", Seq: 5, SenderType: store.SenderUser, Content: "那边在干啥来着？", CreatedAt: now.Add(4 * time.Second)}
+	seen := map[string]bool{"u1": true, "a1": true}
+
+	zh := zhHistoryPrompt(t, msgs, trigger, true, seen, maxHistoryRunes, maxPerMsgRunes)
+	if !containsID(zh.DeliveredMessageIDs, "p1") || !containsID(zh.DeliveredMessageIDs, "p2") || containsID(zh.DeliveredMessageIDs, "a1") {
+		t.Fatalf("unexpected delivered IDs on hot resume: %v", zh.DeliveredMessageIDs)
+	}
+	for _, want := range []string{"Claude（你的后台主动提醒 · 来自：无穷模式防空转拍板）", "顺嘴提一嘴 #2587", "Claude（你的后台主动提醒）", "喝水了吗"} {
+		if !strings.Contains(zh.Prompt, want) {
+			t.Errorf("zh hot prompt missing %q:\n%s", want, zh.Prompt)
+		}
+	}
+	if strings.Contains(zh.Prompt, "普通回复") {
+		t.Errorf("normal own reply leaked on hot resume:\n%s", zh.Prompt)
+	}
+
+	en := enHistoryPrompt(t, msgs, trigger, true, seen, maxHistoryRunes, maxPerMsgRunes)
+	for _, want := range []string{"Claude (your background proactive message · From: 无穷模式防空转拍板)", "Claude (your background proactive message)"} {
+		if !strings.Contains(en.Prompt, want) {
+			t.Errorf("en hot prompt missing %q:\n%s", want, en.Prompt)
+		}
+	}
+	peer := testBuildTurnPrompt(store.Agent{ID: "codex"}, historyTestNames(), msgs, nil, false, trigger, false, "", maxHistoryRunes, maxPerMsgRunes, i18n.LocaleZhCN, nil)
+	if !strings.Contains(peer.Prompt, "Claude（后台主动提醒 · 来自：无穷模式防空转拍板）") {
+		t.Errorf("peer prompt missing proactive label:\n%s", peer.Prompt)
+	}
+
+	seen["p1"], seen["p2"] = true, true
+	again := zhHistoryPrompt(t, msgs, trigger, true, seen, maxHistoryRunes, maxPerMsgRunes)
+	if len(again.DeliveredMessageIDs) != 1 || again.DeliveredMessageIDs[0] != "u2" || strings.Contains(again.Prompt, "顺嘴提一嘴") {
+		t.Fatalf("proactive messages re-injected after seen: delivered=%v prompt=%s", again.DeliveredMessageIDs, again.Prompt)
+	}
+}
+
+func TestEngineHotResumeSeesOutOfBandProactiveMessageOnce(t *testing.T) {
+	t.Parallel()
+	var (
+		mu   sync.Mutex
+		reqs []runtime.RunRequest
+	)
+	eng, st := setupTestEngine(t, func(_ context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		mu.Lock()
+		reqs = append(reqs, req)
+		mu.Unlock()
+		emit(runtime.Event{Kind: runtime.EventSessionInit, SessionID: "cli-sess-companion-1"})
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "收到"})
+	})
+	tp := mustTopicTitle(t, st, "daily-companion")
+
+	// Turn 1 establishes the persistent CLI session.
+	mustPostInput(t, eng, PostInput{TopicID: tp.ID, Content: "@claude 第一轮"})
+	eng.Wait()
+
+	// Out-of-band proactive message authored by background organizer as self.
+	if _, err := st.CreateMessage(context.Background(), store.Message{
+		TopicID:     tp.ID,
+		Channel:     store.ChannelPublic,
+		SenderType:  store.SenderAgent,
+		SenderName:  "Claude",
+		AgentID:     "claude",
+		Content:     "无穷模式防空转（#2587）之前定今天上午拍板",
+		RoutingNote: "proactive:无穷模式防空转拍板",
+		Status:      store.StatusComplete,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2 resumes the same CLI session and must receive the unseen proactive message.
+	mustPostInput(t, eng, PostInput{TopicID: tp.ID, Content: "@claude 哎，那边是在干啥来着？"})
+	eng.Wait()
+	// Turn 3 must not re-inject the already delivered proactive message.
+	mustPostInput(t, eng, PostInput{TopicID: tp.ID, Content: "@claude 好的知道了"})
+	eng.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 runs, got %d", len(reqs))
+	}
+	if reqs[1].SessionID != "cli-sess-companion-1" {
+		t.Fatalf("turn 2 did not resume CLI session: %q", reqs[1].SessionID)
+	}
+	if !strings.Contains(reqs[1].Prompt, "无穷模式防空转（#2587）之前定今天上午拍板") || !strings.Contains(reqs[1].Prompt, "来自：无穷模式防空转拍板") {
+		t.Fatalf("turn 2 missed out-of-band proactive message:\n%s", reqs[1].Prompt)
+	}
+	if strings.Contains(reqs[2].Prompt, "无穷模式防空转（#2587）之前定今天上午拍板") {
+		t.Fatalf("turn 3 duplicated already-seen proactive message:\n%s", reqs[2].Prompt)
 	}
 }

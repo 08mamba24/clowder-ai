@@ -190,6 +190,12 @@ func (e *Engine) removeUpstreamSlot(up *upstreamBridge, key slotKey, msgID strin
 
 	if target != nil {
 		target.closeDone()
+		if msgID != "" && !e.isStopping() {
+			msg, err := e.store.GetMessage(context.Background(), msgID)
+			if err == nil && msg.Status == store.StatusInterrupted && msg.Channel != store.ChannelDM {
+				e.settleWorkingTopicIfIdle(key.topicID)
+			}
+		}
 		e.scheduleDrainTopic(key.topicID)
 		return true
 	}
@@ -461,18 +467,30 @@ func (e *Engine) hasRemoteSlot(topicID, agentID string) bool {
 	return false
 }
 
-func (e *Engine) trySteerRemote(topicID, agentID, steerText, seenMsgID string, splitSegment bool, attachments ...runtime.Attachment) (bool, error) {
+func (e *Engine) trySteerRemote(topicID, agentID, steerText, seenMsgID string, splitSegment, publicOnly bool, attachments ...runtime.Attachment) (bool, error) {
 	key := slotKey{topicID: topicID, agentID: agentID}
 	e.mu.Lock()
 	list := e.remoteSlots[key]
 	clients := make([]*handoff.BridgeClient, 0, len(list))
+	notPublic, hasPublic := false, false
 	for _, rs := range list {
-		if rs != nil && rs.client != nil {
+		if rs == nil {
+			continue
+		}
+		if publicOnly && normalizeChannel(rs.channel) != store.ChannelPublic {
+			notPublic = true
+			continue
+		}
+		hasPublic = true
+		if rs.client != nil {
 			clients = append(clients, rs.client)
 		}
 	}
 	e.mu.Unlock()
 	if len(clients) == 0 {
+		if publicOnly && notPublic && !hasPublic {
+			return false, errSteerNotPublicTurn
+		}
 		return false, runtime.ErrSteerClosed
 	}
 
@@ -498,6 +516,7 @@ func (e *Engine) trySteerRemote(topicID, agentID, steerText, seenMsgID string, s
 			Text:         steerText,
 			SeenMsgID:    seenMsgID,
 			SplitSegment: splitSegment,
+			PublicOnly:   publicOnly,
 			Attachments:  reqAtts,
 		})
 		cancel()
@@ -507,6 +526,9 @@ func (e *Engine) trySteerRemote(topicID, agentID, steerText, seenMsgID string, s
 		}
 		if resp.OK {
 			return true, nil
+		}
+		if resp.NotPublic {
+			return false, errSteerNotPublicTurn
 		}
 		if resp.Unsupported {
 			return false, runtime.ErrSteerUnsupported
@@ -520,6 +542,12 @@ func (e *Engine) trySteerRemote(topicID, agentID, steerText, seenMsgID string, s
 		}
 	}
 	return false, lastErr
+}
+
+func cancelBridge(bc *handoff.BridgeClient, topicID, agentID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return bc.Cancel(ctx, handoff.CancelRequest{TopicID: topicID, AgentID: agentID})
 }
 
 func (e *Engine) cancelRemote(topicID, agentID string) bool {
@@ -543,9 +571,7 @@ func (e *Engine) cancelRemote(topicID, agentID string) bool {
 	e.mu.Unlock()
 
 	for _, bc := range clients {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = bc.Cancel(ctx, handoff.CancelRequest{TopicID: topicID, AgentID: agentID})
-		cancel()
+		_ = cancelBridge(bc, topicID, agentID)
 	}
 	return len(clients) > 0
 }

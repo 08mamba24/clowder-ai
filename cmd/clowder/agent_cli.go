@@ -423,6 +423,8 @@ func runAgentProfileListCLI(args []string, defaultDB string, out io.Writer) erro
 		lock := "自动更新"
 		if !a.Profile.AutoUpdate {
 			lock = "已锁定"
+		} else if len(a.Profile.PinnedFields) > 0 {
+			lock = "自动更新 · 已固定: " + strings.Join(a.Profile.PinnedFields, ",")
 		}
 		spec := a.Adapter
 		if a.Model != "" {
@@ -468,6 +470,8 @@ func runAgentProfileSetCLI(args []string, defaultDB string, out io.Writer) error
 	expectedVersion := fs.Int64("expected-version", 0, "Optimistic-lock baseline profile version (omit to skip baseline check)")
 	asAgent := fs.Bool("as-agent", false, "Force agent actor semantics (respects lock)")
 	asJSON := fs.Bool("json", false, "Output JSON")
+	var evidenceFlags stringSliceFlag
+	fs.Var(&evidenceFlags, "evidence", `Source evidence in "topicId:messageId" form (repeatable)`)
 
 	reordered := reorderFlagsFirst(args, map[string]bool{
 		"-api": true, "--api": true,
@@ -478,6 +482,7 @@ func runAgentProfileSetCLI(args []string, defaultDB string, out io.Writer) error
 		"-moments": true, "--moments": true,
 		"-sources": true, "--sources": true,
 		"-expected-version": true, "--expected-version": true,
+		"-evidence": true, "--evidence": true,
 	}, map[string]bool{
 		"-as-agent": true, "--as-agent": true,
 		"-json": true, "--json": true,
@@ -497,6 +502,15 @@ func runAgentProfileSetCLI(args []string, defaultDB string, out io.Writer) error
 	if !visited["summary"] && !visited["strengths"] && !visited["cautions"] && !visited["personality"] && !visited["moments"] && !visited["sources"] {
 		return fmt.Errorf("at least one of --summary / --strengths / --cautions / --personality / --moments / --sources is required")
 	}
+	byAgent := *asAgent || strings.TrimSpace(os.Getenv("CLOWDER_AGENT_ID")) != ""
+	if byAgent {
+		if !visited["expected-version"] {
+			return fmt.Errorf("Agent 写入成员画像必须显式传 --expected-version <N>（起草基线版本），拒绝自动读取最新版本")
+		}
+		if *expectedVersion < 0 {
+			return fmt.Errorf("--expected-version must be >= 0")
+		}
+	}
 
 	base := resolvePeerAPIURL(*apiFlag, defaultDB)
 	agentID, err := resolveAgentIDByRef(base, fs.Arg(0))
@@ -504,7 +518,6 @@ func runAgentProfileSetCLI(args []string, defaultDB string, out io.Writer) error
 		return err
 	}
 
-	byAgent := *asAgent || strings.TrimSpace(os.Getenv("CLOWDER_AGENT_ID")) != ""
 	patch := store.AgentProfilePatch{ByAgent: byAgent}
 	if visited["expected-version"] {
 		if *expectedVersion < 0 {
@@ -545,10 +558,11 @@ func runAgentProfileSetCLI(args []string, defaultDB string, out io.Writer) error
 		patch.Sources = &srcs
 	}
 
-	headers := map[string]string{}
 	if byAgent {
-		headers["X-Clowder-Actor"] = "agent"
+		return submitAgentProfileProposals(base, agentID, store.Agent{}, patch, evidenceFlags, *asJSON, out)
 	}
+
+	headers := map[string]string{}
 	var updated store.Agent
 	endpoint := base + "/api/v1/agents/" + url.PathEscape(agentID) + "/profile"
 	if err := companionDoJSON(http.MethodPatch, endpoint, patch, headers, &updated); err != nil {
@@ -558,9 +572,6 @@ func runAgentProfileSetCLI(args []string, defaultDB string, out io.Writer) error
 		return encodeIndentedJSON(out, updated)
 	}
 	fmt.Fprintf(out, "已更新 %s（%s）的猫猫画像\n", updated.DisplayName, updated.ID)
-	if byAgent && patch.Summary != nil && store.NormalizeAgentProfile(store.AgentProfile{Summary: *patch.Summary}).Summary != updated.Profile.Summary {
-		fmt.Fprintln(out, "该成员已有分工摘要，已保留原值。如需修改，请在成员画像页调整。")
-	}
 	return nil
 }
 
@@ -571,9 +582,12 @@ func runAgentProfileClearCLI(args []string, defaultDB string, out io.Writer) err
 	expectedVersion := fs.Int64("expected-version", 0, "Optimistic-lock baseline profile version (omit to skip baseline check)")
 	asAgent := fs.Bool("as-agent", false, "Force agent actor semantics (respects lock)")
 	asJSON := fs.Bool("json", false, "Output JSON")
+	var evidenceFlags stringSliceFlag
+	fs.Var(&evidenceFlags, "evidence", `Source evidence in "topicId:messageId" form (repeatable)`)
 	reordered := reorderFlagsFirst(args, map[string]bool{
 		"-api": true, "--api": true,
 		"-expected-version": true, "--expected-version": true,
+		"-evidence": true, "--evidence": true,
 	}, map[string]bool{
 		"-as-agent": true, "--as-agent": true,
 		"-json": true, "--json": true,
@@ -588,16 +602,29 @@ func runAgentProfileClearCLI(args []string, defaultDB string, out io.Writer) err
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 
+	byAgent := *asAgent || strings.TrimSpace(os.Getenv("CLOWDER_AGENT_ID")) != ""
+	if byAgent {
+		if !visited["expected-version"] {
+			return fmt.Errorf("Agent 清空成员画像必须显式传 --expected-version <N>（起草基线版本），拒绝自动读取最新版本")
+		}
+		if *expectedVersion < 0 {
+			return fmt.Errorf("--expected-version must be >= 0")
+		}
+	}
 	base := resolvePeerAPIURL(*apiFlag, defaultDB)
 	agentID, err := resolveAgentIDByRef(base, fs.Arg(0))
 	if err != nil {
 		return err
 	}
-	byAgent := *asAgent || strings.TrimSpace(os.Getenv("CLOWDER_AGENT_ID")) != ""
-	headers := map[string]string{}
 	if byAgent {
-		headers["X-Clowder-Actor"] = "agent"
+		current, err := fetchAgentByID(base, agentID)
+		if err != nil {
+			return err
+		}
+		return submitAgentProfileClearProposals(base, agentID, current, expectedVersion, evidenceFlags, *asJSON, out)
 	}
+
+	headers := map[string]string{}
 	patch := store.AgentProfilePatch{Clear: true, ByAgent: byAgent}
 	if visited["expected-version"] {
 		if *expectedVersion < 0 {

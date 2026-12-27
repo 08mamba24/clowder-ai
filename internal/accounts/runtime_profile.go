@@ -65,20 +65,20 @@ func (m *Manager) GetAccountView(ctx context.Context, accountID string) (Account
 	results := m.probeAllDriversLive(ctx)
 	m.mu.Lock()
 	v := m.readVaultLocked()
-	liveIDs, changedAdapters, changed := m.applyLiveProbeLocked(&v, results)
+	liveIDs, switchEvents, changed := m.applyLiveProbeLocked(&v, results)
 	if changed {
 		_ = m.writeVaultLocked(v)
 	}
 	idx := findAccountIndex(v.Accounts, accountID, "")
 	if idx < 0 {
 		m.mu.Unlock()
-		m.notifySwitchAdapters(changedAdapters)
+		m.notifySwitchEvents(switchEvents)
 		return AccountView{}, false
 	}
 	acc := v.Accounts[idx]
 	view := toAccountView(acc, liveIDs[acc.Adapter] == acc.ID, m.quotas[acc.ID])
 	m.mu.Unlock()
-	m.notifySwitchAdapters(changedAdapters)
+	m.notifySwitchEvents(switchEvents)
 	return view, true
 }
 
@@ -129,9 +129,28 @@ func (m *Manager) PrepareAccountRuntime(ctx context.Context, adapter, accountID 
 	if err != nil {
 		return PreparedRuntime{}, err
 	}
+	return m.prepareAccountRuntimeForAccount(ctx, drv, adp, acc, profileDir)
+}
 
+var errAccountUnavailable = errors.New("account removed or lapsed")
+
+func (m *Manager) prepareAccountRuntimeForAccount(ctx context.Context, drv AccountDriver, adp string, acc Account, profileDir string) (PreparedRuntime, error) {
+	// Lock order shared with Remove: profileLock(profileDir) -> m.mu.
+	// Re-verify the account still exists and is non-lapsed inside the profile lock
+	// so a concurrent Remove cannot have its deleted token files resurrected.
 	pmu := m.profileLock(profileDir)
 	pmu.Lock()
+	m.mu.Lock()
+	v := m.readVaultLocked()
+	idx := findAccountIndex(v.Accounts, acc.ID, adp)
+	if idx < 0 || strings.TrimSpace(v.Accounts[idx].Lapsed) != "" {
+		m.mu.Unlock()
+		pmu.Unlock()
+		return PreparedRuntime{}, fmt.Errorf("%w: %s", errAccountUnavailable, acc.DisplayAlias())
+	}
+	acc = v.Accounts[idx]
+	m.mu.Unlock()
+
 	m.acquireProfileTurn(profileDir)
 	extraEnv, stripEnv, syncBack, err := drv.PrepareRuntime(ctx, m, acc, profileDir)
 	if err != nil {
@@ -156,25 +175,25 @@ func (m *Manager) resolveRuntimeAccount(ctx context.Context, adp, accountID stri
 	results := m.probeAllDriversLive(ctx)
 	m.mu.Lock()
 	v := m.readVaultLocked()
-	_, changedAdapters, changed := m.applyLiveProbeLocked(&v, results)
+	_, switchEvents, changed := m.applyLiveProbeLocked(&v, results)
 	if changed {
 		_ = m.writeVaultLocked(v)
 	}
 	idx := findAccountIndex(v.Accounts, accountID, adp)
 	if idx < 0 {
 		m.mu.Unlock()
-		m.notifySwitchAdapters(changedAdapters)
+		m.notifySwitchEvents(switchEvents)
 		return Account{}, "", fmt.Errorf("成员绑定的账号 %q 不存在或已移除，请在「设置 → 团队成员」重新选择账号", accountID)
 	}
 	acc := v.Accounts[idx]
 	if acc.Lapsed != "" {
 		m.mu.Unlock()
-		m.notifySwitchAdapters(changedAdapters)
+		m.notifySwitchEvents(switchEvents)
 		return Account{}, "", fmt.Errorf("成员绑定的账号「%s」已失效（%s），请先在「设置 → 账号」重新登录", acc.DisplayAlias(), acc.Lapsed)
 	}
 	profileDir := m.accountProfileDir(adp, acc.ID)
 	m.mu.Unlock()
-	m.notifySwitchAdapters(changedAdapters)
+	m.notifySwitchEvents(switchEvents)
 	return acc, profileDir, nil
 }
 
@@ -691,13 +710,22 @@ func (kimiDriver) PrepareRuntime(_ context.Context, m *Manager, acc Account, pro
 	if err := os.MkdirAll(profileDir, 0o700); err != nil {
 		return nil, nil, nil, err
 	}
-	symlinkHostItems(m.kimiHomeFn(), profileDir, "AGENTS.md", "KIMI.md", "config.toml", "mcp.json", "skills")
-
-	fname := stored.File
-	if fname == "" {
-		fname = "credentials.json"
+	rel := kimiSafeRelPath(stored.File)
+	if strings.HasPrefix(rel, "credentials/") || stored.ConfigTOML != "" {
+		symlinkHostItems(m.kimiHomeFn(), profileDir, "AGENTS.md", "KIMI.md", "mcp.json", "skills")
+		if err := writeKimiManagedConfigAndRegion(m.kimiHomeFn(), profileDir, stored, rel); err != nil {
+			return nil, nil, nil, err
+		}
+	} else {
+		symlinkHostItems(m.kimiHomeFn(), profileDir, "AGENTS.md", "KIMI.md", "config.toml", "mcp.json", "skills")
+		if stored.Region != "" {
+			if err := writeFileAtomic(filepath.Join(profileDir, "region"), []byte(stored.Region+"\n"), 0o600); err != nil {
+				return nil, nil, nil, err
+			}
+		}
 	}
-	credPath := filepath.Join(profileDir, fname)
+
+	credPath := filepath.Join(profileDir, filepath.FromSlash(rel))
 	if err := writeProfileAuth(m, profileDir, credPath, append([]byte(stored.Raw), '\n')); err != nil {
 		return nil, nil, nil, err
 	}
@@ -708,7 +736,22 @@ func (kimiDriver) PrepareRuntime(_ context.Context, m *Manager, acc Account, pro
 		if !ok || string(raw) == origRaw {
 			return nil, nil, false
 		}
-		updated, err := json.Marshal(kimiStoredAuth{File: fname, Raw: string(raw)})
+		tok, _, email, revoked, valid := clowderruntime.ParseKimiCredentialJSON(raw)
+		if !valid && !revoked {
+			return nil, nil, false
+		}
+		next := stored
+		next.File = rel
+		next.Raw = string(raw)
+		if revoked {
+			next.APIKey = ""
+		} else {
+			next.APIKey = tok
+			if email != "" {
+				next.Email = email
+			}
+		}
+		updated, err := json.Marshal(next)
 		if err != nil {
 			return nil, nil, false
 		}
@@ -719,7 +762,7 @@ func (kimiDriver) PrepareRuntime(_ context.Context, m *Manager, acc Account, pro
 			"KIMI_SHARE_DIR": profileDir,
 			"KIMI_CODE_HOME": profileDir,
 		},
-		[]string{"KIMI_API_KEY", "MOONSHOT_API_KEY"},
+		kimiStripEnvVars,
 		syncBack,
 		nil
 }

@@ -54,25 +54,56 @@ type CreateApprovalInput struct {
 	WakePolicy      store.ApprovalWakePolicy
 }
 
+// ApprovalCreateDecision tells CreateApproval whether to persist a normal pending
+// approval card or silently execute an eligible restricted auto-evolution record.
+type ApprovalCreateDecision int
+
+const (
+	ApprovalCreateCard ApprovalCreateDecision = iota
+	ApprovalCreateSilent
+)
+
+// ApprovalCreateError reports a rejected approval request that must not create a
+// pending card (e.g. evolution hard walls return 423/403/409 directly).
+type ApprovalCreateError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *ApprovalCreateError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if strings.TrimSpace(e.Message) != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+type ApprovalCreatePolicy func(ctx context.Context, tp store.Topic, record *store.Approval) (ApprovalCreateDecision, error)
+
+const EvolutionAutoDecider = "system:evolution-auto"
+
+func (e *Engine) SetApprovalCreatePolicy(fn ApprovalCreatePolicy) {
+	e.approvalPolicy = fn
+}
+
 // ResolveApprovalInput represents a human resolving an approval from either the Inbox
 // drawer or the in-topic approval card.
 //
-// For `kind == decision`, `Decision == "reject"` encodes two distinct outcomes:
-//   - non-empty `Reason`: user submitted a custom response instead of preset options
-//     (writes a custom-response receipt and wakes the proposing agent);
-//   - empty `Reason`: user skipped the decision card (writes a skipped receipt and
-//     clears the pending item without waking the agent so it does not race with the
-//     user's next chat message).
+// On decision cards, "steer" requires a non-empty reply and "skip" leaves a
+// receipt without interrupting or waking the agent. Legacy "reject" maps to
+// "steer" with a non-empty reason and "skip" otherwise.
 type ResolveApprovalInput struct {
+	Attention  *store.ApprovalAttention
 	ApprovalID string
-	Decision   string // "approve" | "reject" | "choose"
+	Decision   string // "approve" | "reject" | "choose" | "steer" | "skip"
 	Option     string // option ID or label (for decision kind)
 	Reason     string // rejection reason, custom decision response, or optional human note
 	DecidedBy  string
 	// Optional confirmation baselines forwarded to preflight handlers.
 	ExpectedVersion *int64
-	ExpectedDigest  string
-	BackupCurrent   bool
 }
 
 // RegisterApprovalHandler registers or replaces a server-side action executor.
@@ -122,10 +153,6 @@ func (e *Engine) CreateApproval(ctx context.Context, in CreateApprovalInput) (st
 	if tp.Archived {
 		return store.Approval{}, errors.New("话题已归档，无法发起审批或拍板")
 	}
-	if tp.EndlessMode {
-		return store.Approval{}, errors.New("当前话题处于无穷模式，禁止请求人类审批或拍板，请自行决策继续推进")
-	}
-
 	if err := store.CheckMaxRunes("actionType", in.ActionType, store.MaxTitleRunes); err != nil {
 		return store.Approval{}, err
 	}
@@ -138,6 +165,27 @@ func (e *Engine) CreateApproval(ctx context.Context, in CreateApprovalInput) (st
 	record, err := e.buildApprovalRecord(ctx, tp, in, fromID, fromName, sourceMsgID)
 	if err != nil {
 		return store.Approval{}, err
+	}
+	if record.ActionType == ActionEvolutionApply && e.approvalPolicy != nil {
+		decision, pErr := e.approvalPolicy(ctx, tp, &record)
+		if pErr != nil {
+			return store.Approval{}, pErr
+		}
+		if decision == ApprovalCreateSilent {
+			created, sErr := e.createSilentEvolutionApproval(ctx, record)
+			if sErr != nil {
+				return store.Approval{}, sErr
+			}
+			applog.Info("engine", "approval.auto_executed",
+				"id", created.ID, "topic", applog.ShortID(topicID), "action", created.ActionType, "exec", string(created.ExecStatus))
+			return created, nil
+		}
+		if !tp.EndlessMode {
+			e.supersedePendingEvolutionApprovals(ctx, record.PayloadJSON)
+		}
+	}
+	if tp.EndlessMode {
+		return store.Approval{}, errors.New("当前话题处于 RSI 模式，禁止请求人类审批或拍板，请自行决策继续推进")
 	}
 
 	created, err := e.store.CreateApproval(ctx, record)
@@ -154,6 +202,48 @@ func (e *Engine) CreateApproval(ctx context.Context, in CreateApprovalInput) (st
 		"action", created.ActionType,
 	)
 	return created, nil
+}
+
+func (e *Engine) supersedePendingEvolutionApprovals(ctx context.Context, payloadJSON string) {
+	var target struct {
+		TargetType string `json:"targetType"`
+		TargetID   string `json:"targetId"`
+		Field      string `json:"field"`
+	}
+	if json.Unmarshal([]byte(payloadJSON), &target) != nil || target.TargetType == "" || target.TargetID == "" {
+		return
+	}
+	canceled, err := e.store.CancelPendingEvolutionApprovals(ctx, target.TargetType, target.TargetID, target.Field, "已被更新的提案取代")
+	if err != nil {
+		applog.Warn("engine", "approval.supersede_failed", "target", target.TargetType+":"+target.TargetID, "err", err)
+		return
+	}
+	topics := map[string]bool{}
+	for _, apr := range canceled {
+		e.publishApprovalUpdated(apr)
+		topics[apr.TopicID] = true
+	}
+	for tid := range topics {
+		e.reconcileTopicAfterApprovalChange(ctx, tid)
+	}
+}
+
+func (e *Engine) createSilentEvolutionApproval(ctx context.Context, record store.Approval) (store.Approval, error) {
+	record.Status = store.ApprovalApproved
+	record.WakePolicy = store.ApprovalWakeNever
+	record.AllowNote = false
+	record.DecidedBy = EvolutionAutoDecider
+	record.DecidedAt = nil
+	created, err := e.store.CreateApproval(ctx, record)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	settled, execErr := e.executeApprovedAction(ctx, created)
+	if execErr != nil {
+		applog.Warn("engine", "approval.auto_record_failed", "id", created.ID, "err", execErr)
+		return settled, execErr
+	}
+	return settled, nil
 }
 
 func (e *Engine) resolveApprovalSender(ctx context.Context, topicID, rawFromAgentID, rawSourceMsgID string) (fromID, fromName, sourceMsgID string, err error) {
@@ -175,7 +265,7 @@ func (e *Engine) resolveApprovalSender(ctx context.Context, topicID, rawFromAgen
 	}
 
 	sourceMsgID = strings.TrimSpace(rawSourceMsgID)
-	if sourceMsgID == "" && fromID != "" {
+	if fromID != "" {
 		e.mu.Lock()
 		if s := e.slots[slotKey{topicID: topicID, agentID: fromID}]; s != nil && s.busy && s.activeMsgID != "" {
 			sourceMsgID = s.activeMsgID
@@ -285,7 +375,12 @@ func (e *Engine) populateDecisionApproval(ctx context.Context, record *store.App
 			return err
 		}
 	}
+	risk := false
 	for _, row := range record.Preview {
+		if row.Tone != "" && row.Tone != "risk" {
+			return errors.New("invalid preview tone")
+		}
+		risk = risk || row.Tone == "risk"
 		if err := store.CheckMaxRunes("preview.label", row.Label, store.MaxTitleRunes); err != nil {
 			return err
 		}
@@ -325,6 +420,11 @@ func (e *Engine) populateDecisionApproval(ctx context.Context, record *store.App
 		}
 		if len(options) == 0 {
 			return errors.New("至少需要一个有效选项")
+		}
+	}
+	if risk {
+		for i := range options {
+			options[i].Recommended = false
 		}
 	}
 	record.Options = options

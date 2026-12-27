@@ -91,8 +91,8 @@ func TestBuildMainWindowOptionsForOS(t *testing.T) {
 	if winOpts.Windows.DisableFramelessWindowDecorations {
 		t.Fatalf("Windows window must retain native rounded corners & shadow decorations")
 	}
-	if !winOpts.Windows.NonClientRegionSupport {
-		t.Fatalf("Windows window must enable NonClientRegionSupport for native drag/snap")
+	if winOpts.Windows.NonClientRegionSupport || winOpts.Windows.WebView2CompositionHosting {
+		t.Fatalf("Windows window must stay on HWND-hosted WebView2 (drag/resize use wails:drag & wails:resize:* across all WebView2 runtimes)")
 	}
 
 	linuxOpts := buildMainWindowOptionsForOS("linux", "http://127.0.0.1:4321")
@@ -342,5 +342,52 @@ func TestWailsWindowControllerReadsLiveFocusAndDeduplicates(t *testing.T) {
 		if emitted[i] != want[i] {
 			t.Fatalf("emitted[%d] = %+v, want %+v", i, emitted[i], want[i])
 		}
+	}
+}
+
+func TestWailsWindowControllerSetAppearanceNotifiesThemeChangeOncePerFlip(t *testing.T) {
+	t.Parallel()
+	var themes []bool
+	ctrl := &wailsWindowController{
+		onThemeChange: func(dark bool) {
+			themes = append(themes, dark)
+		},
+	}
+
+	if err := ctrl.SetAppearance(desktopWindowAppearance{Dark: false, BackgroundColor: "#f2efe9"}); err != nil {
+		t.Fatalf("light SetAppearance: %v", err)
+	}
+	if err := ctrl.SetAppearance(desktopWindowAppearance{Dark: false, BackgroundColor: "#f4f4f1"}); err != nil {
+		t.Fatalf("duplicate light SetAppearance: %v", err)
+	}
+	if err := ctrl.SetAppearance(desktopWindowAppearance{Dark: true, BackgroundColor: "#171412"}); err != nil {
+		t.Fatalf("dark SetAppearance: %v", err)
+	}
+	if err := ctrl.SetAppearance(desktopWindowAppearance{Dark: true, BackgroundColor: "bad"}); err == nil {
+		t.Fatalf("expected invalid hex error")
+	}
+	if err := ctrl.SetAppearance(desktopWindowAppearance{Dark: false}); err != nil {
+		t.Fatalf("light-only SetAppearance: %v", err)
+	}
+
+	want := []bool{false, true, false}
+	if len(themes) != len(want) {
+		t.Fatalf("themes = %v, want %v", themes, want)
+	}
+	for i := range want {
+		if themes[i] != want[i] {
+			t.Fatalf("themes[%d] = %v, want %v", i, themes[i], want[i])
+		}
+	}
+
+	// Verify embedded light & dark icon pairs are populated and distinct.
+	if bytes.Equal(appIconForTheme(false), appIconForTheme(true)) {
+		t.Fatalf("expected distinct light/dark app icons")
+	}
+	if bytes.Equal(dockIconForTheme(false), dockIconForTheme(true)) {
+		t.Fatalf("expected distinct light/dark dock icons")
+	}
+	if bytes.Equal(trayIconForTheme(false), trayIconForTheme(true)) {
+		t.Fatalf("expected distinct light/dark tray icons")
 	}
 }

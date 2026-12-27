@@ -451,6 +451,37 @@ func (s *Store) ClaimQueueEntryTargets(
 	return entry, deleted, rev, nil
 }
 
+// DeleteQueueEntries removes the given queued entries for one topic in a single
+// transaction, bumping queue_revision once. It never touches other topics or messages.
+func (s *Store) DeleteQueueEntries(ctx context.Context, topicID string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, topicID)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	placeholders := "?" + strings.Repeat(",?", len(ids)-1)
+	res, err := tx.ExecContext(ctx, `DELETE FROM queue_entries WHERE topic_id = ? AND id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if _, err := bumpQueueRevisionTx(ctx, tx, topicID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // PausePendingQueuesOnCrash pauses every unpaused topic that still has pending queue rows
 // after an unexpected restart so queued tasks never auto-fire unattended.
 func (s *Store) PausePendingQueuesOnCrash(ctx context.Context, reason string) ([]string, error) {

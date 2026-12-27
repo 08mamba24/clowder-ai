@@ -19,7 +19,6 @@ import {
   SocialProfileEditModal,
   SocialReportModal,
 } from "./SocialModals";
-import { SocialMyCardSection } from "./SocialMyCardSection";
 import { SocialPlazaPane, type MemberPeekTarget } from "./SocialPlazaPane";
 
 export interface FriendsViewModalsProps {
@@ -82,7 +81,7 @@ export function FriendsViewModals({
       )}
       {addModalOpen && (
         <AddFriendModal
-          publicRelayDisabled={Boolean(snapshot?.publicRelayDisabled)}
+          publicRelayDisabled={Boolean(snapshot?.publicRelayDisabled && !snapshot?.relayUrl)}
           onClose={onCloseAdd}
           onCompleted={(deviceId, next) => {
             onSnapshotChange(next);
@@ -145,8 +144,6 @@ export interface FriendsDetailContentProps {
   resolvedCircles: CommunityCircle[];
   activeCircle: CommunityCircle | null;
   myDeviceId: string;
-  defaultDisplayName: string;
-  defaultAvatar: string;
   remoteMode: boolean;
   agents: Agent[];
   snapshot: FriendsSnapshot | null;
@@ -190,8 +187,6 @@ export function FriendsDetailContent({
   resolvedCircles,
   activeCircle,
   myDeviceId,
-  defaultDisplayName,
-  defaultAvatar,
   remoteMode,
   agents,
   snapshot,
@@ -251,6 +246,7 @@ export function FriendsDetailContent({
     return (
       <SocialKnocksPane
         plazaAvailable={plazaAvailable}
+        remoteMode={remoteMode}
         snapshot={snapshot}
         busyRequestId={busyRequestId}
         onAcceptRequest={onAcceptRequest}
@@ -262,35 +258,27 @@ export function FriendsDetailContent({
 
   if (socialSelection.kind === "me" || !selectedFriend) {
     return (
-      <>
-        {plazaAvailable && socialState && (
-          <SocialMyCardSection
-            socialState={socialState}
-            circles={resolvedCircles}
-            fallbackDisplayName={defaultDisplayName}
-            fallbackAvatar={defaultAvatar}
-            onSocialStateChange={onSocialStateChange}
-            onOpenEditProfile={onOpenEditProfile}
-            onFlashNotice={onFlashNotice}
-          />
-        )}
-        <MyProfilePane
-          agents={agents}
-          snapshot={snapshot}
-          remoteMode={remoteMode}
-          localExposedAgents={localExposedAgents}
-          defaultLocalAgent={defaultLocalAgent}
-          loadingCard={loadingCard}
-          highlightExposedCats={highlightExposedCats}
-          returnFriendName={returnFriend?.name ?? null}
-          onReturnToFriend={returnFriend ? onReturnToFriend : undefined}
-          onOpenCard={onOpenCard}
-          onCopyText={onCopyText}
-          onRefresh={onRefreshFriends}
-          onSaveProfile={onSaveProfile}
-          onFlashNotice={onFlashNotice}
-        />
-      </>
+      <MyProfilePane
+        agents={agents}
+        snapshot={snapshot}
+        remoteMode={remoteMode}
+        plazaAvailable={plazaAvailable}
+        socialState={socialState}
+        circles={resolvedCircles}
+        localExposedAgents={localExposedAgents}
+        defaultLocalAgent={defaultLocalAgent}
+        loadingCard={loadingCard}
+        highlightExposedCats={highlightExposedCats}
+        returnFriendName={returnFriend?.name ?? null}
+        onReturnToFriend={returnFriend ? onReturnToFriend : undefined}
+        onOpenCard={onOpenCard}
+        onCopyText={onCopyText}
+        onRefresh={onRefreshFriends}
+        onSaveProfile={onSaveProfile}
+        onSocialStateChange={onSocialStateChange}
+        onOpenEditProfile={onOpenEditProfile}
+        onFlashNotice={onFlashNotice}
+      />
     );
   }
 

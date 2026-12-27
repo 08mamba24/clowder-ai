@@ -1,6 +1,8 @@
 package relay
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -14,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,7 +72,7 @@ func (p *wsWritePump) run() {
 			cancel()
 			if err != nil {
 				if p.ctx.Err() == nil && p.onDrop != nil {
-					p.onDrop("write_err:" + err.Error())
+					p.onDrop(formatWriteCloseReason(err))
 				}
 				p.cancel()
 				return
@@ -172,29 +175,6 @@ func runPingLoop(
 	}
 }
 
-func clientIPFromRequest(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if first, _, ok := strings.Cut(xff, ","); ok {
-			if ip := strings.TrimSpace(first); ip != "" {
-				return ip
-			}
-		} else {
-			return xff
-		}
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
-}
-
 func newRelayDialClient(useProxy bool) *http.Client {
 	tr := &http.Transport{
 		DialContext: (&net.Dialer{
@@ -239,9 +219,9 @@ func jitterDuration(base time.Duration) time.Duration {
 	return time.Duration(float64(base) * (0.75 + frac*0.5))
 }
 
-func dialRelayWebSocket(ctx context.Context, cfg Config, wsURL string) (*websocket.Conn, error) {
+func dialRelayWebSocket(ctx context.Context, cfg Config, wsURL string, isCustom bool) (*websocket.Conn, error) {
 	baseHeaders := http.Header{}
-	if IsCustomRelayURL(cfg.RelayURL) && cfg.Token != "" {
+	if isCustom && cfg.Token != "" {
 		baseHeaders.Set("Authorization", "Bearer "+cfg.Token)
 	}
 	dialWith := func(useProxy bool, timeout time.Duration) (*websocket.Conn, error) {
@@ -254,10 +234,11 @@ func dialRelayWebSocket(ctx context.Context, cfg Config, wsURL string) (*websock
 		dcancel()
 		return conn, err
 	}
-	// For the built-in official relay, prefer a direct TCP connection when an environment proxy
-	// is configured so long-lived WebSocket tunnels are not periodically reset by proxy node switches,
-	// falling back seamlessly to the environment proxy if direct egress is blocked.
-	if !IsCustomRelayURL(cfg.RelayURL) && hasEnvProxyForURL(wsURL) {
+	// For the default relay (built-in official or plugin-provided), prefer a direct TCP connection
+	// when an environment proxy is configured so long-lived WebSocket tunnels are not periodically
+	// reset by proxy node switches (or blocked for intranet relays), falling back seamlessly to
+	// the environment proxy if direct egress is blocked.
+	if !isCustom && hasEnvProxyForURL(wsURL) {
 		if conn, err := dialWith(false, 6*time.Second); err == nil {
 			return conn, nil
 		}
@@ -278,6 +259,9 @@ func (h *Hub) staticWebHandler() http.Handler {
 		}
 		f, err := h.webFS.Open(clean)
 		if err != nil {
+			if ServePrecompressedAsset(w, r, h.webFS, clean) {
+				return
+			}
 			// SPA fallback to index.html for client-side routes without file extension.
 			if !strings.Contains(path.Base(clean), ".") {
 				clean = "index.html"
@@ -312,7 +296,7 @@ func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name string, f fs
 		http.Error(w, "read error", http.StatusInternalServerError)
 		return
 	}
-	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
+	if ct := staticContentType(name); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	if name == "index.html" || name == "site.webmanifest" {
@@ -324,4 +308,117 @@ func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name string, f fs
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)
 	}
+}
+
+func staticContentType(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".js", ".mjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".webmanifest":
+		return "application/manifest+json"
+	}
+	return mime.TypeByExtension(path.Ext(name))
+}
+
+func appendVaryHeader(h http.Header, token string) {
+	for _, existing := range h.Values("Vary") {
+		for _, part := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	if cur := strings.TrimSpace(h.Get("Vary")); cur != "" {
+		h.Set("Vary", cur+", "+token)
+	} else {
+		h.Set("Vary", token)
+	}
+}
+
+// AcceptsGzip reports whether the HTTP request accepts gzip content encoding.
+func AcceptsGzip(r *http.Request) bool {
+	for _, hdr := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(hdr, ",") {
+			segs := strings.Split(part, ";")
+			if !strings.EqualFold(strings.TrimSpace(segs[0]), "gzip") {
+				continue
+			}
+			disabled := false
+			for _, param := range segs[1:] {
+				kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
+				if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+					if q, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil && q <= 0 {
+						disabled = true
+					}
+				}
+			}
+			if !disabled {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ServePrecompressedAsset serves `<reqPath>.gz` from fsys when a precompressed
+// static asset is embedded instead of the raw file. Clients advertising gzip
+// receive the compressed bytes directly; others receive a transparent stream.
+func ServePrecompressedAsset(w http.ResponseWriter, r *http.Request, fsys fs.FS, reqPath string) bool {
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || !fs.ValidPath(reqPath) {
+		return false
+	}
+	gzPath := reqPath + ".gz"
+	f, err := fsys.Open(gzPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return false
+	}
+	gzBytes, err := io.ReadAll(f)
+	if err != nil {
+		http.Error(w, "read error", http.StatusInternalServerError)
+		return true
+	}
+	if ct := staticContentType(reqPath); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	appendVaryHeader(w.Header(), "Accept-Encoding")
+	if strings.HasPrefix(reqPath, "assets/") && w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	if AcceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(gzBytes)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(gzBytes)
+		}
+		return true
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzBytes))
+	if err != nil {
+		http.Error(w, "decompress error", http.StatusInternalServerError)
+		return true
+	}
+	plain, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		http.Error(w, "decompress error", http.StatusInternalServerError)
+		return true
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(plain)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(plain)
+	}
+	return true
 }

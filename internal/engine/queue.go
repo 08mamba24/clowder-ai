@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/meow-club/clowder-ai-air/internal/applog"
 	"github.com/meow-club/clowder-ai-air/internal/i18n"
@@ -151,9 +152,13 @@ func (e *Engine) GetTopicQueue(ctx context.Context, topicID string) (TopicQueueS
 }
 
 func (e *Engine) ReorderTopicQueue(ctx context.Context, topicID string, expectedRevision int64, orderedIDs []string) (TopicQueueSnapshot, error) {
+	mu := e.topicDrainLock(topicID)
+	mu.Lock()
 	if _, err := e.store.ReorderTopicQueue(ctx, topicID, expectedRevision, orderedIDs); err != nil {
+		mu.Unlock()
 		return TopicQueueSnapshot{}, err
 	}
+	mu.Unlock()
 	e.publishQueueUpdated(topicID)
 	e.scheduleDrainTopic(topicID)
 	return e.buildQueueSnapshot(ctx, topicID)
@@ -201,9 +206,13 @@ func (e *Engine) ClearTopicQueue(ctx context.Context, topicID string) (TopicQueu
 }
 
 func (e *Engine) SetTopicQueuePaused(ctx context.Context, topicID string, paused bool, reason string) (TopicQueueSnapshot, error) {
+	mu := e.topicDrainLock(topicID)
+	mu.Lock()
 	if _, err := e.store.SetTopicQueuePaused(ctx, topicID, paused, reason); err != nil {
+		mu.Unlock()
 		return TopicQueueSnapshot{}, err
 	}
+	mu.Unlock()
 	e.publishQueueUpdated(topicID)
 	if !paused {
 		e.scheduleDrainTopic(topicID)
@@ -335,6 +344,7 @@ func (e *Engine) materializeQueueMessage(ctx context.Context, entry store.QueueE
 			}
 		}
 		e.CancelEndlessTimer(entry.TopicID)
+		e.markEndlessGoalRefreshOpen(entry.TopicID, msg)
 	}
 	e.broker.Publish(entry.TopicID, SSEEvent{Type: "message_created", Data: msg})
 	return msg, nil
@@ -394,8 +404,17 @@ func (e *Engine) tryDrainTopic(topicID string) {
 		blocked[id] = true
 	}
 
+	plans := planSpawnReturnBatches(qs.Items)
+	var loc i18n.Locale
+	if len(plans) > 0 {
+		loc = e.resolvedLocale(ctx)
+	}
 	changed := false
+	skip := make(map[string]bool)
 	for _, item := range qs.Items {
+		if skip[item.ID] {
+			continue
+		}
 		if len(item.PendingTargets) == 0 {
 			_, _, _ = e.store.DeleteQueueEntry(ctx, topicID, item.ID)
 			changed = true
@@ -433,9 +452,23 @@ func (e *Engine) tryDrainTopic(topicID string) {
 			}
 		}
 
+		if batch, ok := plans[item.ID]; ok && len(ready) == 1 && ready[0] == item.PendingTargets[0] {
+			itemChanged, keepGoing := e.launchQueueBatch(ctx, topicID, stopEpoch, batch, item.PendingTargets[0], loc, blocked, skip)
+			if itemChanged {
+				changed = true
+			}
+			if !keepGoing {
+				break
+			}
+			continue
+		}
+
 		itemChanged, keepGoing := e.launchQueueTargets(ctx, topicID, stopEpoch, item, ready, blocked)
 		if itemChanged {
 			changed = true
+		}
+		for _, agentID := range ready {
+			blocked[agentID] = true
 		}
 		if !keepGoing {
 			break
@@ -557,9 +590,105 @@ func buildSteerArgsForLocale(senderLabel, content string, attachments []store.At
 	return steerBuilder.String(), rtAttachments
 }
 
-// CancelRunningKeepQueue stops currently running agent slot(s) in the topic without deleting
-// persisted queue_entries. If no other agents remain active and queued items exist, the topic
-// queue is automatically paused so subsequent items do not immediately auto-fire until resumed.
-func (e *Engine) CancelRunningKeepQueue(topicID, agentID string) {
-	e.cancelTopic(topicID, agentID, true)
+const (
+	maxSpawnReturnBatchBytes  = 16 * 1024
+	maxSpawnReturnBatchRunes  = 12000
+	spawnReturnBatchSeparator = "\n\n---\n\n"
+)
+
+func planSpawnReturnBatches(items []store.QueueEntry) map[string][]store.QueueEntry {
+	plans := map[string][]store.QueueEntry{}
+	if len(items) < 2 {
+		return plans
+	}
+	type group struct {
+		entries      []store.QueueEntry
+		bytes, runes int
+	}
+	sepB, sepR := len(spawnReturnBatchSeparator)+2, utf8.RuneCountInString(spawnReturnBatchSeparator)+2
+	open := map[string]*group{}
+	flush := func(id string) {
+		if g := open[id]; g != nil {
+			delete(open, id)
+			if len(g.entries) > 1 {
+				plans[g.entries[0].ID] = g.entries
+			}
+		}
+	}
+	for _, it := range items {
+		if len(it.PendingTargets) != 1 || it.SourceType != store.QueueSourceSystem ||
+			it.SourceMessageID != "" || RoutingMode(it.Mode) != ModeExecute || it.Critique ||
+			len(it.Attachments) != 0 || it.Priority != 0 || strings.TrimSpace(it.ThenNotify) != "" || it.HopDepth != 0 {
+			for _, id := range it.PendingTargets {
+				flush(id)
+			}
+			continue
+		}
+		id := it.PendingTargets[0]
+		b, r := len(it.Content)+len(it.HandoffGoal), utf8.RuneCountInString(it.Content)+utf8.RuneCountInString(it.HandoffGoal)
+		g := open[id]
+		if g != nil && (g.bytes+sepB+b > maxSpawnReturnBatchBytes || g.runes+sepR+r > maxSpawnReturnBatchRunes) {
+			flush(id)
+			g = nil
+		}
+		if g == nil {
+			open[id] = &group{entries: []store.QueueEntry{it}, bytes: b, runes: r}
+			continue
+		}
+		g.entries, g.bytes, g.runes = append(g.entries, it), g.bytes+sepB+b, g.runes+sepR+r
+	}
+	for id := range open {
+		flush(id)
+	}
+	return plans
+}
+func (e *Engine) launchQueueBatch(ctx context.Context, topicID string, stopEpoch uint64, batch []store.QueueEntry, targetAgentID string, loc i18n.Locale, blocked, skip map[string]bool) (changed, keepGoing bool) {
+	if e.topicDrainStopped(topicID, stopEpoch) {
+		return false, false
+	}
+	blocked[targetAgentID] = true
+	senderName := ""
+	var contents, goals []string
+	for _, item := range batch {
+		if senderName == "" {
+			senderName = strings.TrimSpace(item.SenderName)
+		}
+		if c := strings.TrimSpace(item.Content); c != "" {
+			contents = append(contents, c)
+		}
+		if g := strings.TrimSpace(item.HandoffGoal); g != "" {
+			goals = append(goals, g)
+		}
+	}
+	if senderName == "" {
+		senderName = i18n.Pick(loc, "子话题回传", "Subtopic Return")
+	}
+	content, goal := strings.Join(contents, spawnReturnBatchSeparator), strings.Join(goals, "\n\n")
+	note := i18n.Pick(loc, "子话题回传汇总", "Subtopic return summary")
+	trigger := store.Message{TopicID: topicID, SenderType: store.SenderSystem, SenderName: senderName, Content: content, RoutingNote: note, Status: store.StatusComplete}
+	e.updateTopicStatus(topicID, store.TopicWorking, fmt.Sprintf("%s 干活中", targetAgentID))
+	if err := e.enqueue(queuedTask{
+		topicID: topicID, agentID: targetAgentID, trigger: trigger,
+		handoffGoal: goal, routingNote: note, requireStopEpoch: true, stopEpoch: stopEpoch,
+	}); err != nil {
+		e.settleWorkingTopicIfIdle(topicID)
+		applog.Warn("engine", "queue.batch_enqueue_failed", "topic", applog.ShortID(topicID), "agent", targetAgentID, "batch", len(batch), "err", err)
+		return false, !e.topicDrainStopped(topicID, stopEpoch)
+	}
+	ids := make([]string, len(batch))
+	for i, item := range batch {
+		ids[i], skip[item.ID] = item.ID, true
+	}
+	if err := e.store.DeleteQueueEntries(ctx, topicID, ids); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return true, !e.topicDrainStopped(topicID, stopEpoch)
+		}
+		applog.Warn("engine", "queue.batch_delete_failed", "topic", applog.ShortID(topicID), "agent", targetAgentID, "batch", len(ids), "err", err)
+		reason := i18n.Pick(loc, "已投递但删除失败，手动恢复可能重复投递", "Delivered but removal failed. Resuming may duplicate delivery.")
+		if _, pErr := e.store.SetTopicQueuePaused(ctx, topicID, true, reason); pErr != nil {
+			applog.Warn("engine", "queue.batch_pause_failed", "topic", applog.ShortID(topicID), "err", pErr)
+		}
+		return true, false
+	}
+	return true, !e.topicDrainStopped(topicID, stopEpoch)
 }

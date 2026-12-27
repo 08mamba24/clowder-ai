@@ -17,6 +17,7 @@ import (
 // columnMigrationStatements holds idempotent ALTER/INDEX/backfill statements
 // executed in strict historical order on existing Clowder-L SQLite databases.
 var columnMigrationStatements = []string{
+	`ALTER TABLE approvals ADD COLUMN attention_json TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE topics ADD COLUMN external_key TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE topics ADD COLUMN schedule_id TEXT NOT NULL DEFAULT ''`,
 	`CREATE INDEX IF NOT EXISTS idx_topics_schedule_id ON topics(schedule_id) WHERE schedule_id != ''`,
@@ -29,7 +30,6 @@ var columnMigrationStatements = []string{
 	`ALTER TABLE topics ADD COLUMN endless_goal TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE topics ADD COLUMN endless_goal_source TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE topics ADD COLUMN agent_efforts_json TEXT NOT NULL DEFAULT '{}'`,
-	`ALTER TABLE topics ADD COLUMN dm_count_used INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE topics ADD COLUMN queue_paused INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE topics ADD COLUMN queue_pause_reason TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE topics ADD COLUMN queue_revision INTEGER NOT NULL DEFAULT 0`,
@@ -68,16 +68,8 @@ var columnMigrationStatements = []string{
 	`ALTER TABLE messages ADD COLUMN peer_direction TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE messages ADD COLUMN ping_reason TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'`,
-	`ALTER TABLE messages ADD COLUMN work_ref_json TEXT NOT NULL DEFAULT ''`,
+	`CREATE INDEX IF NOT EXISTS idx_messages_with_attachments ON messages(topic_id) WHERE attachments_json != '' AND attachments_json != '[]'`,
 	`ALTER TABLE messages ADD COLUMN work_refs_json TEXT NOT NULL DEFAULT '[]'`,
-	// compat(sunset: 2027-03-01): drop work_ref_json backfill once pre-2.0.50 databases have migrated.
-	// Keep this backfill ahead of any next-release DROP COLUMN work_ref_json so late writes
-	// from a draining predecessor are backfilled before removing the column (ADR 014).
-	`UPDATE messages
-		SET work_refs_json = '[' || trim(work_ref_json) || ']'
-		WHERE trim(work_ref_json) != ''
-		  AND substr(trim(work_ref_json), 1, 1) = '{'
-		  AND (work_refs_json = '' OR work_refs_json = '[]')`,
 	`ALTER TABLE messages ADD COLUMN event_meta_json TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE messages ADD COLUMN approval_id TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE messages ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`,
@@ -96,8 +88,11 @@ var columnMigrationStatements = []string{
 	`ALTER TABLE agents DROP COLUMN role`,
 	`ALTER TABLE agents DROP COLUMN persona`,
 	`ALTER TABLE topics DROP COLUMN auto_hops_used`,
+	// compat(ADR 014): topics.dm_count_used stopped being read/written in this release; DROP COLUMN in next release.
+	`ALTER TABLE messages DROP COLUMN decision_json`,
 	`ALTER TABLE cat_group_members ADD COLUMN avatar TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE work_versions ADD COLUMN image_items_json TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE topics ADD COLUMN title_history TEXT NOT NULL DEFAULT ''`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -105,6 +100,12 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	s.migrateColumnAdditions(ctx)
+	if err := s.migrateDropLegacyWorkRefColumn(ctx); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, usageIndexSQL); err != nil {
+		return fmt.Errorf("create usage index: %w", err)
+	}
 	s.migrateLegacyStatusesAndAgents(ctx)
 	if err := s.migrateSearchFTS(ctx); err != nil {
 		return err
@@ -119,6 +120,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.migrateProjectPathKeys(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateTopicTitleHistoryBackfill(ctx); err != nil {
 		return err
 	}
 	s.migrateDropZombieTables(ctx)
@@ -210,6 +214,26 @@ func (s *Store) migrateColumnAdditions(ctx context.Context) {
 	for _, stmt := range columnMigrationStatements {
 		_, _ = s.db.ExecContext(ctx, stmt)
 	}
+}
+
+// compat(sunset: 2027-03-01): drop work_ref_json after backfilling work_refs_json once pre-2.0.50 databases have migrated.
+// migrateDropLegacyWorkRefColumn backfills singular work_ref_json into work_refs_json and drops
+// the legacy column only if the backfill succeeds, so failed backfills never lose work refs (ADR 014).
+func (s *Store) migrateDropLegacyWorkRefColumn(ctx context.Context) error {
+	if !s.hasMessageColumn(ctx, "work_ref_json") {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE messages
+		SET work_refs_json = '[' || trim(work_ref_json) || ']'
+		WHERE trim(work_ref_json) != ''
+		  AND substr(trim(work_ref_json), 1, 1) = '{'
+		  AND (work_refs_json = '' OR work_refs_json = '[]')`); err != nil {
+		return fmt.Errorf("backfill work_refs_json from work_ref_json: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE messages DROP COLUMN work_ref_json`); err != nil {
+		return fmt.Errorf("drop messages.work_ref_json: %w", err)
+	}
+	return nil
 }
 
 // compat(sunset: 2027-03-01): drop legacy status/agy/starter-alias normalization once pre-2.0.50 databases have migrated.
@@ -418,7 +442,7 @@ func (s *Store) migrateSeenMessagesBackfill(ctx context.Context) error {
 		WHERE s.cli_session_id != ''
 		  AND m.status != 'streaming'
 		  AND (
-		    (m.sender_type = 'agent' AND m.agent_id = s.agent_id)
+		    (m.sender_type = 'agent' AND m.agent_id = s.agent_id AND m.routing_note != 'proactive' AND m.routing_note NOT LIKE 'proactive:%')
 		    OR m.id IN (
 		      SELECT own.trigger_message_id
 		      FROM messages own

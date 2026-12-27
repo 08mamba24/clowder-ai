@@ -83,23 +83,25 @@ type turnRunner struct {
 	effortSource          string
 	lastPublishedUsage    store.Usage
 
-	turnStart            time.Time
-	firstContentAt       time.Time
-	toolUseCount         int
-	toolIntervals        []timeInterval
-	attempt              int
-	hasModelProgress     bool
-	hasNonWhitespaceText bool
-	hasThinking          bool
-	retriedFresh         bool
-	quotaFailoverTried   bool
-	transientRetries     int
-	emptyReplyRetries    int
-	currentPrompt        string
-	currentAttachments   []runtime.Attachment
-	errText              string
-	errPhase             string
-	finalCls             ClassifiedError
+	turnStart          time.Time
+	firstContentAt     time.Time
+	toolUseCount       int
+	toolIntervals      []timeInterval
+	attempt            int
+	hasModelProgress   bool
+	hasVisibleReply    bool
+	hasThinking        bool
+	retriedFresh       bool
+	quotaFailoverTried bool
+	transientRetries   int
+	emptyReplyRetries  int
+	stallRetries       int
+	currentPrompt      string
+	currentTriggerMeta *runtime.TriggerMeta
+	currentAttachments []runtime.Attachment
+	errText            string
+	errPhase           string
+	finalCls           ClassifiedError
 }
 
 func (tr *turnRunner) addCleanup(fn func()) {
@@ -367,19 +369,18 @@ func (tr *turnRunner) preparePrompt(cliSessID string) (TurnPromptResult, int64) 
 	if fresh, gErr := e.store.GetTopic(ctx, task.topicID); gErr == nil {
 		latestTP = fresh
 	}
-	if quotaNotice := FormatExhaustedPeersNotice(tr.exhaustedPeers, tr.turnLocale); quotaNotice != "" {
-		if strings.TrimSpace(res.Prompt) != "" {
-			res.Prompt = quotaNotice + "\n\n" + res.Prompt
-		} else {
-			res.Prompt = quotaNotice
-		}
+	var prefix []string
+	if goalPrefix := formatEndlessGoalPrefixForTurn(latestTP, tr.agent, isDMTurn, tr.turnLocale); goalPrefix != "" && (cliSessID == "" || strings.TrimSpace(latestTP.EndlessGoal) == "") {
+		prefix = append(prefix, goalPrefix)
 	}
-	if goalPrefix := formatEndlessGoalPrefixForTurn(latestTP, tr.agent, isDMTurn, tr.turnLocale); goalPrefix != "" {
+	if quotaNotice := FormatExhaustedPeersNotice(tr.exhaustedPeers, tr.turnLocale); quotaNotice != "" {
+		prefix = append(prefix, quotaNotice)
+	}
+	if len(prefix) > 0 {
 		if strings.TrimSpace(res.Prompt) != "" {
-			res.Prompt = goalPrefix + "\n\n" + res.Prompt
-		} else {
-			res.Prompt = goalPrefix
+			prefix = append(prefix, res.Prompt)
 		}
+		res.Prompt = strings.Join(prefix, "\n\n")
 	}
 	if refHints := e.resolveReferencedTopicHints(ctx, task.topicID, task.trigger.Content); len(refHints) > 0 {
 		if refBlock := formatReferencedTopicsBlockForLocale(refHints, tr.turnLocale); refBlock != "" {
@@ -440,6 +441,13 @@ func (tr *turnRunner) createMessageAndPrepareEnv() (store.Message, bool) {
 		createRec.PeerTopicTitle = task.replyToTopicTitle
 		createRec.PeerDirection = store.PeerDirOut
 	}
+	if task.groupAutoWake && tr.channel != store.ChannelDM && store.IsGroupTopicExternalKey(tr.tp.ExternalKey) {
+		createRec.EventMeta = &store.EventMeta{
+			SourceID:  "group:" + store.GroupIDFromExternalKey(tr.tp.ExternalKey),
+			EventType: GroupEventType,
+			TopicKey:  "auth=auto",
+		}
+	}
 	msg, err := e.store.CreateMessage(context.Background(), createRec)
 	if err != nil {
 		return store.Message{}, false
@@ -452,10 +460,7 @@ func (tr *turnRunner) createMessageAndPrepareEnv() (store.Message, bool) {
 	if !initStartedAt.IsZero() {
 		workingData["startedAt"] = initStartedAt.Format(time.RFC3339Nano)
 	}
-	e.broker.Publish(task.topicID, SSEEvent{
-		Type: "agent_status",
-		Data: workingData,
-	})
+	tr.publishAgentStatus(workingData)
 	e.broker.Publish(task.topicID, SSEEvent{Type: "message_created", Data: msg})
 
 	apiURL, binPath, dataPath := tr.apiURL, tr.binPath, tr.dataPath
@@ -522,9 +527,20 @@ func (tr *turnRunner) applyBeforeRunHook() {
 		tr.accountBindErr = bErr
 		return
 	}
+	tr.addCleanup(binding.Cleanup)
 	tr.executedAccount = strings.TrimSpace(binding.AccountLabel)
-	if binding.ResetSession && tr.requestedSessID != "" {
+	resetSession := binding.ResetSession && tr.requestedSessID != ""
+	if !resetSession && tr.requestedSessID != "" {
+		latest, err := e.store.GetAgentSession(tr.ctx, tr.task.topicID, tr.agent.ID)
+		if err != nil {
+			tr.accountBindErr = err
+			return
+		}
+		resetSession = latest.CLISessionID == ""
+	}
+	if resetSession {
 		tr.requestedSessID = ""
+		tr.persistedSessID = ""
 		tr.promptRes, tr.seenAtStart = tr.preparePrompt("")
 	}
 	if len(binding.ExtraEnv) > 0 {
@@ -536,7 +552,6 @@ func (tr *turnRunner) applyBeforeRunHook() {
 		}
 	}
 	tr.stripEnv = binding.StripEnv
-	tr.addCleanup(binding.Cleanup)
 }
 
 const streamPersistInterval = 2500 * time.Millisecond
@@ -581,12 +596,27 @@ func (tr *turnRunner) stopStreaming() {
 	tr.e.mu.Unlock()
 }
 
+func (tr *turnRunner) resetPrompt() {
+	tr.currentPrompt = tr.promptRes.Prompt
+	tr.currentAttachments = append([]runtime.Attachment(nil), tr.baseTriggerAttachments...)
+	tr.currentTriggerMeta = nil
+	if tr.task.endlessRound == 0 && !tr.task.skipTriggerMeta {
+		tr.currentTriggerMeta = buildTriggerMeta(tr.task.topicID, tr.agent.ID, tr.agentNames, tr.allAgents, tr.task.trigger, tr.turnLocale)
+	}
+}
+
+func (tr *turnRunner) resumeWith(prompt string) {
+	tr.requestedSessID = tr.newSessID
+	tr.currentPrompt = prompt
+	tr.currentTriggerMeta = nil
+	tr.currentAttachments = nil
+}
+
 func (tr *turnRunner) runAttempts() {
 	tr.initialRequestedSessID = tr.requestedSessID
 	tr.newSessID = tr.requestedSessID
 	tr.turnStart = time.Now()
-	tr.currentPrompt = tr.promptRes.Prompt
-	tr.currentAttachments = append([]runtime.Attachment(nil), tr.baseTriggerAttachments...)
+	tr.resetPrompt()
 
 	applog.Info("engine", "turn.start",
 		"topic", applog.ShortID(tr.task.topicID),
@@ -631,7 +661,8 @@ func (tr *turnRunner) runAttempts() {
 		if tr.runEnv[FriendThreadIDEnv] == "" {
 			runStripEnv = append(append([]string(nil), tr.stripEnv...), FriendThreadIDEnv, FriendDeviceIDEnv)
 		}
-		handle, runErr := tr.runner.Run(tr.ctx, runtime.RunRequest{
+		attemptCtx, attemptCancel := context.WithCancel(tr.ctx)
+		handle, runErr := tr.runner.Run(attemptCtx, runtime.RunRequest{
 			AgentID:          tr.agent.ID,
 			Model:            tr.agent.Model,
 			ReasoningEffort:  runEffort,
@@ -641,11 +672,13 @@ func (tr *turnRunner) runAttempts() {
 			SessionID:        runReqSessID,
 			SystemPrompt:     tr.sysPrompt,
 			Prompt:           tr.currentPrompt,
+			Trigger:          tr.currentTriggerMeta,
 			Attachments:      tr.currentAttachments,
 			Env:              tr.runEnv,
 			StripEnv:         runStripEnv,
 		})
 		if runErr != nil {
+			attemptCancel()
 			if tr.handleStartError(runReqSessID, runErr) {
 				tr.attempt++
 				continue
@@ -654,11 +687,19 @@ func (tr *turnRunner) runAttempts() {
 		}
 
 		tr.bindActiveHandle(handle)
-		attemptUsage := tr.consumeAttemptEvents(handle, tr.attempt)
+		attemptUsage, stall := tr.consumeAttemptEvents(handle, tr.attempt, attemptCancel)
+		attemptCancel()
 		tr.clearActiveHandle(handle)
 		tr.mergeUsage(attemptUsage)
 
 		if tr.ctx.Err() != nil {
+			break
+		}
+		if stall != nil {
+			if tr.handleTurnStall(runReqSessID, *stall) {
+				tr.attempt++
+				continue
+			}
 			break
 		}
 		if tr.errText == "" {

@@ -62,42 +62,22 @@ func (h friendSendHandler) Validate(ctx context.Context, tp store.Topic, raw jso
 			return result, err
 		}
 	}
-	if h.s.remoteState.friends == nil {
+	fm := h.s.friendsManager()
+	if fm == nil {
 		return result, errors.New("friends manager unavailable")
 	}
-	f, ok := h.s.remoteState.friends.GetFriend(p.FriendDeviceID)
+	f, ok := fm.GetFriend(p.FriendDeviceID)
 	if !ok {
 		return result, friends.ErrFriendNotFound
 	}
-	p.FileSHA256 = nil
-	resolvedFiles := make([]string, 0, len(rawFiles))
-	fileLabels := make([]string, 0, len(rawFiles))
-	for _, fp := range rawFiles {
-		realPath, err := h.s.validateFriendUploadPath(fp)
-		if err != nil {
-			return result, err
-		}
-		resolvedFiles = append(resolvedFiles, realPath)
-		src, err := os.Open(realPath)
-		if err != nil {
-			return result, err
-		}
-		digest := sha256.New()
-		size, err := io.Copy(digest, io.LimitReader(src, relay.DefaultMaxRoomFileBytes+1))
-		_ = src.Close()
-		if err != nil {
-			return result, err
-		}
-		if size > relay.DefaultMaxRoomFileBytes {
-			return result, relay.ErrRoomFileTooLarge
-		}
-		p.FileSHA256 = append(p.FileSHA256, fmt.Sprintf("%x", digest.Sum(nil)))
-		label := fmt.Sprintf("%s (%s)", friendAttachmentName(realPath), formatApprovalFileSize(size))
-		fileLabels = append(fileLabels, label)
+	resolvedFiles, fileHashes, fileLabels, err := h.s.validateAndHashApprovalFiles(rawFiles)
+	if err != nil {
+		return result, err
 	}
 	p.FilePaths = resolvedFiles
+	p.FileSHA256 = fileHashes
 
-	resolvedThreadID, err := h.s.remoteState.friends.ResolveOutgoingThread(friends.SendRequest{
+	resolvedThreadID, err := fm.ResolveOutgoingThread(friends.SendRequest{
 		FriendDeviceID: f.DeviceID,
 		ThreadID:       p.ThreadID,
 		LocalTopicID:   tp.ID,
@@ -135,6 +115,43 @@ func (h friendSendHandler) Validate(ctx context.Context, tp store.Topic, raw jso
 	return result, err
 }
 
+func (s *Server) validateAndHashApprovalFiles(rawFiles []string) (resolvedFiles, fileHashes, fileLabels []string, err error) {
+	resolvedFiles = make([]string, 0, len(rawFiles))
+	fileHashes = make([]string, 0, len(rawFiles))
+	fileLabels = make([]string, 0, len(rawFiles))
+	for _, fp := range rawFiles {
+		realPath, verr := s.validateFriendUploadPath(fp)
+		if verr != nil {
+			return nil, nil, nil, verr
+		}
+		digestHex, size, herr := hashApprovalFile(realPath)
+		if herr != nil {
+			return nil, nil, nil, herr
+		}
+		resolvedFiles = append(resolvedFiles, realPath)
+		fileHashes = append(fileHashes, digestHex)
+		fileLabels = append(fileLabels, fmt.Sprintf("%s (%s)", friendAttachmentName(realPath), formatApprovalFileSize(size)))
+	}
+	return resolvedFiles, fileHashes, fileLabels, nil
+}
+
+func hashApprovalFile(realPath string) (string, int64, error) {
+	src, err := os.Open(realPath)
+	if err != nil {
+		return "", 0, err
+	}
+	digest := sha256.New()
+	size, err := io.Copy(digest, io.LimitReader(src, relay.DefaultMaxRoomFileBytes+1))
+	_ = src.Close()
+	if err != nil {
+		return "", 0, err
+	}
+	if size > relay.DefaultMaxRoomFileBytes {
+		return "", 0, relay.ErrRoomFileTooLarge
+	}
+	return fmt.Sprintf("%x", digest.Sum(nil)), size, nil
+}
+
 func formatApprovalFileSize(n int64) string {
 	switch {
 	case n < 1024:
@@ -158,7 +175,7 @@ func (h friendSendHandler) Execute(ctx context.Context, a store.Approval) (any, 
 	if tp.Archived {
 		return nil, "", errors.New("来源话题已归档")
 	}
-	if h.s.remoteState.friends == nil || p.FriendDeviceID == "" {
+	if h.s.friendsManager() == nil || p.FriendDeviceID == "" {
 		return nil, "", friends.ErrFriendNotFound
 	}
 	if len(p.FilePaths) > 0 {
@@ -195,7 +212,13 @@ func (s *Server) requestFriendApprovalWithCleanup(w http.ResponseWriter, r *http
 	}
 	ctx := r.Context()
 	if topicID == "" {
-		_, def := s.remoteState.friends.ExposedCatsForFriend(ctx, f.DeviceID)
+		fm := s.friendsManager()
+		if fm == nil {
+			failCleanup()
+			writeErr(w, http.StatusServiceUnavailable, errors.New("friends manager unavailable"))
+			return
+		}
+		_, def := fm.ExposedCatsForFriend(ctx, f.DeviceID)
 		tp, err := s.engine.EnsureFriendTopic(ctx, f.DeviceID, f.Name, def)
 		if err != nil {
 			failCleanup()

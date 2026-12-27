@@ -61,25 +61,6 @@ func (s *Server) validateAgentNameUnique(ctx context.Context, candidate store.Ag
 	return existing, nil
 }
 
-func validateAgentTextFields(a store.Agent) error {
-	if err := store.CheckMaxRunes("name", a.Name, store.MaxTitleRunes); err != nil {
-		return err
-	}
-	if err := store.CheckMaxRunes("displayName", a.DisplayName, store.MaxTitleRunes); err != nil {
-		return err
-	}
-	if err := store.ValidateAgentAvatar(a.Avatar); err != nil {
-		return err
-	}
-	if err := store.CheckMaxRunes("color", a.Color, store.MaxTitleRunes); err != nil {
-		return err
-	}
-	if err := store.CheckMaxRunes("model", a.Model, store.MaxTitleRunes); err != nil {
-		return err
-	}
-	return store.CheckMaxRuneList("aliases", a.Aliases, store.MaxTitleRunes)
-}
-
 func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	var in store.Agent
 	if err := decodeJSONWithLimit(r, &in, largeJSONBodyLimitBytes); err != nil {
@@ -107,7 +88,7 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	if store.NormalizeAgentNameKey(in.DisplayName) == "" {
 		in.DisplayName = in.Name
 	}
-	if err := validateAgentTextFields(in); err != nil {
+	if err := store.ValidateAgentFields(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -435,7 +416,7 @@ func (s *Server) prepareAgentPatch(
 	if err := s.validateAgentAccountBinding(ctx, patch.Adapter, patch.AccountID); err != nil {
 		return store.Agent{}, err
 	}
-	if err := validateAgentTextFields(patch); err != nil {
+	if err := store.ValidateAgentFields(&patch); err != nil {
 		return store.Agent{}, err
 	}
 	return patch, nil
@@ -515,24 +496,14 @@ func (s *Server) handleUpdateAgentProfile(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Clowder-Actor")), "agent") {
-		patch.ByAgent = true
-	}
-	var before store.Agent
-	var hasBefore bool
-	if patch.ByAgent && s.companion != nil {
-		if prev, err := s.store.GetAgent(r.Context(), id); err == nil {
-			before = prev
-			hasBefore = true
-		}
+	if patch.ByAgent || isAgentOrCLIRequest(r) {
+		writeErr(w, http.StatusLocked, errors.New("Agent 不能直接写成员画像，请提交 evolution.apply 提案"))
+		return
 	}
 	updated, err := s.store.UpdateAgentProfile(r.Context(), id, patch)
 	if err != nil {
 		s.writeAgentProfileError(w, err, updated)
 		return
-	}
-	if patch.ByAgent && !patch.Clear && s.companion != nil && (!hasBefore || agentProfileContentChanged(before.Profile, updated.Profile)) {
-		s.companion.RecordAgentProfileUpdated(updated.ID)
 	}
 	style, _ := s.store.GetUIStyle(r.Context())
 	s.publishAgentsChanged(r.Context(), nil)
@@ -579,9 +550,7 @@ func (s *Server) handleRestoreAgentProfile(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Clowder-Actor")), "agent") {
-		req.ByAgent = true
-	}
+	req.ByAgent = req.ByAgent || isAgentOrCLIRequest(r)
 	updated, err := s.store.RestoreAgentProfile(r.Context(), id, req)
 	if err != nil {
 		if errors.Is(err, store.ErrAgentProfileConflict) {
@@ -595,23 +564,6 @@ func (s *Server) handleRestoreAgentProfile(w http.ResponseWriter, r *http.Reques
 	style, _ := s.store.GetUIStyle(r.Context())
 	s.publishAgentsChanged(r.Context(), nil)
 	writeJSON(w, http.StatusOK, s.resolveAgentWithReadiness(r.Context(), updated, style))
-}
-
-func agentProfileContentChanged(prev, next store.AgentProfile) bool {
-	if prev.Summary != next.Summary ||
-		prev.Strengths != next.Strengths ||
-		prev.Cautions != next.Cautions ||
-		prev.Personality != next.Personality ||
-		prev.Moments != next.Moments ||
-		len(prev.Sources) != len(next.Sources) {
-		return true
-	}
-	for i := range prev.Sources {
-		if prev.Sources[i] != next.Sources[i] {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) validateAgentAccountBinding(ctx context.Context, adapter, accountID string) error {
@@ -652,8 +604,8 @@ func (s *Server) deleteAgentCascade(ctx context.Context, id string) error {
 	if s.companion != nil {
 		_ = s.companion.HandleAgentDeleted(ctx, id)
 	}
-	if s.remoteState.friends != nil {
-		s.remoteState.friends.HandleAgentDeleted(id)
+	if fm := s.friendsManager(); fm != nil {
+		fm.HandleAgentDeleted(id)
 	}
 	s.clearDeletedAgentFromMemory(ctx, id)
 	s.publishAgentsChanged(ctx, nil)

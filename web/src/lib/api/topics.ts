@@ -1,12 +1,19 @@
 import { relayClient } from "../relayClient.ts";
+import {
+  RELAY_MAX_RAW_UPLOAD_BYTES,
+  formatRemoteUploadTooLargeMessage,
+} from "../relayClientHelpers.ts";
 import { tr } from "../i18n.ts";
 import { req } from "./client.ts";
 import type {
   ActiveAgentState,
   Agent,
+  AgentProfileHistoryView,
   AgentProfilePatch,
+  AgentProfileRestoreInput,
   AgentTemplatesCatalog,
   Approval,
+  ApprovalResolveBody,
   ArchiveSubtreeResult,
   Attachment,
   DeleteQueueResult,
@@ -15,6 +22,8 @@ import type {
   DispatchQueueResult,
   DispatchTargetAction,
   EventMode,
+  EvolutionDetailResponse,
+  EvolutionUndoResult,
   GroupResult,
   InboxSnapshot,
   IngressSource,
@@ -125,6 +134,13 @@ export const topicsApi = {
     req<Agent>(`/api/v1/agents/${encodeURIComponent(id)}/profile`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+  getAgentProfileHistory: (id: string) =>
+    req<AgentProfileHistoryView>(`/api/v1/agents/${encodeURIComponent(id)}/profile/history`),
+  restoreAgentProfile: (id: string, body: AgentProfileRestoreInput) =>
+    req<Agent>(`/api/v1/agents/${encodeURIComponent(id)}/profile/restore`, {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
   reorderAgents: (ids: string[]) =>
     req<{ agents: Agent[] }>("/api/v1/agents/order", {
@@ -261,11 +277,12 @@ export const topicsApi = {
   // Messages, Decisions & Routing
   listMessages: (
     topicId: string,
-    opts?: { compact?: boolean; limit?: number; beforeSeq?: number; steps?: "summary" },
+    opts?: { compact?: boolean; limit?: number; beforeSeq?: number; afterSeq?: number; steps?: "summary" },
   ) => {
     const qs = new URLSearchParams();
     if (opts?.compact) qs.set("compact", "1");
     if (opts?.limit && opts.limit > 0) qs.set("limit", String(opts.limit));
+    if (opts?.afterSeq) qs.set("afterSeq", String(opts.afterSeq));
     if (opts?.beforeSeq && opts.beforeSeq > 0) qs.set("beforeSeq", String(opts.beforeSeq));
     if (opts?.steps) qs.set("steps", opts.steps);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
@@ -314,10 +331,14 @@ export const topicsApi = {
     );
   },
   uploadAttachment: async (file: File, topicId?: string): Promise<Attachment> => {
+    const isRemote = relayClient.isRemoteMode();
+    if (isRemote && file.size > RELAY_MAX_RAW_UPLOAD_BYTES) {
+      throw new Error(formatRemoteUploadTooLargeMessage(file.name));
+    }
     const form = new FormData();
     form.append("file", file, file.name);
     if (topicId) form.append("topicId", topicId);
-    const res = relayClient.isRemoteMode()
+    const res = isRemote
       ? await relayClient.request("/api/v1/attachments", {
           method: "POST",
           body: form,
@@ -359,6 +380,9 @@ export const topicsApi = {
       body: JSON.stringify({ content }),
       signal,
     }),
+  runningTopics: (signal?: AbortSignal) =>
+    req<Record<string, { members: Record<string, string>; waiting: boolean }>>("/api/v1/running", { signal }),
+  cancelAllRunning: () => req("/api/v1/topics/cancel-all", { method: "POST", body: "{}" }),
   cancelTopic: (
     topicId: string,
     opts?: string | { agentId?: string; keepQueue?: boolean },
@@ -499,14 +523,43 @@ export const topicsApi = {
     return req<{ approvals: Approval[] }>(`/api/v1/approvals${qs ? `?${qs}` : ""}`);
   },
 
+  getFeedbackDraft: (approvalId: string) =>
+    req<{ type: string; title: string; description: string }>(
+      `/api/v1/approvals/${encodeURIComponent(approvalId)}/feedback-draft`,
+    ),
+
   resolveApproval: (
     approvalId: string,
-    body: { decision: "approve" | "reject" | "choose"; option?: string; reason?: string; decidedBy?: string },
+    body: ApprovalResolveBody & {
+      decidedBy?: string;
+      expectedVersion?: number;
+    },
+    hostId?: string,
   ) =>
-    req<Approval>(`/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+    req<Approval>(
+      `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      hostId,
+    ),
+
+  getApprovalEvolution: (approvalId: string, hostId?: string) =>
+    req<EvolutionDetailResponse>(
+      `/api/v1/approvals/${encodeURIComponent(approvalId)}/evolution`,
+      undefined,
+      hostId,
+    ),
+
+  undoApproval: (approvalId: string, hostId?: string) =>
+    req<EvolutionUndoResult>(
+      `/api/v1/approvals/${encodeURIComponent(approvalId)}/undo`,
+      {
+        method: "POST",
+      },
+      hostId,
+    ),
 
   cancelApproval: (approvalId: string, reason?: string) =>
     req<Approval>(`/api/v1/approvals/${encodeURIComponent(approvalId)}/cancel`, {
@@ -520,14 +573,37 @@ export const topicsApi = {
       body: JSON.stringify({ agentId }),
     }),
 
-  search: (params: { q: string; projectId?: string; archived?: "only" | "exclude"; limit?: number }) => {
+  search: (params: {
+    q: string;
+    projectId?: string;
+    topicId?: string;
+    archived?: "only" | "exclude";
+    limit?: number;
+    offset?: number;
+    perTopic?: number;
+    includeWorks?: boolean;
+    senderType?: "user" | "agent";
+    agentId?: string;
+    includeSpeakers?: boolean;
+    channel?: "public";
+  }) => {
     const qs = new URLSearchParams();
     qs.set("q", params.q);
     if (params.projectId) qs.set("project_id", params.projectId);
+    if (params.topicId) qs.set("topic_id", params.topicId);
     if (params.archived) qs.set("archived", params.archived);
     if (params.limit) qs.set("limit", String(params.limit));
+    if (params.offset && params.offset > 0) qs.set("offset", String(params.offset));
+    if (params.perTopic && params.perTopic > 0) qs.set("per_topic", String(params.perTopic));
+    if (params.senderType) qs.set("sender_type", params.senderType);
+    if (params.agentId) qs.set("agent_id", params.agentId);
+    if (params.includeSpeakers) qs.set("include_speakers", "1");
+    if (params.channel) qs.set("channel", params.channel);
+    if (params.includeWorks) qs.set("include_works", "1");
     return req<SearchResult>(`/api/v1/search?${qs.toString()}`);
   },
+
+
 };
 
 export const STATUS_META: Record<

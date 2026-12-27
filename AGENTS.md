@@ -3,7 +3,7 @@
 ## 协作流程与日常命令
 
 - **仓库与分支**：主分支 `main`（`zts212653/clowder-ai`，外部插件合集仓 `zts212653/clowder-ai-plugins`）。
-- **强制独立 worktree**：常态化多 Agent 并行，任何修改（含小修与文档）一律从 `main` 起独立分支与 worktree（`git worktree add ../clowder-ai-<topic> -b <branch> main`），严禁直接在主工作区 `main` 改文件、切分支或留未提交改动；验证通过后合入 `main` 并清理 worktree 与已合入分支。
+- **强制独立 worktree 与同步不合包**：常态化多 Agent 并行，任何修改（含小修与文档）一律从 `main` 起独立分支与 worktree（`git worktree add ../clowder-ai-<topic> -b <branch> main`），严禁直接在主工作区 `main` 改文件、切分支或留未提交改动；验证通过后合入 `main` 并清理 worktree 与已合入分支。向远端同步本地积累的多笔独立提交时，按主题拆 PR 或走 rebase/merge 保留独立 commit，禁把多件无关改动 squash 压成一笔巨石 `chore(sync/release)`（单主题 PR 仍可 squash）。
 - **本机更新 vs 发版**：
   - 日常前后端/CLI 改动合入 `main` 并清理 worktree 后，在主工作区运行 `clowder update --from-source` 原子更新本机二进制（干活中自动保护；纯文档改动可跳过）。
   - **发版**（`vX.Y.Z` / `vX.Y.Z-beta.N`、更新 `changelog.json`、`make release-local`、按需 `make deploy-relay`）按需阅读 [docs/RELEASE.md](docs/RELEASE.md)；**发版禁止更新或重启用户本机版本**。
@@ -65,7 +65,7 @@
 | `014` | 零中断热交接（`internal/handoff`） | loopback 限定；Unix `SCM_RIGHTS` 排空交接、Windows 回退空闲重启；新增迁移须向后兼容 |
 | `015` | 定时调度（`internal/scheduler`） | 错过 >2 分钟跳过不补跑；热交接 `SetDraining` 即停表防双跑；不另建 `schedule_runs` 历史表 |
 | `016` | 外部插件（`internal/plugins`） | 插件 ID 禁覆盖内置 CLI/`mock`；静态资产校验扩展名与符号链接；坏插件仅隔离不阻塞启动 |
-| `017a` | 审批与收件箱（`approvals`） | 收件箱组合查询不建聚合表；高危/持久副作用禁绕过 `approvals` CAS 门禁 |
+| `017a` | 审批与收件箱（`approvals`） | 收件箱组合查询不建聚合表；高危/持久副作用禁绕过 `approvals` CAS 门禁；活记忆/画像进化分流（6 跳证据链+10 版快照+`/undo`）：开放目标静默执行，锁/定/删在后台整理返 `423` 安静跳过、在人类当面公开对话原位弹授权卡（同目标旧 pending 卡自动作废顶替），缺证 `403`、冲突 `409`；已配对 E2EE 手机视同机主设备，开放活记忆/画像直编与历史恢复、定时任务及 `evolution.apply` 详情(≤10 证据)/审批/撤回，永久删除/`feedback`/凭证/终端留本机；严拦 Agent/CLI（请求头非强鉴权），ADR 018/019 不变 |
 | `017b` | 持久化话题队列（`queue_entries`） | 投递即扣减零墓碑；`dm`/无穷续跑不入队面板；未传 `delivery` 保持 `auto` 向后兼容 |
 | `018` | 主猫日常与活记忆（`internal/companion`） | 零新表文件真源；锁定记忆硬拒 Agent 写回（`423`）；热交接 `SetDraining` 同步停表 |
 | `019` | 成员协作画像（`agents.profile_json`） | 零新表；常规 `PATCH /agents/{id}` 禁覆写 `profile_json`；锁定态硬拒写回（`423`） |

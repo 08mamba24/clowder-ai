@@ -44,6 +44,7 @@ func (s *Server) currentHostRelayPolicy() relay.Policy {
 	return relay.Policy{
 		DisableRemoteDevices: hp.DisableRemoteDevices,
 		DisablePublicRelay:   hp.DisablePublicRelay,
+		DefaultRelayURL:      hp.DefaultRelayURL,
 	}
 }
 
@@ -53,10 +54,10 @@ func (s *Server) syncHostRelayPolicy() {
 		prev := s.remoteState.relay.Policy()
 		s.remoteState.relay.SetPolicy(policy)
 		if prev != policy && s.engine != nil {
-			if s.remoteState.friends != nil {
+			if fm := s.friendsManager(); fm != nil {
 				s.engine.Broker().Publish(engine.GlobalTopicKey, engine.SSEEvent{
 					Type: "friends_updated",
-					Data: s.remoteState.friends.Snapshot(context.Background()),
+					Data: fm.Snapshot(context.Background()),
 				})
 			}
 			if s.remoteState.groups != nil {
@@ -80,9 +81,12 @@ func writeRelayError(w http.ResponseWriter, err error) {
 func (s *Server) handleGetRelayStatus(w http.ResponseWriter, r *http.Request) {
 	if s.remoteState.relay == nil {
 		p := s.currentHostRelayPolicy()
+		defURL := relay.EffectiveDefaultRelayURL(p)
 		writeJSON(w, http.StatusOK, relay.StatusView{
 			RemoteDisabled:      p.DisableRemoteDevices,
 			PublicRelayDisabled: p.DisablePublicRelay,
+			RelayURL:            defURL,
+			DefaultRelayURL:     defURL,
 			Clients:             []relay.PairedClient{},
 		})
 		return

@@ -57,6 +57,34 @@ export interface AgentProfile {
   autoUpdate: boolean;
   sources: string[];
   updatedAt?: string;
+  version?: number;
+  pinnedFields?: string[];
+}
+
+export interface AgentProfileSnapshot {
+  version: number;
+  savedAt: string;
+  reason?: string;
+  summary: string;
+  strengths: string;
+  cautions: string;
+  personality?: string;
+  moments?: string;
+  sources: string[];
+}
+
+export interface AgentProfileHistoryView {
+  agentId: string;
+  version: number;
+  pinnedFields?: string[];
+  history: AgentProfileSnapshot[];
+}
+
+export interface AgentProfileRestoreInput {
+  snapshotVersion: number;
+  expectedVersion: number;
+  field?: string;
+  reason?: string;
 }
 
 export interface AgentProfilePatch {
@@ -67,6 +95,8 @@ export interface AgentProfilePatch {
   moments?: string;
   autoUpdate?: boolean;
   sources?: string[];
+  pinnedFields?: string[];
+  expectedVersion?: number;
   clear?: boolean;
 }
 
@@ -140,6 +170,7 @@ export interface Topic {
   needsReplyNote?: string;
   attentionMessageId?: string;
   attentionAgentId?: string;
+  attentionAt?: string;
   lastReadSeq: number;
   unreadCount: number;
   leadAgentId: string;
@@ -360,6 +391,7 @@ export interface Message {
 }
 
 export interface ApprovalPreviewRow {
+  tone?: "risk";
   label: string;
   value: string;
   mono?: boolean;
@@ -371,6 +403,15 @@ export interface ApprovalOption {
   description?: string;
   recommended?: boolean;
 }
+
+export interface ApprovalResolveBody {
+  decision: ApprovalResolveDecision;
+  option?: string;
+  reason?: string;
+  attention?: { visibleMs: number; workOpened: boolean };
+}
+
+export type ApprovalResolveDecision = "approve" | "reject" | "choose" | "steer" | "skip";
 
 export interface Approval {
   id: string;
@@ -389,7 +430,7 @@ export interface Approval {
   preview?: ApprovalPreviewRow[];
   options?: ApprovalOption[];
   allowNote: boolean;
-  status: "pending" | "approved" | "rejected" | "canceled";
+  status: "pending" | "approved" | "steered" | "skipped" | "rejected" | "canceled";
   chosenOption?: string;
   decisionReason?: string;
   decidedBy?: string;
@@ -407,6 +448,56 @@ export interface InboxSnapshot {
   pendingApprovals: Approval[];
   handledApprovals: Approval[];
   attentionTopics: Topic[];
+}
+
+export interface EvolutionPayload {
+  targetType: "memory" | "profile" | string;
+  targetId: string;
+  field?: string;
+  baseVersion: number;
+  baseText?: string;
+  afterText: string;
+  sources?: string[];
+  delete?: boolean;
+  evidence?: { topicId?: string; messageId?: string }[];
+}
+export interface EvolutionExecResult {
+  targetType: string;
+  targetId: string;
+  field?: string;
+  beforeSnapshotVersion: number;
+  afterVersion: number;
+  beforeEmpty?: boolean;
+  deleted?: boolean;
+  undone?: boolean;
+  undoVersion?: number;
+}
+export interface EvolutionEvidenceDetail {
+  topicId?: string;
+  topicTitle?: string;
+  messageId: string;
+  senderType?: string;
+  senderName?: string;
+  agentId?: string;
+  createdAt?: string;
+  snippet?: string;
+  missing?: boolean;
+}
+export interface EvolutionDetailResponse {
+  approval: Approval;
+  payload: EvolutionPayload;
+  targetLabel?: string;
+  targetMissing?: boolean;
+  currentVersion?: number;
+  currentText?: string;
+  execResult?: EvolutionExecResult;
+  undoable: boolean;
+  undoBlockedReason?: string;
+  evidenceDetails?: EvolutionEvidenceDetail[];
+}
+export interface EvolutionUndoResult {
+  approval: Approval;
+  undoVersion: number;
 }
 
 export interface TopicAutoPinConfig {
@@ -513,6 +604,7 @@ export interface DetectedHarness {
 export interface TopicSearchHit {
   topicId: string;
   title: string;
+  matchedOldTitle?: string;
   status: TopicStatus;
   archived?: boolean;
   projects?: Project[];
@@ -532,13 +624,36 @@ export interface MessageSearchHit {
   agentId?: string;
   recipientAgentId?: string;
   snippet: string;
+  topicHitCount?: number;
   createdAt: string;
+}
+
+export interface WorkSearchHit {
+  workId: string;
+  slug: string;
+  title: string;
+  kind: string;
+  version: number;
+  topicId?: string;
+  topicTitle?: string;
+  projectName?: string;
+  archived?: boolean;
+  updatedAt: string;
 }
 
 export interface SearchResult {
   query: string;
   topics: TopicSearchHit[];
   messages: MessageSearchHit[];
+  works?: WorkSearchHit[];
+  hasMoreMessages?: boolean;
+  speakers?: TopicSpeaker[];
+}
+
+export interface TopicSpeaker {
+  agentId: string;
+  senderName?: string;
+  lastSeq: number;
 }
 
 export type DeliveryMode = "auto" | "queue" | "steer" | "interrupt";

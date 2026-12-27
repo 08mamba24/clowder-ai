@@ -1,7 +1,8 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { HarnessLoginRequest } from "../ui/HarnessLoginModal";
 import type { SettingsTab } from "../components/SettingsModal";
-import type { ProviderFocus } from "../lib/api";
+import type { Approval, ProviderFocus } from "../lib/api";
+import type { FeedbackDraft } from "../lib/feedback";
 
 export function useAppModals() {
   const [quotaTarget, setQuotaTarget] = useState<string>();
@@ -11,12 +12,18 @@ export function useAppModals() {
   const [settingsFocusAdapter, setSettingsFocusAdapter] = useState<string>();
   const [settingsPluginId, setSettingsPluginId] = useState<string>();
   const [settingsMemberId, setSettingsMemberId] = useState<string>();
+  const [settingsMemberDetailTab, setSettingsMemberDetailTab] = useState<"config" | "profile">();
   const [settingsFocusMemberAdd, setSettingsFocusMemberAdd] = useState(false);
   const [settingsMemberOpenTemplates, setSettingsMemberOpenTemplates] = useState(false);
+  const [settingsFeedbackPrefill, setSettingsFeedbackPrefill] = useState<FeedbackDraft | null>(null);
   const [loginRequest, setLoginRequest] = useState<HarnessLoginRequest | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchTarget, setSearchTarget] = useState<string | null>(null);
   const [searchInitialQuery, setSearchInitialQuery] = useState("");
+  const sidebarQueryRef = useRef("");
+  const searchOpenRef = useRef(false);
+  searchOpenRef.current = searchOpen;
+  const [evolutionDetail, setEvolutionDetail] = useState<Approval | null>(null);
 
   const openPreviewPlugins = useCallback((fileName: string) => {
     setSettingsPluginId(/\.(docx|pptx|xlsx)$/i.test(fileName) ? "genoffice" : undefined);
@@ -24,8 +31,9 @@ export function useAppModals() {
     setSettingsOpen(true);
   }, []);
 
-  const openMemberSettings = useCallback((id?: string) => {
+  const openMemberSettings = useCallback((id?: string, detailTab?: "config" | "profile") => {
     setSettingsMemberId(id);
+    setSettingsMemberDetailTab(detailTab);
     setSettingsFocusAdapter(undefined);
     setSettingsInitialTab("members");
     setSettingsFocusMemberAdd(!id);
@@ -35,11 +43,27 @@ export function useAppModals() {
 
   const openMemberTemplates = useCallback((id?: string) => {
     setSettingsMemberId(id);
+    setSettingsMemberDetailTab(undefined);
     setSettingsFocusAdapter(undefined);
     setSettingsInitialTab("members");
     setSettingsFocusMemberAdd(false);
     setSettingsMemberOpenTemplates(true);
     setSettingsOpen(true);
+  }, []);
+
+  const openFeedbackWithPrefill = useCallback((draft: FeedbackDraft) => {
+    setSettingsFocusMemberAdd(false);
+    setSettingsMemberOpenTemplates(false);
+    setSettingsMemberId(undefined);
+    setSettingsProvider(undefined);
+    setSettingsFocusAdapter(undefined);
+    setSettingsFeedbackPrefill(draft);
+    setSettingsInitialTab("feedback");
+    setSettingsOpen(true);
+  }, []);
+
+  const clearFeedbackPrefill = useCallback(() => {
+    setSettingsFeedbackPrefill(null);
   }, []);
 
   const openSettingsTab = useCallback((tab: SettingsTab, focusAdapter?: string) => {
@@ -48,6 +72,7 @@ export function useAppModals() {
     setSettingsMemberId(undefined);
     setSettingsProvider(undefined);
     setSettingsFocusAdapter(focusAdapter);
+    setSettingsFeedbackPrefill(null);
     setSettingsInitialTab(tab);
     setSettingsOpen(true);
   }, []);
@@ -57,23 +82,38 @@ export function useAppModals() {
     setSettingsProvider(undefined);
     setSettingsFocusAdapter(undefined);
     setSettingsMemberId(undefined);
+    setSettingsMemberDetailTab(undefined);
     setSettingsFocusMemberAdd(false);
     setSettingsMemberOpenTemplates(false);
+    setSettingsFeedbackPrefill(null);
   }, []);
 
-  const openSearch = useCallback((q = "") => {
-    setSearchInitialQuery(q);
+  const clearQuotaTarget = useCallback(() => {
+    setQuotaTarget(undefined);
+  }, []);
+
+  const setSidebarQuery = useCallback((q: string) => {
+    sidebarQueryRef.current = q;
+  }, []);
+
+  const openSearch = useCallback((q?: string) => {
+    setSearchInitialQuery((q ?? sidebarQueryRef.current).trim());
     setSearchOpen(true);
   }, []);
 
   const toggleSearch = useCallback(() => {
-    setSearchInitialQuery("");
-    setSearchOpen((prev) => !prev);
+    if (searchOpenRef.current) {
+      setSearchOpen(false);
+      return;
+    }
+    setSearchInitialQuery(sidebarQueryRef.current.trim());
+    setSearchOpen(true);
   }, []);
 
   return {
     quotaTarget,
     setQuotaTarget,
+    clearQuotaTarget,
     settingsProvider,
     setSettingsProvider,
     settingsOpen,
@@ -86,10 +126,14 @@ export function useAppModals() {
     setSettingsPluginId,
     settingsMemberId,
     setSettingsMemberId,
+    settingsMemberDetailTab,
     settingsFocusMemberAdd,
     setSettingsFocusMemberAdd,
     settingsMemberOpenTemplates,
     setSettingsMemberOpenTemplates,
+    settingsFeedbackPrefill,
+    openFeedbackWithPrefill,
+    clearFeedbackPrefill,
     loginRequest,
     setLoginRequest,
     searchOpen,
@@ -98,11 +142,14 @@ export function useAppModals() {
     setSearchTarget,
     searchInitialQuery,
     setSearchInitialQuery,
+    evolutionDetail,
+    setEvolutionDetail,
     openPreviewPlugins,
     openMemberSettings,
     openMemberTemplates,
     openSettingsTab,
     closeSettings,
+    setSidebarQuery,
     openSearch,
     toggleSearch,
   };

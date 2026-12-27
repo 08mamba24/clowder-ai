@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/meow-club/clowder-ai-air/internal/engine"
+	"github.com/meow-club/clowder-ai-air/internal/relay"
 	"github.com/meow-club/clowder-ai-air/internal/store"
 )
 
@@ -279,7 +280,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{
 		"messages":          wrapMessagesForHTTP(msgs),
-		"activeAgents":      s.engine.ActiveAgents(topicID),
+		"activeAgents":      s.engine.ActivePublicAgents(topicID),
 		"activeAgentStates": s.engine.ActiveAgentStates(topicID),
 		"queue":             queueSnap,
 	}
@@ -557,6 +558,10 @@ func (s *Server) handleSetTopicTitle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetTopicEndlessGoal(w http.ResponseWriter, r *http.Request) {
+	if relay.IsRemoteTunnel(r.Context()) {
+		writePermissionDenied(w, "remote tunnel is not allowed to change the RSI goal")
+		return
+	}
 	topicID := r.PathValue("id")
 	var body struct {
 		Goal        string `json:"goal"`
@@ -659,6 +664,25 @@ func (s *Server) handlePreviewRouting(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dec)
 }
 
+func (s *Server) handleRunning(w http.ResponseWriter, r *http.Request) {
+	if s.rejectNonHumanRequest(w, r, "local user required") {
+		return
+	}
+	if r.Method == http.MethodPost {
+		if err := decodeOptionalJSON(r, &struct{}{}); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.engine.StopRunning("", ""); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.engine.RunningTopics())
+}
+
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	topicID := r.PathValue("id")
 	var body struct {
@@ -670,7 +694,10 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.KeepQueue {
-		s.engine.CancelRunningKeepQueue(topicID, body.AgentID)
+		if err := s.engine.StopRunning(topicID, body.AgentID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
 	} else {
 		s.engine.Cancel(topicID, body.AgentID)
 	}

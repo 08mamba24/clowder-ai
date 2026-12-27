@@ -1,49 +1,48 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/meow-club/clowder-ai-air/internal/i18n"
 	"github.com/meow-club/clowder-ai-air/internal/library"
 )
 
+func consumeFlagOption(args []string, i int, name string) (string, int, bool) {
+	a := args[i]
+	if v, ok := strings.CutPrefix(a, "--"+name+"="); ok {
+		return v, i, true
+	}
+	if (a == "--"+name || a == "-"+name) && i+1 < len(args) {
+		return args[i+1], i + 1, true
+	}
+	return "", i, false
+}
+
 func runLibraryCLI(args []string, defaultDB string, in io.Reader, out io.Writer) error {
-	// Extract optional leading --data / --dir flags
+	// Extract optional --data / --dir flags
 	dataPath := defaultDB
 	libDir := ""
 	var rest []string
 	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if (a == "--data" || a == "-data") && i+1 < len(args) {
-			dataPath = args[i+1]
-			i++
+		if v, next, ok := consumeFlagOption(args, i, "data"); ok {
+			dataPath, i = v, next
 			continue
 		}
-		if strings.HasPrefix(a, "--data=") {
-			dataPath = strings.TrimPrefix(a, "--data=")
+		if v, next, ok := consumeFlagOption(args, i, "dir"); ok {
+			libDir, i = v, next
 			continue
 		}
-		if (a == "--dir" || a == "-dir") && i+1 < len(args) {
-			libDir = args[i+1]
-			i++
-			continue
-		}
-		if strings.HasPrefix(a, "--dir=") {
-			libDir = strings.TrimPrefix(a, "--dir=")
-			continue
-		}
-		rest = append(rest, a)
+		rest = append(rest, args[i])
 	}
 
-	if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
+	if len(rest) > 0 && (isHelpFlag(rest[0]) || rest[0] == "help") {
 		printLibraryHelp(out)
 		return nil
 	}
@@ -118,8 +117,9 @@ MCP 服务器 (mcp):
   clowder library mcp add <name> <url | command args...> [--agents a,b...|all] [--env K=V] [--header K=V] [--note "..."] [--local]
   clowder library mcp show <name>
   clowder library mcp agents <name> <a,b...|all|none>
-  clowder library mcp on|off <name>
-  clowder library mcp rm <name>
+  clowder library mcp on|off <name> [--cleanup-external] [--json]
+  clowder library mcp cleanup <name> [--json]
+  clowder library mcp rm <name> [--cleanup-external] [--json]
 
 技能库 (skill):
   clowder library skill                                    列出技能
@@ -157,8 +157,9 @@ MCP Servers:
   clowder library mcp add <name> <url | command args...> [--agents a,b...|all] [--env K=V] [--header K=V] [--note "..."] [--local]
   clowder library mcp show <name>
   clowder library mcp agents <name> <a,b...|all|none>
-  clowder library mcp on|off <name>
-  clowder library mcp rm <name>
+  clowder library mcp on|off <name> [--cleanup-external] [--json]
+  clowder library mcp cleanup <name> [--json]
+  clowder library mcp rm <name> [--cleanup-external] [--json]
 
 Skills:
   clowder library skill                                    List skills
@@ -190,35 +191,29 @@ func resourceScope(ids []string, all bool) string {
 	return formatAgentList(ids)
 }
 
+var targetKindCapability = map[string]func(library.TargetInfo) bool{
+	"instructions": func(t library.TargetInfo) bool { return t.CanInstructions },
+	"mcp":          func(t library.TargetInfo) bool { return t.CanMCP },
+	"skill":        func(t library.TargetInfo) bool { return t.CanSkills },
+}
+
 func resolveAgentArg(mgr *library.Manager, raw string, kind string) ([]string, error) {
 	raw = strings.TrimSpace(raw)
-	if strings.EqualFold(raw, "all") {
-		view, err := mgr.View()
-		if err != nil {
-			return nil, err
-		}
-		var out []string
-		for _, t := range view.Targets {
-			switch kind {
-			case "instructions":
-				if t.CanInstructions {
-					out = append(out, t.ID)
-				}
-			case "mcp":
-				if t.CanMCP {
-					out = append(out, t.ID)
-				}
-			case "skill":
-				if t.CanSkills {
-					out = append(out, t.ID)
-				}
-			default:
-				out = append(out, t.ID)
-			}
-		}
-		return out, nil
+	if !strings.EqualFold(raw, "all") {
+		return explicitAgentIDs(raw), nil
 	}
-	return explicitAgentIDs(raw), nil
+	view, err := mgr.View()
+	if err != nil {
+		return nil, err
+	}
+	capFn := targetKindCapability[kind]
+	var out []string
+	for _, t := range view.Targets {
+		if capFn == nil || capFn(t) {
+			out = append(out, t.ID)
+		}
+	}
+	return out, nil
 }
 
 func explicitAgentIDs(raw string) []string {
@@ -228,19 +223,33 @@ func explicitAgentIDs(raw string) []string {
 	parts := strings.Split(raw, ",")
 	var out []string
 	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
+		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
+func parseJSONFlag(name string, args []string, out io.Writer) (bool, error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(out)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return false, err
+	}
+	return *asJSON, nil
+}
+
+func finishSync(out io.Writer, res library.SyncResult, err error) error {
+	if err != nil {
+		return err
+	}
+	return printSyncResult(out, res, false)
+}
+
 func printSyncResult(out io.Writer, res library.SyncResult, asJSON bool) error {
 	if asJSON {
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(res)
+		return writeJSONOut(out, res)
 	}
 	fmt.Fprintf(out, "已同步（变更 %d 处，异常 %d 项）\n", res.Changed, len(res.Problems))
 	for _, p := range res.Problems {
@@ -258,20 +267,16 @@ func printSyncResult(out io.Writer, res library.SyncResult, asJSON bool) error {
 }
 
 func runLibraryStatus(mgr *library.Manager, args []string, out io.Writer) error {
-	fs := flag.NewFlagSet("library status", flag.ContinueOnError)
-	fs.SetOutput(out)
-	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	asJSON, err := parseJSONFlag("library status", args, out)
+	if err != nil {
 		return err
 	}
 	view, err := mgr.View()
 	if err != nil {
 		return err
 	}
-	if *asJSON {
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(view)
+	if asJSON {
+		return writeJSONOut(out, view)
 	}
 
 	fmt.Fprintf(out, "Clowder 资源库 (%s)\n", view.Dir)
@@ -338,38 +343,37 @@ func formatAgentList(a []string) string {
 }
 
 func runLibrarySync(mgr *library.Manager, args []string, out io.Writer) error {
-	fs := flag.NewFlagSet("library sync", flag.ContinueOnError)
-	fs.SetOutput(out)
-	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	asJSON, err := parseJSONFlag("library sync", args, out)
+	if err != nil {
 		return err
 	}
 	res, err := mgr.Sync()
 	if err != nil {
 		return err
 	}
-	return printSyncResult(out, res, *asJSON)
+	return printSyncResult(out, res, asJSON)
+}
+
+func writeJSONOut(out io.Writer, v any) error {
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 func runLibraryTargets(mgr *library.Manager, args []string, out io.Writer) error {
-	fs := flag.NewFlagSet("library targets", flag.ContinueOnError)
-	fs.SetOutput(out)
-	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	asJSON, err := parseJSONFlag("library targets", args, out)
+	if err != nil {
 		return err
 	}
 	view, err := mgr.View()
 	if err != nil {
 		return err
 	}
-	if *asJSON {
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(view.Targets)
+	if asJSON {
+		return writeJSONOut(out, view.Targets)
 	}
 	for _, t := range view.Targets {
-		fmt.Fprintf(out, "%-12s %-18s instr=%s | mcp=%s (%s) | skills=%s\n",
-			t.ID, t.Name, t.InstructionsPath, t.MCPPath, t.MCPFormat, t.SkillsDir)
+		fmt.Fprintf(out, "%-12s %-18s instr=%s | mcp=%s (%s) | skills=%s\n", t.ID, t.Name, t.InstructionsPath, t.MCPPath, t.MCPFormat, t.SkillsDir)
 	}
 	return nil
 }
@@ -389,9 +393,7 @@ func runLibraryImportMagpie(mgr *library.Manager, args []string, out io.Writer) 
 		return err
 	}
 	if *asJSON {
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(res)
+		return writeJSONOut(out, res)
 	}
 	mode := "已导入"
 	if res.DryRun {
@@ -434,10 +436,7 @@ func runLibraryInstructions(mgr *library.Manager, args []string, in io.Reader, o
 		}
 		on := rest[1] == "on" || rest[1] == "true" || rest[1] == "1"
 		res, err := mgr.UpdateInstructionSet(rest[0], library.UpdateInstrSetInput{On: &on})
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		return finishSync(out, res, err)
 	case "agents":
 		return runLibraryInstrAgents(mgr, rest, out)
 	case "restore":
@@ -450,17 +449,12 @@ func runLibraryInstructions(mgr *library.Manager, args []string, in io.Reader, o
 		}
 		fmt.Fprintf(out, "已恢复内置指令集: %s (%s)\n", restored.Name, restored.ID)
 		return printSyncResult(out, res, false)
-	case "router":
-		return runLibraryMCPRouter(mgr, rest, out)
 	case "rm", "delete":
 		if len(rest) < 1 {
 			return fmt.Errorf("usage: clowder library instructions rm <id>")
 		}
 		res, err := mgr.DeleteInstructionSet(rest[0])
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		return finishSync(out, res, err)
 	default:
 		return fmt.Errorf("unknown instructions subcommand %q", sub)
 	}
@@ -470,8 +464,7 @@ func runLibraryInstrSet(mgr *library.Manager, rest []string, in io.Reader, out i
 	fs := flag.NewFlagSet("library instructions set", flag.ContinueOnError)
 	setID := fs.String("set", library.DefaultSetID, "Instruction set ID")
 	name := fs.String("name", "", "Optional display name")
-	reordered := reorderFlagsFirst(rest, map[string]bool{"--set": true, "-set": true, "--name": true, "-name": true}, nil)
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagsFirst(rest, flagPairSet("set", "name"), nil)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
@@ -486,18 +479,14 @@ func runLibraryInstrSet(mgr *library.Manager, rest []string, in io.Reader, out i
 		upd.Name = name
 	}
 	res, err := mgr.UpdateInstructionSet(*setID, upd)
-	if err != nil {
-		return err
-	}
-	return printSyncResult(out, res, false)
+	return finishSync(out, res, err)
 }
 
 func runLibraryInstrAdd(mgr *library.Manager, rest []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("library instructions add", flag.ContinueOnError)
 	file := fs.String("file", "", "File path or - for stdin")
 	agentsFlag := fs.String("agents", "", "Comma-separated agents or all")
-	reordered := reorderFlagsFirst(rest, map[string]bool{"--file": true, "-file": true, "--agents": true, "-agents": true}, nil)
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagsFirst(rest, flagPairSet("file", "agents"), nil)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
@@ -530,8 +519,7 @@ func runLibraryInstrAdd(mgr *library.Manager, rest []string, in io.Reader, out i
 func runLibraryInstrAgents(mgr *library.Manager, rest []string, out io.Writer) error {
 	fs := flag.NewFlagSet("library instructions agents", flag.ContinueOnError)
 	setID := fs.String("set", "", "Optional specific instruction set ID")
-	reordered := reorderFlagsFirst(rest, map[string]bool{"--set": true, "-set": true}, nil)
-	if err := fs.Parse(reordered); err != nil {
+	if err := fs.Parse(reorderFlagsFirst(rest, flagPairSet("set"), nil)); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
@@ -542,22 +530,15 @@ func runLibraryInstrAgents(mgr *library.Manager, rest []string, out io.Writer) e
 		return err
 	}
 	if *setID != "" {
-		picked := true
-		if strings.EqualFold(fs.Arg(0), "all") {
-			picked = false
+		picked := !strings.EqualFold(fs.Arg(0), "all")
+		if !picked {
 			agents = nil
 		}
 		res, err := mgr.UpdateInstructionSet(*setID, library.UpdateInstrSetInput{Agents: &agents, Picked: &picked})
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		return finishSync(out, res, err)
 	}
 	res, err := mgr.SetInstructionAgents(agents)
-	if err != nil {
-		return err
-	}
-	return printSyncResult(out, res, false)
+	return finishSync(out, res, err)
 }
 
 type kvSliceFlag map[string]string
@@ -588,7 +569,7 @@ func runLibraryMCP(mgr *library.Manager, args []string, out io.Writer) error {
 		return nil
 	}
 	sub, rest := args[0], args[1:]
-	if libraryHelpRequested(sub, rest, out, "show", "agents", "on", "off", "rm", "delete") {
+	if libraryHelpRequested(sub, rest, out, "show", "agents", "on", "off", "rm", "delete", "cleanup") {
 		return nil
 	}
 	switch sub {
@@ -605,42 +586,85 @@ func runLibraryMCP(mgr *library.Manager, args []string, out io.Writer) error {
 		if !ok {
 			return fmt.Errorf("MCP server %q not found", rest[0])
 		}
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(s)
+		return writeJSONOut(out, s)
 	case "agents":
 		if len(rest) < 2 {
 			return fmt.Errorf("usage: clowder library mcp agents <name> <a,b...|all|none>")
 		}
 		agents, all := resourceSelection(rest[1])
 		res, err := mgr.SetMCPAgents(rest[0], agents, all)
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
-	case "on", "off":
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: clowder library mcp %s <name>", sub)
-		}
-		res, err := mgr.ToggleMCP(rest[0], sub == "on")
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		return finishSync(out, res, err)
+	case "on", "off", "cleanup", "rm", "delete":
+		return runLibraryMCPAction(mgr, sub, rest, out)
 	case "router":
 		return runLibraryMCPRouter(mgr, rest, out)
-	case "rm", "delete":
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: clowder library mcp rm <name>")
-		}
-		res, err := mgr.DeleteMCP(rest[0])
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
 	default:
 		return fmt.Errorf("unknown mcp subcommand %q", sub)
 	}
+}
+
+func runLibraryMCPAction(mgr *library.Manager, sub string, rest []string, out io.Writer) error {
+	fs := flag.NewFlagSet("library mcp "+sub, flag.ContinueOnError)
+	fs.SetOutput(out)
+	ext := fs.Bool("cleanup-external", false, "Backup and remove matching external configs")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(reorderFlagsFirst(rest, nil, flagPairSet("json", "cleanup-external"))); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: clowder library mcp %s <name> [--cleanup-external] [--json]", sub)
+	}
+	name := fs.Arg(0)
+	if sub == "cleanup" {
+		cr, err := mgr.CleanupLibraryMCP(name)
+		if err != nil {
+			return err
+		}
+		return printMCPCleanupResult(out, cr, *asJSON)
+	}
+	var res library.SyncResult
+	var err error
+	if sub == "on" || sub == "off" {
+		res, err = mgr.ToggleMCP(name, sub == "on", sub == "off" && *ext)
+	} else {
+		res, err = mgr.DeleteMCP(name, *ext)
+	}
+	if err != nil {
+		return err
+	}
+	if serr := printSyncResult(out, res, *asJSON); serr != nil {
+		return serr
+	}
+	if res.Cleanup == nil {
+		return nil
+	}
+	if !*asJSON {
+		return printMCPCleanupResult(out, *res.Cleanup, false)
+	}
+	if len(res.Cleanup.Failed) > 0 {
+		return fmt.Errorf("cleanup %q failed on %d agent(s)", name, len(res.Cleanup.Failed))
+	}
+	return nil
+}
+
+func printMCPCleanupResult(out io.Writer, r library.MCPCleanupResult, asJSON bool) error {
+	if asJSON {
+		if err := writeJSONOut(out, r); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(out, "已清理「%s」（移除 %d，失败 %d）\n", r.Name, len(r.Removed), len(r.Failed))
+		for _, p := range r.BackupPaths {
+			fmt.Fprintf(out, "  备份: %s\n", p)
+		}
+		for s, msg := range r.Failed {
+			fmt.Fprintf(out, "  失败 [%s]: %s\n", s, msg)
+		}
+	}
+	if len(r.Failed) > 0 {
+		return fmt.Errorf("cleanup %q failed on %d agent(s)", r.Name, len(r.Failed))
+	}
+	return nil
 }
 
 func runLibraryMCPAdd(mgr *library.Manager, rest []string, out io.Writer) error {
@@ -657,17 +681,11 @@ func runLibraryMCPAdd(mgr *library.Manager, rest []string, out io.Writer) error 
 	// Split at "--" so command flags aren't parsed as CLI flags
 	beforeDD := rest
 	var afterDD []string
-	for i, a := range rest {
-		if a == "--" {
-			beforeDD = rest[:i]
-			afterDD = rest[i+1:]
-			break
-		}
+	if idx := slices.Index(rest, "--"); idx >= 0 {
+		beforeDD = rest[:idx]
+		afterDD = rest[idx+1:]
 	}
-	reordered := reorderFlagsFirst(beforeDD, map[string]bool{
-		"--agents": true, "-agents": true, "--transport": true, "-transport": true,
-		"--note": true, "-note": true, "--env": true, "-env": true, "--header": true, "-header": true,
-	}, map[string]bool{"--local": true, "-local": true})
+	reordered := reorderFlagsFirst(beforeDD, flagPairSet("agents", "transport", "note", "env", "header"), flagPairSet("local"))
 	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
@@ -683,11 +701,7 @@ func runLibraryMCPAdd(mgr *library.Manager, rest []string, out io.Writer) error 
 	target := pos[1]
 	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
 		srv.URL = target
-		if *transport == "sse" {
-			srv.Transport = "sse"
-		} else {
-			srv.Transport = "http"
-		}
+		srv.Transport = "http"
 	} else {
 		srv.Transport = "stdio"
 		srv.Command = target
@@ -697,15 +711,13 @@ func runLibraryMCPAdd(mgr *library.Manager, rest []string, out io.Writer) error 
 		srv.Transport = *transport
 	}
 	res, err := mgr.UpsertMCP(srv)
-	if err != nil {
-		return err
-	}
-	return printSyncResult(out, res, false)
+	return finishSync(out, res, err)
 }
 
 func runLibraryMCPRouter(mgr *library.Manager, args []string, out io.Writer) error {
+	const usage = "usage: clowder library mcp router [status|on|off|server <name> <router|direct>|agent <id> <ondemand|passthrough|direct|default>|reset]"
 	if len(args) > 0 && (isHelpFlag(args[0]) || args[0] == "help") {
-		fmt.Fprintln(out, "usage: clowder library mcp router [status|on|off|server <name> <router|direct>|agent <id> <ondemand|passthrough|direct|default>|reset]")
+		fmt.Fprintln(out, usage)
 		return nil
 	}
 	if len(args) == 0 || args[0] == "status" {
@@ -713,147 +725,72 @@ func runLibraryMCPRouter(mgr *library.Manager, args []string, out io.Writer) err
 		if err != nil {
 			return err
 		}
-		state := "off"
-		if view.MCPRouter.Enabled {
-			state = "on"
-		}
+		state := map[bool]string{true: "on", false: "off"}[view.MCPRouter.Enabled]
 		fmt.Fprintf(out, "MCP Router: %s (entry: %s)\n", state, view.MCPRouter.EntryName)
 		for _, t := range view.Targets {
-			if !t.Installed || !t.CanMCP {
-				continue
+			if t.Installed && t.CanMCP {
+				fmt.Fprintf(out, "  agent %-12s mode=%s\n", t.ID, view.MCPRouter.Agents[t.ID])
 			}
-			fmt.Fprintf(out, "  agent %-12s mode=%s\n", t.ID, view.MCPRouter.Agents[t.ID])
 		}
 		return nil
 	}
+	var res library.SyncResult
+	var err error
 	switch args[0] {
 	case "on", "off":
-		res, err := mgr.SetMCPRouter(args[0] == "on")
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		res, err = mgr.SetMCPRouter(args[0] == "on")
 	case "server":
 		if len(args) < 3 {
 			return fmt.Errorf("usage: clowder library mcp router server <name> <router|direct>")
 		}
-		res, err := mgr.SetMCPRouterServerMode(args[1], args[2])
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		res, err = mgr.SetMCPRouterServerMode(args[1], args[2])
 	case "agent":
 		if len(args) < 3 {
 			return fmt.Errorf("usage: clowder library mcp router agent <agentId> <ondemand|passthrough|direct|default>")
 		}
-		res, err := mgr.SetMCPRouterAgentMode(args[1], args[2])
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		res, err = mgr.SetMCPRouterAgentMode(args[1], args[2])
 	case "reset":
-		res, err := mgr.ResetMCPRouterAgentModes()
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		res, err = mgr.ResetMCPRouterAgentModes()
 	default:
-		return fmt.Errorf("usage: clowder library mcp router [status|on|off|server <name> <router|direct>|agent <id> <ondemand|passthrough|direct|default>|reset]")
+		return fmt.Errorf("%s", usage)
 	}
+	return finishSync(out, res, err)
 }
 
-func runLibrarySkill(mgr *library.Manager, args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
-		view, err := mgr.View()
-		if err != nil {
-			return err
-		}
-		for _, sk := range view.Skills {
-			fmt.Fprintf(out, "%-24s agents=[%s]\n", sk.Name, resourceScope(sk.Agents, sk.AllAgents))
-		}
-		return nil
+func libraryHelpRequested(sub string, rest []string, out io.Writer, handParsed ...string) bool {
+	if isHelpFlag(sub) || sub == "help" {
+		printLibraryHelp(out)
+		return true
 	}
-	sub := args[0]
-	rest := args[1:]
-	if libraryHelpRequested(sub, rest, out, "agents", "how", "mode") {
-		return nil
+	if !hasHelpFlag(rest) {
+		return false
 	}
-	switch sub {
-	case "add", "install", "import":
-		fs := flag.NewFlagSet("library skill add", flag.ContinueOnError)
-		agentsFlag := fs.String("agents", "all", "Comma-separated agents, all, or none")
-		replaceFlag := fs.String("replace", "", "Comma-separated existing skill names to back up and replace")
-		reordered := reorderFlagsFirst(rest, map[string]bool{
-			"--agents": true, "-agents": true,
-			"--replace": true, "-replace": true,
-		}, nil)
-		if err := fs.Parse(reordered); err != nil {
-			return err
+	for _, name := range handParsed {
+		if sub == name {
+			printLibraryHelp(out)
+			return true
 		}
-		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: clowder library skill add <local-dir | owner/repo | git-url> [--agents a,b...|all] [--replace name1,name2]")
-		}
-		agents, all := resourceSelection(*agentsFlag)
-		var replaceNames []string
-		if strings.TrimSpace(*replaceFlag) != "" {
-			replaceNames = explicitAgentIDs(*replaceFlag)
-		}
-		imported, res, err := mgr.ImportSkillsWithReplace(context.Background(), fs.Arg(0), agents, all, replaceNames)
-		if err != nil {
-			var existsErr *library.SkillExistsError
-			if errors.As(err, &existsErr) {
-				joined := strings.Join(existsErr.Existing, ",")
-				return fmt.Errorf("库内已存在同名技能: %s（本批尚未导入）。如需先备份再覆盖并保留原分发范围，请加参数 --replace %s", joined, joined)
-			}
-			return err
-		}
-		var names []string
-		for _, sk := range imported {
-			names = append(names, sk.Name)
-		}
-		fmt.Fprintf(out, "已导入 %d 个技能: %s\n", len(imported), strings.Join(names, ", "))
-		return printSyncResult(out, res, false)
-	case "agents":
-		if len(rest) < 2 {
-			return fmt.Errorf("usage: clowder library skill agents <name> <a,b...|all|none>")
-		}
-		agents, all := resourceSelection(rest[1])
-		res, err := mgr.SetSkillAgents(rest[0], agents, all)
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
-	case "how", "mode":
-		if len(rest) < 1 {
-			return fmt.Errorf("usage: clowder library skill how <link|copy>")
-		}
-		res, err := mgr.SetSkillMode(rest[0])
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
-	case "router":
-		return runLibraryMCPRouter(mgr, rest, out)
-	case "resolve":
-		return runLibrarySkillResolve(mgr, rest, out)
-	case "rm", "delete":
-		fs := flag.NewFlagSet("library skill rm", flag.ContinueOnError)
-		noBackup := fs.Bool("no-backup", false, "Delete without backup")
-		reordered := reorderFlagsFirst(rest, nil, map[string]bool{"--no-backup": true, "-no-backup": true})
-		if err := fs.Parse(reordered); err != nil {
-			return err
-		}
-		if fs.NArg() < 1 {
-			return fmt.Errorf("usage: clowder library skill rm <name> [--no-backup]")
-		}
-		res, err := mgr.DeleteSkill(fs.Arg(0), *noBackup)
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
-	default:
-		return fmt.Errorf("unknown skill subcommand %q", sub)
 	}
+	return false
+}
+
+func runLibraryProjectTarget(
+	mgr *library.Manager,
+	kind string,
+	rest []string,
+	apply func(dir, name string, agents []string) (library.SyncResult, error),
+	usage string,
+	out io.Writer,
+) error {
+	if len(rest) < 3 {
+		return fmt.Errorf("usage: %s", usage)
+	}
+	agents, err := resolveAgentArg(mgr, rest[2], kind)
+	if err != nil {
+		return err
+	}
+	res, err := apply(rest[0], rest[1], agents)
+	return finishSync(out, res, err)
 }
 
 func runLibraryProject(mgr *library.Manager, args []string, in io.Reader, out io.Writer) error {
@@ -867,8 +804,7 @@ func runLibraryProject(mgr *library.Manager, args []string, in io.Reader, out io
 		}
 		return nil
 	}
-	sub := args[0]
-	rest := args[1:]
+	sub, rest := args[0], args[1:]
 	if libraryHelpRequested(sub, rest, out, "add", "rm", "remove", "delete", "skill", "mcp", "server") {
 		return nil
 	}
@@ -888,16 +824,12 @@ func runLibraryProject(mgr *library.Manager, args []string, in io.Reader, out io
 			return fmt.Errorf("usage: clowder library project rm <dir>")
 		}
 		res, err := mgr.RemoveProject(rest[0])
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		return finishSync(out, res, err)
 	case "instructions", "instr":
 		fs := flag.NewFlagSet("library project instructions", flag.ContinueOnError)
 		file := fs.String("file", "", "Read project instructions from file or -")
 		agentsFlag := fs.String("agents", "claude,codex", "Agents to write project instructions for")
-		reordered := reorderFlagsFirst(rest, map[string]bool{"--file": true, "-file": true, "--agents": true, "-agents": true}, nil)
-		if err := fs.Parse(reordered); err != nil {
+		if err := fs.Parse(reorderFlagsFirst(rest, flagPairSet("file", "agents"), nil)); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
@@ -919,36 +851,11 @@ func runLibraryProject(mgr *library.Manager, args []string, in io.Reader, out io
 			return err
 		}
 		res, err := mgr.SetProjectInstructions(dir, text, agents)
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		return finishSync(out, res, err)
 	case "skill":
-		if len(rest) < 3 {
-			return fmt.Errorf("usage: clowder library project skill <dir> <skill> <a,b...|all|none>")
-		}
-		agents, err := resolveAgentArg(mgr, rest[2], "skill")
-		if err != nil {
-			return err
-		}
-		res, err := mgr.SetProjectSkill(rest[0], rest[1], agents)
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		return runLibraryProjectTarget(mgr, "skill", rest, mgr.SetProjectSkill, "clowder library project skill <dir> <skill> <a,b...|all|none>", out)
 	case "mcp", "server":
-		if len(rest) < 3 {
-			return fmt.Errorf("usage: clowder library project mcp <dir> <server> <a,b...|all|none>")
-		}
-		agents, err := resolveAgentArg(mgr, rest[2], "mcp")
-		if err != nil {
-			return err
-		}
-		res, err := mgr.SetProjectMCP(rest[0], rest[1], agents)
-		if err != nil {
-			return err
-		}
-		return printSyncResult(out, res, false)
+		return runLibraryProjectTarget(mgr, "mcp", rest, mgr.SetProjectMCP, "clowder library project mcp <dir> <server> <a,b...|all|none>", out)
 	default:
 		return fmt.Errorf("unknown project subcommand %q", sub)
 	}

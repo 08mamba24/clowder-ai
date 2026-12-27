@@ -149,28 +149,32 @@ func TestUnreadAndParallelPingPreservation(t *testing.T) {
 func TestParallelSimultaneousFinishNeverLeavesWorking(t *testing.T) {
 	t.Parallel()
 	for i := 0; i < 20; i++ {
-		var topicID string
-		var startWG sync.WaitGroup
-		startWG.Add(2)
+		i := i
+		t.Run(fmt.Sprintf("iter_%02d", i), func(t *testing.T) {
+			t.Parallel()
+			var topicID string
+			var startWG sync.WaitGroup
+			startWG.Add(2)
 
-		eng, st := setupEngineWithSelf(t, func(eng *Engine, ctx context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
-			startWG.Done()
-			startWG.Wait()
-			if req.AgentID == "claude" {
-				_, _ = eng.PingHuman(context.Background(), PingHumanInput{
-					TopicID: topicID, FromAgentID: "claude", Reason: "同步确认",
-				})
+			eng, st := setupEngineWithSelf(t, func(eng *Engine, ctx context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+				startWG.Done()
+				startWG.Wait()
+				if req.AgentID == "claude" {
+					_, _ = eng.PingHuman(context.Background(), PingHumanInput{
+						TopicID: topicID, FromAgentID: "claude", Reason: "同步确认",
+					})
+				}
+				emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "done"})
+			})
+
+			tp := mustTopicTitle(t, st, "并发同时收工")
+			topicID = tp.ID
+			mustPostWait(t, eng, tp.ID, "@claude @codex 一起看")
+
+			if after := mustGetTopic(t, st, tp.ID); after.Status != store.TopicNeedsReply {
+				t.Fatalf("iter %d: expected needs_reply after simultaneous finish, got %q (%q)", i, after.Status, after.StatusNote)
 			}
-			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "done"})
 		})
-
-		tp := mustTopicTitle(t, st, "并发同时收工")
-		topicID = tp.ID
-		mustPostWait(t, eng, tp.ID, "@claude @codex 一起看")
-
-		if after := mustGetTopic(t, st, tp.ID); after.Status != store.TopicNeedsReply {
-			t.Fatalf("iter %d: expected needs_reply after simultaneous finish, got %q (%q)", i, after.Status, after.StatusNote)
-		}
 	}
 }
 
@@ -685,6 +689,15 @@ func TestSteerAndHistoryCarryAttachments(t *testing.T) {
 	mustPost(t, eng, tp.ID, "@claude 开始排查")
 	<-started
 
+	// A skip must leave the next live delivery for the human interjection below.
+	ctx := context.Background()
+	card, err := st.CreateApproval(ctx, store.Approval{TopicID: tp.ID, AgentID: "claude", Kind: store.ApprovalKindDecision, ActionType: "decision.choice", Title: "继续？"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := eng.ResolveApproval(ctx, ResolveApprovalInput{ApprovalID: card.ID, Decision: "skip", Reason: "draft"}); err != nil || got.Status != store.ApprovalSkipped || got.DecisionReason != "" {
+		t.Fatalf("skip: %+v, %v", got, err)
+	}
 	att := store.Attachment{
 		ID: "att-12345678", Name: "bug-screen.png", MimeType: "image/png",
 		Size: 1024, Path: "/tmp/bug-screen.png", IsImage: true,
@@ -787,7 +800,7 @@ func TestSteerDoesNotSkipConcurrentPeerReply(t *testing.T) {
 		t.Fatalf("expected claude turn 2 to include codex's concurrent reply (not skipped by steer), got:\n%s", gotPrompt)
 	}
 	if strings.Contains(gotPrompt, "顺便补充一个约束条件XYZ") {
-		t.Fatalf("expected already-steered user message NOT to be duplicated in history, got:\n%s", gotPrompt)
+		t.Fatalf("expected already-steered user message NOT to be duplicated in prompt, got:\n%s", gotPrompt)
 	}
 }
 
@@ -835,7 +848,7 @@ func TestConcurrentStreamingPresenceHintAndLateDelivery(t *testing.T) {
 	mu.Lock()
 	p1, p2 := codexTurn1Prompt, codexTurn2Prompt
 	mu.Unlock()
-	if !strings.Contains(p1, "[本话题并发状态]") || !strings.Contains(p1, "Claude 正在回复中") {
+	if !strings.Contains(p1, "[本话题并发状态]") || !strings.Contains(p1, "Claude（`claude`） 正在回复中") {
 		t.Fatalf("expected codex turn 1 to see streaming presence hint for Claude, got:\n%s", p1)
 	}
 	if !strings.Contains(p2, "Claude 的完整回答内容") {
@@ -1019,7 +1032,7 @@ func TestTurnPromptHistoryFormatting(t *testing.T) {
 
 	res := testBuildTurnPrompt(self, agentNames, msgs, map[string]bool{"m1": true}, true, trig, false, "", maxHistoryRunes, maxPerMsgRunes, i18n.LocaleZhCN, nil)
 	p := res.Prompt
-	if !strings.Contains(p, "[对话历史 - 自你上次发言后的 2 条消息]") {
+	if !strings.Contains(p, "[对话历史 - 本轮补充 2 条消息]") {
 		t.Fatalf("expected updated delta history header, got:\n%s", p)
 	}
 	wantM2Header := fmt.Sprintf("[#2 · %s · 用户]", msgs[1].CreatedAt.Local().Format("15:04"))
@@ -2029,15 +2042,12 @@ func TestWorkRefsOnlyMessageIncludedInPromptAndEndlessTrigger(t *testing.T) {
 		seenPrompts = append(seenPrompts, req.Prompt)
 		seenPromptMu.Unlock()
 		if stRef != nil && topicID != "" {
-			if cur, err := stRef.GetTopic(ctx, topicID); err == nil && cur.EndlessMode {
-				cur.EndlessMode = false
-				_, _ = stRef.UpdateTopic(ctx, cur)
-			}
+			_, _ = stRef.SetTopicEndlessMode(ctx, topicID, false)
 		}
 		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "ok"})
 	})
 	stRef = st
-	tp := mustTopic(t, st, store.Topic{Title: "WorkRefs Prompt & Endless", LeadAgentID: "claude"})
+	tp := mustTopic(t, st, store.Topic{Title: "WorkRefs Prompt & Endless", LeadAgentID: "claude", EndlessMode: true})
 	topicID = tp.ID
 	workMsg, err := st.CreateMessage(ctx, store.Message{
 		TopicID: tp.ID, Channel: store.ChannelPublic, SenderType: store.SenderSystem, SenderName: "砚砚", AgentID: "codex",
@@ -2068,10 +2078,6 @@ func TestWorkRefsOnlyMessageIncludedInPromptAndEndlessTrigger(t *testing.T) {
 		}
 	}
 
-	tp.EndlessMode = true
-	if _, err := st.UpdateTopic(ctx, tp); err != nil {
-		t.Fatal(err)
-	}
 	if started, err := eng.StartEndlessTopic(ctx, tp.ID); err != nil || !started {
 		t.Fatalf("expected StartEndlessTopic to schedule a round, got started=%v err=%v", started, err)
 	}

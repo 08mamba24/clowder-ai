@@ -1,4 +1,20 @@
 import type { Topic, Work } from "./api";
+import {
+  getBrandIconSrc,
+  getThemeDarkSnapshot,
+  resetBrowserAttentionBadgeForTest,
+  setBrowserFaviconTheme,
+  subscribeThemeDark,
+  updateBrowserAttentionBadge,
+} from "./brandIcon.ts";
+export {
+  getBrandIconSrc,
+  getThemeDarkSnapshot,
+  resetBrowserAttentionBadgeForTest,
+  setBrowserFaviconTheme,
+  subscribeThemeDark,
+  updateBrowserAttentionBadge,
+};
 import { isAuthErrorText } from "./authError.ts";
 import {
   clearDesktopNativeNotification,
@@ -65,7 +81,6 @@ export interface DetectTopicOptions {
 }
 
 export const NOTIFICATION_PREFS_KEY = "clowder-notifications-v1";
-const CLAIM_STORAGE_KEY = "clowder-notify-claims-v1";
 const SYNC_CHANNEL_NAME = "clowder-notify-sync-v1";
 
 export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
@@ -220,7 +235,7 @@ export async function sendPreviewDesktopNotification(opts: {
     const n = new Notification(opts.title, {
       body: opts.body,
       tag: opts.tag,
-      icon: "/favicon-32x32.png",
+      icon: getBrandIconSrc("favicon"),
       silent: true,
     });
     n.onclick = () => {
@@ -494,46 +509,11 @@ export function playAlertSound(kind: NotificationKind, volume: SoundVolume = "me
   }
 }
 
-interface ClaimRecord {
-  key: string;
-  tabId: string;
-  at: number;
-  suppressed?: boolean;
-}
-
-function readClaims(now: number): ClaimRecord[] {
-  try {
-    const raw = localStorage.getItem(CLAIM_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (x): x is ClaimRecord =>
-        Boolean(x) &&
-        typeof x.key === "string" &&
-        typeof x.tabId === "string" &&
-        typeof x.at === "number" &&
-        now - x.at < 30_000,
-    );
-  } catch {
-    return [];
-  }
-}
-
-function writeClaims(claims: ClaimRecord[]): void {
-  try {
-    localStorage.setItem(CLAIM_STORAGE_KEY, JSON.stringify(claims.slice(-40)));
-  } catch {
-    // ignore storage errors
-  }
-}
-
 /**
  * Coordinates multi-tab deduplication, per-topic coalescing, sound cooldowns,
  * and click-to-focus desktop notifications.
  */
 export class NotificationDispatcher {
-  private readonly tabId: string;
   private readonly recentKeys = new Map<string, number>();
   private readonly recentTopicAlerts = new Map<string, { kind: NotificationKind; at: number }>();
   private readonly lastSoundByGroup = new Map<"urgent" | "soft", number>();
@@ -544,10 +524,6 @@ export class NotificationDispatcher {
   private readonly unsubscribeDesktopClicks: () => void;
 
   constructor(onNavigate: (alert: DetectedAlert) => void) {
-    this.tabId =
-      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.onNavigate = onNavigate;
 
     if (typeof BroadcastChannel !== "undefined") {
@@ -627,7 +603,7 @@ export class NotificationDispatcher {
     if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
     try {
       const n = new Notification(alert.title, {
-        body: alert.body, tag: alert.tag, icon: "/favicon-32x32.png", silent: true,
+        body: alert.body, tag: alert.tag, icon: getBrandIconSrc("favicon"), silent: true,
       });
       this.activePopups.set(alert.tag, n);
       n.onclick = () => { window.focus(); this.onNavigate(alert); n.close(); };
@@ -650,36 +626,21 @@ export class NotificationDispatcher {
     if (delivery.suppressedByFocus) {
       this.suppressedKeys.add(alert.dedupeKey);
       this.channel?.postMessage({ type: "suppress", key: alert.dedupeKey });
-      const claims = readClaims(now).filter((c) => c.key !== alert.dedupeKey);
-      claims.push({ key: alert.dedupeKey, tabId: this.tabId, at: now, suppressed: true });
-      writeClaims(claims);
       return;
     }
     if (!delivery.shouldDesktop && !delivery.shouldSound) return;
-    if (readClaims(now).some((c) => c.key === alert.dedupeKey)) return;
+    if (this.suppressedKeys.has(alert.dedupeKey)) return;
 
-    const nextClaims = readClaims(now);
-    nextClaims.push({ key: alert.dedupeKey, tabId: this.tabId, at: now });
-    writeClaims(nextClaims);
-
-    window.setTimeout(() => {
-      if (this.suppressedKeys.has(alert.dedupeKey)) return;
-      const latest = readClaims(Date.now()).filter((c) => c.key === alert.dedupeKey);
-      if (latest.some((c) => c.suppressed)) return;
-      if (latest[0] && latest[0].tabId !== this.tabId) return;
-
-      const fireTime = Date.now();
-      if (alert.topicId) this.recentTopicAlerts.set(alert.topicId, { kind: alert.kind, at: fireTime });
-      if (delivery.shouldSound) {
-        const group: "urgent" | "soft" = alert.kind === "ping" || alert.kind === "error" ? "urgent" : "soft";
-        const cooldown = group === "urgent" ? 900 : 2200;
-        if (fireTime - (this.lastSoundByGroup.get(group) ?? 0) >= cooldown) {
-          this.lastSoundByGroup.set(group, fireTime);
-          playAlertSound(alert.kind, prefs.soundVolume);
-        }
+    if (alert.topicId) this.recentTopicAlerts.set(alert.topicId, { kind: alert.kind, at: now });
+    if (delivery.shouldSound) {
+      const group: "urgent" | "soft" = alert.kind === "ping" || alert.kind === "error" ? "urgent" : "soft";
+      const cooldown = group === "urgent" ? 900 : 2200;
+      if (now - (this.lastSoundByGroup.get(group) ?? 0) >= cooldown) {
+        this.lastSoundByGroup.set(group, now);
+        playAlertSound(alert.kind, prefs.soundVolume);
       }
-      if (delivery.shouldDesktop) this.showDesktopPopup(alert);
-    }, 45);
+    }
+    if (delivery.shouldDesktop) this.showDesktopPopup(alert);
   }
 
   private pruneOldKeys(now: number): void {
@@ -690,18 +651,6 @@ export class NotificationDispatcher {
       this.suppressedKeys.clear();
     }
   }
-}
-
-let baseFaviconHref: string | null = null;
-let cachedFaviconImage: HTMLImageElement | null = null;
-let lastBadgeKey = "";
-
-function findPrimaryFaviconLink(): HTMLLinkElement | null {
-  if (typeof document === "undefined") return null;
-  return (
-    document.querySelector<HTMLLinkElement>('link[rel="icon"][type="image/png"]') ??
-    document.querySelector<HTMLLinkElement>('link[rel="icon"]')
-  );
 }
 
 export function summarizeBrowserAttention(topics: Topic[]): {
@@ -718,78 +667,4 @@ export function summarizeBrowserAttention(topics: Topic[]): {
     }
   }
   return { urgentCount, hasError };
-}
-
-export function resetBrowserAttentionBadgeForTest(): void {
-  baseFaviconHref = null;
-  cachedFaviconImage = null;
-  lastBadgeKey = "";
-}
-
-/**
- * Overlays a restrained status dot on the browser favicon whenever there are
- * urgent topics awaiting reply or in error.
- *
- * Intentionally does NOT write `document.title`; window/tab title formatting
- * has a single source of truth in `useDesktopWindowAndBadges` via
- * `formatDocumentTitleWithBadge`.
- */
-export function updateBrowserAttentionBadge(
-  urgentCount: number,
-  hasError: boolean,
-): void {
-  if (typeof document === "undefined") return;
-
-  const badgeKey = urgentCount > 0 ? (hasError ? "error" : "needs_reply") : "clean";
-  if (badgeKey === lastBadgeKey) return;
-  lastBadgeKey = badgeKey;
-
-  const link = findPrimaryFaviconLink();
-  if (!link) return;
-  if (baseFaviconHref === null) {
-    baseFaviconHref = link.getAttribute("href") || "/favicon-32x32.png";
-  }
-  if (badgeKey === "clean") {
-    link.href = baseFaviconHref;
-    return;
-  }
-
-  const drawBadge = (img: HTMLImageElement) => {
-    try {
-      const size = 32;
-      const canvas = document.createElement("canvas");
-      canvas.width = size;
-      canvas.height = size;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      ctx.drawImage(img, 0, 0, size, size);
-      // Outer subtle white ring for crisp contrast on both light and dark browser tab bars.
-      ctx.beginPath();
-      ctx.arc(24.5, 7.5, 6.8, 0, Math.PI * 2);
-      ctx.fillStyle = "#ffffff";
-      ctx.fill();
-      // Inner status dot matching STATUS_META colors.
-      ctx.beginPath();
-      ctx.arc(24.5, 7.5, 5.2, 0, Math.PI * 2);
-      ctx.fillStyle = hasError ? "#d94343" : "#c47f17";
-      ctx.fill();
-      if (lastBadgeKey === badgeKey) {
-        link.href = canvas.toDataURL("image/png");
-      }
-    } catch {
-      // ignore canvas errors
-    }
-  };
-
-  if (cachedFaviconImage && cachedFaviconImage.complete && cachedFaviconImage.naturalWidth > 0) {
-    drawBadge(cachedFaviconImage);
-    return;
-  }
-  const img = new Image();
-  img.crossOrigin = "anonymous";
-  img.onload = () => {
-    cachedFaviconImage = img;
-    drawBadge(img);
-  };
-  img.src = baseFaviconHref;
 }

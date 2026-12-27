@@ -50,7 +50,7 @@ type serverLibraryState struct {
 
 type serverRemoteState struct {
 	relay           *relay.Manager
-	friends         *friends.Manager
+	friends         atomic.Pointer[friends.Manager]
 	groups          *friends.GroupManager
 	social          *friends.SocialManager
 	directGroupMu   sync.Mutex
@@ -86,6 +86,7 @@ type agentReadinessState struct {
 type serverHarnessState struct {
 	mu                      sync.Mutex
 	cache                   []runtime.DetectedHarness
+	hostLoggedOutDetail     map[string]string
 	generation              uint64
 	inFlight                chan struct{}
 	detectFn                func(context.Context) []runtime.DetectedHarness
@@ -377,7 +378,7 @@ func (s *Server) SetReservedPorts(ports ...int) {
 	}
 	s.remoteState.reservedPortsMu.Lock()
 	s.remoteState.reservedPorts = clean
-	fm := s.remoteState.friends
+	fm := s.friendsManager()
 	s.remoteState.reservedPortsMu.Unlock()
 	if fm != nil {
 		fm.SetReservedPorts(clean...)
@@ -397,6 +398,9 @@ func (s *Server) AttachDefaultServices(ctx context.Context, absData, ver string,
 	s.SetFeedbackDataPath(absData)
 	libMgr := library.NewManager(library.DefaultDirForDB(absData))
 	s.SetLibraryManager(libMgr)
+	if _, err := libMgr.SyncBuiltinSkills(); err != nil {
+		log.Printf("warn: sync builtin skills: %v", err)
+	}
 
 	compMgr := companion.NewManager(companion.DefaultDirForDB(absData), s.store, s.engine, s.runners)
 	compMgr.SetRuntimeInfo(ver, startedAt)
@@ -488,6 +492,9 @@ func (s *Server) SetColdRestartHandler(fn func(ctx context.Context, reason strin
 // and GET /api/v1/system/runtime reporting).
 func (s *Server) SetManagedByDesktop(managed bool) {
 	s.lifecycle.managedByDesktop.Store(managed)
+	if managed {
+		s.SetDesktopEmbedded(true)
+	}
 }
 
 // SetShutdownHandler registers the callback invoked by POST /api/v1/local/shutdown
@@ -531,8 +538,8 @@ func (s *Server) StartScheduler() {
 	if s.remoteState.relay != nil {
 		s.remoteState.relay.Start()
 	}
-	if s.remoteState.friends != nil {
-		s.remoteState.friends.Start()
+	if fm := s.friendsManager(); fm != nil {
+		fm.Start()
 	}
 	if s.remoteState.groups != nil {
 		s.remoteState.groups.Start()

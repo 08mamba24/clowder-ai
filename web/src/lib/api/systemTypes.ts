@@ -142,6 +142,26 @@ export interface CompanionConfig {
   greeting?: CompanionDraftGreeting | null;
 }
 
+export interface CompanionMemorySnapshot {
+  version: number;
+  savedAt: string;
+  reason?: string;
+  content: string;
+  sources?: string[];
+}
+
+export interface CompanionMemoryHistoryView {
+  id: string;
+  version: number;
+  pinned: boolean;
+  history: CompanionMemorySnapshot[];
+}
+
+export interface CompanionMemoryRestoreInput {
+  snapshotVersion: number;
+  expectedVersion: number;
+}
+
 export interface CompanionMemory {
   id: string;
   title: string;
@@ -150,6 +170,8 @@ export interface CompanionMemory {
   visibleAgents: string[];
   autoUpdate: boolean;
   syncCli: boolean;
+  pinned?: boolean;
+  version?: number;
   content: string;
   sources: string[];
   updatedAt?: string;
@@ -502,7 +524,7 @@ export interface PRHint {
 }
 export interface WorktreeCleanupResult extends BranchResult {
   pathExists?: boolean;
-  targetId: string;
+  path: string;
   removed: boolean;
   reason?: string;
   file?: string;
@@ -548,7 +570,6 @@ export interface StorageEntry {
   cleanKind: string;
   singleOnly?: boolean;
   detached?: boolean;
-  cleanTargetId: string;
   projectId: string;
   lifecycle: string;
   topicId: string;
@@ -563,7 +584,6 @@ export interface CleanupProgress {
   removed: number;
   skipped: number;
   stopping?: boolean;
-  currentTargetId?: string;
   currentPath?: string;
 }
 
@@ -577,7 +597,6 @@ export interface StorageScanProgress {
 
 export interface StorageSnapshot extends PRHint {
   cleanup?: CleanupProgress;
-  cleanupResults?: WorktreeCleanupResult[];
   worktreeCheckFailed?: boolean;
   status: "idle" | "scanning" | "done" | "canceled" | "error";
   current: string;

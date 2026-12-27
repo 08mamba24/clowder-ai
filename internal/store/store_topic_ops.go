@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"time"
 )
 
 // ConsumeTopicReturnHook atomically reads and clears the one-shot spawn return
@@ -48,17 +49,16 @@ func (s *Store) ConsumeTopicReturnHook(ctx context.Context, topicID string) (ret
 	return returnTopicID, returnAgentID, true, nil
 }
 
-// SetTopicEndlessGoalIfEmpty atomically populates endless_goal only when it is currently empty.
-// Used for agent first-round drafting so an agent can never overwrite an existing or human-edited goal.
-func (s *Store) SetTopicEndlessGoalIfEmpty(ctx context.Context, topicID, goal, source string) (Topic, bool, error) {
+// SetTopicEndlessGoalIfEmpty writes endless_goal with active-mode/lead CAS and optional agent-draft overwrite.
+func (s *Store) SetTopicEndlessGoalIfEmpty(ctx context.Context, topicID, goal, source, expectedLeadID string, allowOverwriteAgent bool) (Topic, bool, error) {
 	goal = strings.TrimSpace(goal)
 	source = strings.TrimSpace(source)
 	if goal == "" || source == "" {
 		return Topic{}, false, nil
 	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE topics SET endless_goal = ?, endless_goal_source = ?, updated_at = ? WHERE id = ? AND endless_goal = '' AND endless_goal_source = ''`,
-		goal, source, formatSortableTimestamp(s.nowUTC()), topicID,
+		`UPDATE topics SET endless_goal = ?, endless_goal_source = ?, updated_at = ? WHERE id = ? AND endless_mode = 1 AND archived_at = '' AND lead_agent_id = ? AND ((endless_goal = '' AND endless_goal_source = '') OR (? = 1 AND endless_goal_source = 'agent'))`,
+		goal, source, formatSortableTimestamp(s.nowUTC()), topicID, expectedLeadID, boolToInt(allowOverwriteAgent),
 	)
 	if err != nil {
 		return Topic{}, false, err
@@ -73,10 +73,10 @@ func (s *Store) SetTopicEndlessGoalIfEmpty(ctx context.Context, topicID, goal, s
 
 // IncrementTopicEndlessRound atomically increments endless_rounds for an active endless topic.
 // Returns (topic, true, nil) when endless_mode is still active, or (zero, false, nil) if disabled concurrently.
-func (s *Store) IncrementTopicEndlessRound(ctx context.Context, topicID string) (Topic, bool, error) {
+func (s *Store) IncrementTopicEndlessRound(ctx context.Context, topicID, expectedLeadID string) (Topic, bool, error) {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE topics SET endless_rounds = endless_rounds + 1, updated_at = ? WHERE id = ? AND endless_mode = 1 AND archived_at = ''`,
-		formatSortableTimestamp(s.nowUTC()), topicID,
+		`UPDATE topics SET endless_rounds = endless_rounds + 1, updated_at = ? WHERE id = ? AND endless_mode = 1 AND archived_at = '' AND lead_agent_id = ?`,
+		formatSortableTimestamp(s.nowUTC()), topicID, expectedLeadID,
 	)
 	if err != nil {
 		return Topic{}, false, err
@@ -87,6 +87,72 @@ func (s *Store) IncrementTopicEndlessRound(ctx context.Context, topicID string) 
 	}
 	tp, err := s.GetTopic(ctx, topicID)
 	return tp, err == nil, err
+}
+func (s *Store) SetTopicEndlessMode(ctx context.Context, topicID string, enabled bool) (Topic, error) {
+	now := formatSortableTimestamp(s.nowUTC())
+	query := `UPDATE topics SET endless_mode = 0, updated_at = ? WHERE id = ?`
+	if enabled {
+		query = `UPDATE topics SET endless_mode = 1, updated_at = ? WHERE id = ? AND lead_agent_id != '' AND archived_at = ''`
+	}
+	res, err := s.db.ExecContext(ctx, query, now, topicID)
+	if err != nil {
+		return Topic{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if !enabled {
+			return Topic{}, ErrNotFound
+		}
+		var lead, archived string
+		qErr := s.db.QueryRowContext(ctx, `SELECT lead_agent_id, archived_at FROM topics WHERE id = ?`, topicID).Scan(&lead, &archived)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return Topic{}, ErrNotFound
+		}
+		if qErr != nil {
+			return Topic{}, qErr
+		}
+		if strings.TrimSpace(archived) != "" {
+			return Topic{}, errors.New("话题已归档，无法开启 RSI 模式")
+		}
+		return Topic{}, errors.New("开启 RSI 模式必须先指定统筹成员")
+	}
+	return s.GetTopic(ctx, topicID)
+}
+func (s *Store) SetTopicEndlessGoalManual(ctx context.Context, topicID, goal string) (Topic, error) {
+	goal = strings.TrimSpace(goal)
+	source := ""
+	if goal != "" {
+		source = EndlessGoalSourceManual
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE topics SET endless_goal = ?, endless_goal_source = ?, updated_at = ? WHERE id = ?`,
+		goal, source, formatSortableTimestamp(s.nowUTC()), topicID,
+	); err != nil {
+		return Topic{}, err
+	}
+	return s.GetTopic(ctx, topicID)
+}
+func (s *Store) PauseEndlessTopicIfActive(ctx context.Context, topicID, expectedLeadID string, afterSeq int64, note string) (Topic, bool, error) {
+	now := formatSortableTimestamp(s.nowUTC())
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE topics SET endless_mode = 0, status = ?, status_note = ?, needs_reply_note = ?, updated_at = ? WHERE id = ? AND endless_mode = 1 AND lead_agent_id = ? AND archived_at = '' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.topic_id = topics.id AND m.seq > ? AND m.sender_type = 'user' AND m.agent_id = '' AND m.channel IN ('', 'public'))`,
+		string(TopicNeedsReply), note, note, now, topicID, expectedLeadID, afterSeq,
+	)
+	if err != nil {
+		return Topic{}, false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Topic{}, false, nil
+	}
+	tp, err := s.GetTopic(ctx, topicID)
+	return tp, err == nil, err
+}
+func (s *Store) CountPendingReturnSubtopics(ctx context.Context, parentTopicID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM topics c WHERE c.return_topic_id = ? AND c.return_agent_id != '' AND c.archived_at = '' AND (c.status = 'working' OR EXISTS(SELECT 1 FROM queue_entries q WHERE q.topic_id = c.id))`,
+		parentTopicID,
+	).Scan(&n)
+	return n, err
 }
 
 // UpdateTopicStatus atomically updates only status, status_note, needs_reply_note and updated_at
@@ -461,6 +527,7 @@ func resolveArchivedAtRaw(t, existing Topic) string {
 type topicAttentionTarget struct {
 	messageID string
 	agentID   string
+	at        *time.Time
 }
 
 func needsAttentionTarget(t Topic) bool {
@@ -479,6 +546,7 @@ func (s *Store) hydrateTopicAttentionTargets(ctx context.Context, topics []Topic
 		if target, ok := attentionByTopic[topics[i].ID]; ok {
 			topics[i].AttentionMessageID = target.messageID
 			topics[i].AttentionAgentID = target.agentID
+			topics[i].AttentionAt = target.at
 		}
 	}
 	return nil
@@ -495,6 +563,7 @@ func (s *Store) hydrateTopicAttentionTarget(ctx context.Context, t *Topic) error
 	if target, ok := attentionByTopic[t.ID]; ok {
 		t.AttentionMessageID = target.messageID
 		t.AttentionAgentID = target.agentID
+		t.AttentionAt = target.at
 	}
 	return nil
 }
@@ -521,30 +590,36 @@ func (s *Store) listTopicAttentionTargetsByIDs(ctx context.Context, topics []Top
 		}
 		// perf:allow chunked IN-clause batch query (max topicBatchQueryChunkSize IDs per query)
 		rows, err := s.db.QueryContext(ctx, `
-			SELECT topic_id, id, agent_id, sender_type, status, ping_reason, routing_note
+			SELECT topic_id, id, channel, agent_id, sender_type, status, ping_reason, routing_note, updated_at, created_at
 			FROM messages
 			WHERE topic_id IN (`+placeholders(len(chunk))+`)
-			  AND +channel != 'dm'
-			  AND (ping_reason != '' OR status IN ('error', 'interrupted') OR (sender_type = 'event' AND routing_note != ''))
+			  AND (
+				(+channel != 'dm' AND (ping_reason != '' OR status IN ('error', 'interrupted') OR (sender_type = 'event' AND routing_note != '')))
+				OR (+channel = 'dm' AND status IN ('error', 'interrupted'))
+			  )
 			ORDER BY topic_id ASC, seq DESC`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var topicID, msgID, agentID, senderRaw, statusRaw, pingReason, routingNote string
-			if err := rows.Scan(&topicID, &msgID, &agentID, &senderRaw, &statusRaw, &pingReason, &routingNote); err != nil {
+			var topicID, msgID, channelRaw, agentID, senderRaw, statusRaw, pingReason, routingNote, updatedAtRaw, createdAtRaw string
+			if err := rows.Scan(&topicID, &msgID, &channelRaw, &agentID, &senderRaw, &statusRaw, &pingReason, &routingNote, &updatedAtRaw, &createdAtRaw); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
 			if _, resolved := out[topicID]; resolved {
 				continue
 			}
+			isDM := MessageChannel(channelRaw) == ChannelDM
 			wantError := statusByTopic[topicID] == TopicError
 			if wantError {
 				if MessageStatus(statusRaw) != StatusError && MessageStatus(statusRaw) != StatusInterrupted {
 					continue
 				}
 			} else {
+				if isDM {
+					continue
+				}
 				isSignal := strings.TrimSpace(pingReason) != "" ||
 					MessageStatus(statusRaw) == StatusInterrupted ||
 					(SenderType(senderRaw) == SenderEvent && strings.TrimSpace(routingNote) != "")
@@ -552,9 +627,23 @@ func (s *Store) listTopicAttentionTargetsByIDs(ctx context.Context, topics []Top
 					continue
 				}
 			}
+			// Keep DM error summaries privacy-safe (ADR 006): never expose DM message IDs.
+			targetMsgID := msgID
+			if isDM {
+				targetMsgID = ""
+			}
+			tsRaw := strings.TrimSpace(updatedAtRaw)
+			if tsRaw == "" {
+				tsRaw = strings.TrimSpace(createdAtRaw)
+			}
+			var atPtr *time.Time
+			if parsed := parseStoreTime(tsRaw); !parsed.IsZero() {
+				atPtr = &parsed
+			}
 			out[topicID] = topicAttentionTarget{
-				messageID: msgID,
+				messageID: targetMsgID,
 				agentID:   strings.TrimSpace(agentID),
+				at:        atPtr,
 			}
 		}
 		if err := rows.Err(); err != nil {

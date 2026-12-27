@@ -32,6 +32,7 @@ import {
 } from "../lib/cliUpdate";
 import { useI18n, type StaticMessageKey } from "../lib/i18n";
 import type { ReplyFoldMode } from "../lib/messageFold";
+import type { FeedbackDraft } from "../lib/feedback";
 import type { NewTopicButtonPosition } from "../lib/newTopicPrefs";
 import type { NotificationPrefs } from "../lib/notifications";
 import { getStyleCopy, useUIStyle } from "../lib/uiStyle";
@@ -47,7 +48,7 @@ import { IngressSettingsTab } from "./IngressSettingsTab";
 import { PluginsSettingsTab } from "./PluginsSettingsTab";
 import { SettingsHeader } from "../ui/SettingsHeader";
 import { StorageSettingsTab } from "./StorageSettingsTab";
-import { MembersPane } from "./settings/MembersPane";
+import { MembersPane, type MembersLeaveGuardHandle } from "./settings/MembersPane";
 import { useMembersDraft } from "./settings/useMembersDraft";
 import "./SettingsModal.css";
 
@@ -77,8 +78,11 @@ interface SettingsModalProps {
   initialFocusAdapter?: string;
   initialPluginId?: string;
   initialMemberId?: string;
+  initialMemberDetailTab?: "config" | "profile";
   initialFocusMemberAdd?: boolean;
   initialOpenRoleTemplates?: boolean;
+  initialFeedbackDraft?: FeedbackDraft | null;
+  onConsumeInitialFeedbackDraft?: () => void;
   harnessesRefreshTick?: number;
   onChangeTheme: (pref: ThemePref) => void;
   onChangeUIStyle: (style: UIStyle) => Promise<void> | void;
@@ -368,6 +372,7 @@ interface SettingsTabContentProps {
   switchingStyle: boolean;
   uiStyleError: UIStyleErrorState | null;
   memberAddRef: React.RefObject<HTMLButtonElement | null>;
+  membersLeaveGuardRef: React.RefObject<MembersLeaveGuardHandle | null>;
   onAgentsChangedRef: React.RefObject<SettingsModalProps["onAgentsChanged"]>;
   loadHarnesses: (refresh?: boolean) => Promise<boolean>;
   handleCloseModal: () => void;
@@ -400,6 +405,7 @@ function SettingsFramedTabContent(c: SettingsTabContentProps) {
           resolvedLocale={props.resolvedLocale}
           initialMemberId={props.initialMemberId}
           initialOpenRoleTemplates={props.initialOpenRoleTemplates}
+          leaveGuardRef={c.membersLeaveGuardRef}
           scanning={scanning}
           memberAddRef={c.memberAddRef}
           emptyMembersLabel={styleCopy.emptyMembersLabel}
@@ -417,6 +423,8 @@ function SettingsFramedTabContent(c: SettingsTabContentProps) {
         <Suspense fallback={null}>
           <FeedbackView
             agents={props.agents}
+            initialDraft={props.initialFeedbackDraft}
+            onConsumeInitialDraft={props.onConsumeInitialFeedbackDraft}
             onOpenTopic={props.onFeedbackOpenTopic}
             onOpenMemberSettings={() => c.handleSelectTab("members")}
             onCreateAnalysisTopic={props.onFeedbackCreateAnalysisTopic}
@@ -517,14 +525,17 @@ function useSettingsModalNavigation({
   initialFocusAdapter,
   remoteDevicesDisabled,
   members,
+  membersLeaveGuardRef,
   onClose,
 }: {
   initialTab: SettingsTab;
   initialFocusAdapter?: string;
   remoteDevicesDisabled: boolean;
   members: ReturnType<typeof useMembersDraft>;
+  membersLeaveGuardRef: React.RefObject<MembersLeaveGuardHandle | null>;
   onClose: () => void;
 }) {
+  const { L } = useI18n();
   const [tab, setTab] = useState<SettingsTab>(
     remoteDevicesDisabled && initialTab === "devices" ? "general" : initialTab,
   );
@@ -551,26 +562,40 @@ function useSettingsModalNavigation({
   }, [initialTab, initialFocusAdapter]);
 
   const handleCloseModal = useCallback(() => {
-    flushPendingMemberSave();
-    onClose();
-  }, [flushPendingMemberSave, onClose]);
+    const closeNow = () => {
+      flushPendingMemberSave();
+      onClose();
+    };
+    if (tab === "members" && membersLeaveGuardRef.current) {
+      membersLeaveGuardRef.current.requestLeave(L("关闭设置", "closing settings"), closeNow);
+      return;
+    }
+    closeNow();
+  }, [flushPendingMemberSave, L, membersLeaveGuardRef, onClose, tab]);
 
   const handleSelectTab = useCallback(
     (nextTab: SettingsTab, focusAdapter?: string) => {
       if (remoteDevicesDisabled && nextTab === "devices") return;
-      if (nextTab === "cli") {
-        setCliFocusAdapter(focusAdapter);
-      } else if (focusAdapter !== undefined) {
-        setAccountsFocusAdapter(focusAdapter);
-      } else if (nextTab === "accounts") {
-        setAccountsFocusAdapter("");
+      const applyTab = () => {
+        if (nextTab === "cli") {
+          setCliFocusAdapter(focusAdapter);
+        } else if (focusAdapter !== undefined) {
+          setAccountsFocusAdapter(focusAdapter);
+        } else if (nextTab === "accounts") {
+          setAccountsFocusAdapter("");
+        }
+        if (nextTab === tab) return;
+        flushPendingMemberSave();
+        setOpenPop("none");
+        setTab(nextTab);
+      };
+      if (nextTab !== tab && tab === "members" && membersLeaveGuardRef.current) {
+        membersLeaveGuardRef.current.requestLeave(L("切换设置页", "switching settings tab"), applyTab);
+        return;
       }
-      if (nextTab === tab) return;
-      flushPendingMemberSave();
-      setOpenPop("none");
-      setTab(nextTab);
+      applyTab();
     },
-    [flushPendingMemberSave, remoteDevicesDisabled, setOpenPop, tab],
+    [flushPendingMemberSave, L, membersLeaveGuardRef, remoteDevicesDisabled, setOpenPop, tab],
   );
 
   useEffect(() => {
@@ -601,7 +626,7 @@ function useSettingsModalController(props: SettingsModalProps) {
   const {
     agents, uiStyle, localePref, resolvedLocale, initialTab = "general",
     initialFocusAdapter,
-    initialMemberId, initialFocusMemberAdd = false, harnessesRefreshTick = 0,
+    initialMemberId, initialMemberDetailTab, initialFocusMemberAdd = false, harnessesRefreshTick = 0,
     onChangeUIStyle, onChangeLocale, onAgentsChanged, onHarnessesLoaded, onClose,
   } = props;
   const { presets } = useUIStyle();
@@ -610,6 +635,7 @@ function useSettingsModalController(props: SettingsModalProps) {
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const memberAddRef = useRef<HTMLButtonElement>(null);
+  const membersLeaveGuardRef = useRef<MembersLeaveGuardHandle | null>(null);
   const onAgentsChangedRef = useRef(onAgentsChanged);
   onAgentsChangedRef.current = onAgentsChanged;
 
@@ -633,7 +659,7 @@ function useSettingsModalController(props: SettingsModalProps) {
   }, [initialTab, initialFocusMemberAdd]);
 
   const members = useMembersDraft({
-    agents, harnesses, presets, uiStyle, initialMemberId, onAgentsChanged, loadHarnesses, L,
+    agents, harnesses, presets, uiStyle, initialMemberId, initialMemberDetailTab, onAgentsChanged, loadHarnesses, L,
   });
 
   const styleSwitch = useSettingsStyleSwitch({
@@ -645,11 +671,12 @@ function useSettingsModalController(props: SettingsModalProps) {
     initialFocusAdapter,
     remoteDevicesDisabled,
     members,
+    membersLeaveGuardRef,
     onClose,
   });
 
   return {
-    dialogRef, presets, styleCopy, memberAddRef, onAgentsChangedRef, cliUpdatableCount,
+    dialogRef, presets, styleCopy, memberAddRef, membersLeaveGuardRef, onAgentsChangedRef, cliUpdatableCount,
     harnesses, accountsSnap, scanning, remoteDevicesDisabled, loadHarnesses, members, styleSwitch, nav,
   };
 }
@@ -706,6 +733,7 @@ export function SettingsModal(props: SettingsModalProps) {
             switchingStyle={c.styleSwitch.switchingStyle}
             uiStyleError={c.styleSwitch.uiStyleError}
             memberAddRef={c.memberAddRef}
+            membersLeaveGuardRef={c.membersLeaveGuardRef}
             onAgentsChangedRef={c.onAgentsChangedRef}
             loadHarnesses={c.loadHarnesses}
             handleCloseModal={c.nav.handleCloseModal}

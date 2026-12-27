@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/meow-club/clowder-ai-air/internal/engine"
+	"github.com/meow-club/clowder-ai-air/internal/relay"
 	"github.com/meow-club/clowder-ai-air/internal/store"
 )
 
@@ -19,6 +20,8 @@ func (s *Server) registerBuiltinApprovalHandlers() {
 	}
 	s.engine.RegisterApprovalHandler(providerImport{s})
 	s.engine.RegisterApprovalHandler(friendSendHandler{s})
+	s.engine.RegisterApprovalHandler(groupWakeHandler{s})
+	s.engine.RegisterApprovalHandler(groupSendHandler{s})
 	s.engine.RegisterApprovalHandler(&agentDeleteApprovalHandler{server: s})
 	s.engine.RegisterApprovalHandler(&scheduleCreateApprovalHandler{server: s})
 	s.engine.RegisterApprovalHandler(&scheduleUpdateApprovalHandler{server: s})
@@ -29,6 +32,8 @@ func (s *Server) registerBuiltinApprovalHandlers() {
 	s.engine.RegisterApprovalHandler(socialToggleLikeHandler{s})
 	s.engine.RegisterApprovalHandler(socialKnockHandler{s})
 	s.engine.RegisterApprovalHandler(&evolutionApplyHandler{server: s})
+	s.engine.SetApprovalCreatePolicy(s.decideEvolutionApprovalCreate)
+	s.engine.RegisterApprovalHandler(&feedbackDraftApprovalHandler{})
 }
 
 // --- HTTP Handlers ---
@@ -50,13 +55,12 @@ type createApprovalRequest struct {
 }
 
 type resolveApprovalRequest struct {
-	Decision        string `json:"decision"` // "approve" | "reject" | "choose"
-	Option          string `json:"option"`
-	Reason          string `json:"reason"`
-	DecidedBy       string `json:"decidedBy"`
-	ExpectedVersion *int64 `json:"expectedVersion,omitempty"`
-	ExpectedDigest  string `json:"expectedDigest,omitempty"`
-	BackupCurrent   bool   `json:"backupCurrent,omitempty"`
+	Attention       *store.ApprovalAttention `json:"attention,omitempty"`
+	Decision        string                   `json:"decision"` // "approve" | "reject" | "choose" | "steer" | "skip"
+	Option          string                   `json:"option"`
+	Reason          string                   `json:"reason"`
+	DecidedBy       string                   `json:"decidedBy"`
+	ExpectedVersion *int64                   `json:"expectedVersion,omitempty"`
 }
 
 type cancelApprovalRequest struct {
@@ -121,6 +125,10 @@ func (s *Server) handleCreateApproval(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if strings.TrimSpace(body.ActionType) == groupWakeAction {
+		writeErr(w, http.StatusForbidden, errors.New("群内 @ 唤醒审批卡由服务端接收管线自动生成，不允许外部提交"))
+		return
+	}
 	created, err := s.engine.CreateApproval(r.Context(), engine.CreateApprovalInput{
 		TopicID:         body.TopicID,
 		SourceMessageID: body.SourceMessageID,
@@ -137,9 +145,22 @@ func (s *Server) handleCreateApproval(w http.ResponseWriter, r *http.Request) {
 		WakePolicy:      body.WakePolicy,
 	})
 	if err != nil {
+		var reject *engine.ApprovalCreateError
+		if errors.As(err, &reject) {
+			writeErrWithFields(w, reject.Status, errors.New(reject.Message), map[string]any{"code": reject.Code})
+			return
+		}
 		var pre *engine.ApprovalPreflightError
 		if errors.As(err, &pre) {
 			writeApprovalPreflightError(w, pre, false)
+			return
+		}
+		if errors.Is(err, store.ErrApprovalPendingDuplicate) {
+			writeErr(w, http.StatusConflict, errors.New("当前话题已有一张待处理的问题反馈确认卡"))
+			return
+		}
+		if errors.Is(err, store.ErrApprovalTopicRejected) {
+			writeErr(w, http.StatusConflict, errors.New("当前话题已跳过问题反馈，不再重复弹出"))
 			return
 		}
 		writeErrOrNotFound(w, http.StatusBadRequest, err)
@@ -155,18 +176,17 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if s.guardEvolutionResolve(w, r, id) {
+	if s.guardApprovalResolve(w, r, id, body.Decision) {
 		return
 	}
 	settled, err := s.engine.ResolveApproval(r.Context(), engine.ResolveApprovalInput{
+		Attention:       body.Attention,
 		ApprovalID:      id,
 		Decision:        body.Decision,
 		Option:          body.Option,
 		Reason:          body.Reason,
 		DecidedBy:       body.DecidedBy,
 		ExpectedVersion: body.ExpectedVersion,
-		ExpectedDigest:  body.ExpectedDigest,
-		BackupCurrent:   body.BackupCurrent,
 	})
 	if err != nil {
 		var pre *engine.ApprovalPreflightError
@@ -191,6 +211,45 @@ func (s *Server) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, engine.SanitizeApprovalForPublic(settled))
+}
+
+func (s *Server) guardApprovalResolve(w http.ResponseWriter, r *http.Request, id, decision string) bool {
+	approval, err := s.store.GetApproval(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, errors.New("审批单不存在"))
+			return true
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return true
+	}
+	switch approval.ActionType {
+	case engine.ActionEvolutionApply:
+		if s.rejectAgentOrCLIRequest(w, r, "进化提案仅限人类界面审批，Agent/CLI 不能自行操作") {
+			return true
+		}
+		if payload, pErr := parseEvolutionPayload(approval.PayloadJSON); pErr == nil &&
+			payload.Delete && relay.IsRemoteTunnel(r.Context()) &&
+			!strings.EqualFold(strings.TrimSpace(decision), "reject") {
+			writeErr(w, http.StatusForbidden, errors.New("永久删除活记忆仅限本机桌面端批准，手机远程端可查看详情或拒绝"))
+			return true
+		}
+		return false
+	case store.ActionFeedbackDraft:
+		if !isLoopbackRequest(r) {
+			writeErr(w, http.StatusForbidden, errors.New("feedback endpoint is only available on localhost"))
+			return true
+		}
+		return s.rejectNonHumanRequest(w, r, "问题反馈确认仅限本机人类操作，Agent/CLI 不能自行批准")
+	case friendSendAction, groupWakeAction, groupSendAction:
+		if isAgentOrCLIRequest(r) {
+			writeErr(w, http.StatusForbidden, errors.New("外发与群唤醒审批仅限本人确认，Agent/CLI 不能自行结算"))
+			return true
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func sanitizeApprovalsForRead(list []store.Approval) {

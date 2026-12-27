@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/meow-club/clowder-ai-air/internal/procutil"
+	"github.com/meow-club/clowder-ai-air/internal/sqliteutil"
 	_ "modernc.org/sqlite"
 )
 
@@ -20,7 +21,6 @@ var (
 	ErrNotFound           = errors.New("not found")
 	ErrInvalidProjectPath = errors.New("invalid project path")
 	ErrInvalidTopicStatus = errors.New("invalid topic status")
-	memDBSeq              atomic.Uint64
 )
 
 // Store is the single owner of SQLite persistence.
@@ -31,7 +31,10 @@ type Store struct {
 	nowFn                func() time.Time
 	lastNowUnixNano      atomic.Int64
 	hasStreamRevCol      bool
-	hasWorkRefCol        atomic.Bool
+	hasTitleHistoryCol   atomic.Bool
+	hasTopicArchivedCol  atomic.Bool
+	hasProjectPathKeyCol atomic.Bool
+	hasAttachmentsCol    atomic.Bool
 	lastQuotaPruneUnix   atomic.Int64
 	lastReceiptPruneUnix atomic.Int64
 	publicSeqMu          sync.Mutex
@@ -72,6 +75,13 @@ func (s *Store) nowUTC() time.Time {
 	}
 }
 
+// setNowFn installs a deterministic clock for tests and clears any monotonic
+// watermark seeded by Open/migrate so past synthetic dates are not clamped to wall time.
+func (s *Store) setNowFn(fn func() time.Time) {
+	s.nowFn = fn
+	s.lastNowUnixNano.Store(0)
+}
+
 func (s *Store) projectPathKey(p string) string {
 	if s != nil && s.pathKeyFn != nil {
 		return s.pathKeyFn(p)
@@ -92,20 +102,16 @@ type scanner interface {
 }
 
 func Open(dbPath string) (*Store, error) {
-	if dbPath != ":memory:" {
+	var db *sql.DB
+	var err error
+	if dbPath == ":memory:" {
+		db, err = sqliteutil.OpenMemory()
+	} else {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			return nil, fmt.Errorf("mkdir db dir: %w", err)
 		}
+		db, err = sqliteutil.OpenWAL("file:"+dbPath, "_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)")
 	}
-
-	dsn := dbPath
-	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", dbPath)
-	} else {
-		dsn = fmt.Sprintf("file:clowder_mem_%d?mode=memory&cache=shared&_pragma=foreign_keys(ON)", memDBSeq.Add(1))
-	}
-
-	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -117,9 +123,19 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	s.hasStreamRevCol = true
-	s.hasWorkRefCol.Store(s.hasMessageColumn(context.Background(), "work_ref_json"))
+	s.initSchemaCapabilities()
 	return s, nil
+}
+
+// initSchemaCapabilities caches one-time PRAGMA column probes at Open/OpenReadOnly
+// so search and list hot paths never re-query table structure per request.
+func (s *Store) initSchemaCapabilities() {
+	ctx := context.Background()
+	s.hasStreamRevCol = s.hasMessageColumn(ctx, "stream_rev")
+	s.hasTitleHistoryCol.Store(s.hasTableColumn(ctx, "topics", "title_history"))
+	s.hasTopicArchivedCol.Store(s.hasTableColumn(ctx, "topics", "archived_at"))
+	s.hasProjectPathKeyCol.Store(s.hasTableColumn(ctx, "projects", "path_key"))
+	s.hasAttachmentsCol.Store(s.hasTableColumn(ctx, "messages", "attachments_json"))
 }
 
 // Path returns the underlying database path passed to Open.

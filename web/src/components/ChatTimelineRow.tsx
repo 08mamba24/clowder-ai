@@ -2,12 +2,15 @@ import { Check, Copy, GitBranch, Info } from "lucide-react";
 import { FriendGlassBoxRow } from "./FriendTimelineRows";
 import { memo, useLayoutEffect, useRef, useState } from "react";
 import {
+  isAutoAuthorizedGroupReply,
   type ActiveAgentState,
   type Approval,
   type Message,
   type Topic,
   type WorkCardRef,
 } from "../lib/api";
+import { extractFriendDeviceId } from "../lib/friendDm";
+import { AutoAllowWarningBadge } from "../ui/OutboundSafetyUI";
 import { resolveAgentLastEventMs } from "../lib/agentSilence";
 import { isAuthErrorText } from "../lib/authError";
 import { useI18n } from "../lib/i18n";
@@ -15,7 +18,8 @@ import { isSettled } from "../lib/messageFold";
 import {
   classifyTimelineMessage,
   formatGroupCatByline,
-  type NormalizedGroupMessage,
+  speakerContent,
+  type TimelineSpeaker,
   type TimelineItem,
 } from "../lib/messagePresentation";
 import { buildMessageTimeline } from "../lib/messageTimeline";
@@ -391,6 +395,22 @@ function AgentMessageRow({
           isWaitingFirstToken={view.isWaitingFirstToken}
           hasLiveTrailingSteps={view.hasLiveTrailingSteps}
           silentHint={silentHint}
+          autoAllowBadge={
+            isAutoAuthorizedGroupReply(m) ? (
+              <AutoAllowWarningBadge
+                kind="group"
+                alreadyTightened={env.activeGroup?.wakePolicy === "confirm"}
+                onTighten={
+                  env.activeGroup && env.canTightenGroupWakePolicy
+                    ? () => actions.onTightenGroupWakePolicy(env.activeGroup!.id)
+                    : undefined
+                }
+                onOpenSettings={
+                  env.canOpenGroupSafetySettings ? actions.onOpenGroupSafetySettings : undefined
+                }
+              />
+            ) : undefined
+          }
         />
         <AgentMessageReplyAndNotes
           m={m}
@@ -470,26 +490,28 @@ function GroupSpeakerRow({
   props: TimelineMessageRowProps;
   env: TimelineEnv;
   actions: TimelineActions;
-  group: NormalizedGroupMessage;
+  group: TimelineSpeaker;
 }) {
   const { resolvedLocale } = useI18n();
   const m = props.message;
   const atts = m.attachments ?? [];
-  const isCat = group.kind === "cat";
+  const isCat = group.kind !== "human";
   const senderLabel = isCat ? group.catName : group.ownerName;
-  const metaText = isCat
+  const showGroupAutoBadge = group.kind === "cat" && isAutoAuthorizedGroupReply(m);
+  const groupAlreadyTightened = env.activeGroup?.wakePolicy === "confirm";
+  const metaText = group.kind === "cat"
     ? `${formatGroupCatByline(group, resolvedLocale)} · ${formatTime(m.createdAt)}`
     : formatTime(m.createdAt);
 
   const mdContent = m.content ? (
     <MarkdownContent
-      content={m.content}
+      content={speakerContent(group, m.content)}
       topicId={env.topicId}
       agents={env.mentionAgents}
       friendTargets={env.friendTargets}
       works={env.works}
       compact={!isCat}
-      untrusted
+      untrusted={group.kind !== "dispatch"}
       onOpenFile={actions.onOpenFile}
       onOpenWork={actions.onOpenWork}
       onOpenLightbox={actions.onOpenLightbox}
@@ -517,7 +539,7 @@ function GroupSpeakerRow({
       data-scroll-anchor={m.id}
     >
       {isCat ? (
-        <AgentAvatar agent={group.catAgent} size={AVATAR_SIZE.message} showHarnessCorner />
+        <AgentAvatar agent={group.catAgent} size={AVATAR_SIZE.message} showHarnessCorner={group.kind === "cat" || group.known} />
       ) : (
         <HumanAvatar
           name={group.ownerName}
@@ -531,6 +553,21 @@ function GroupSpeakerRow({
         <div className="msg-agent-head">
           <div className="msg-agent-head-left">
             <span className="msg-sender">{senderLabel}</span>
+            {group.kind === "dispatch" && <span className="runtime-model-kbd">{group.label}</span>}
+            {showGroupAutoBadge && (
+              <AutoAllowWarningBadge
+                kind="group"
+                alreadyTightened={groupAlreadyTightened}
+                onTighten={
+                  env.activeGroup && env.canTightenGroupWakePolicy
+                    ? () => actions.onTightenGroupWakePolicy(env.activeGroup!.id)
+                    : undefined
+                }
+                onOpenSettings={
+                  env.canOpenGroupSafetySettings ? actions.onOpenGroupSafetySettings : undefined
+                }
+              />
+            )}
             <span className="msg-meta">{metaText}</span>
           </div>
         </div>
@@ -594,6 +631,7 @@ export const TimelineMessageRow = memo(function TimelineMessageRow(props: Timeli
   const actions = useTimelineActions();
   const m = props.message;
   const classified = classifyTimelineMessage(m, {
+    agentMap: env.agentMap,
     topicExternalKey: env.topicExternalKey,
     groupMembers: env.groupMembers,
     locale: resolvedLocale,
@@ -605,6 +643,10 @@ export const TimelineMessageRow = memo(function TimelineMessageRow(props: Timeli
   const silentHint = useAgentSilenceHint(isAgentStreaming, agentLastEventMs);
 
   if (classified.kind === "friend_glass") {
+    const friendDevId = extractFriendDeviceId(m);
+    const friendReplyPolicy = friendDevId
+      ? env.friendsById?.get(friendDevId)?.replyPolicy
+      : undefined;
     return (
       <FriendGlassBoxRow
         m={m}
@@ -613,6 +655,10 @@ export const TimelineMessageRow = memo(function TimelineMessageRow(props: Timeli
         friendTargets={env.friendTargets}
         agentMap={env.agentMap}
         isHighlighted={props.isHighlighted}
+        friendReplyPolicy={friendReplyPolicy}
+        onTightenFriendPolicy={
+          env.canTightenFriendPolicy ? actions.onTightenFriendPolicy : undefined
+        }
         onOpenFile={actions.onOpenFile}
         onOpenWork={actions.onOpenWork}
         onOpenLightbox={actions.onOpenLightbox}
@@ -647,7 +693,7 @@ export const TimelineMessageRow = memo(function TimelineMessageRow(props: Timeli
       />
     );
   }
-  if (classified.kind === "group_cat" || classified.kind === "group_human") {
+  if (classified.kind === "dispatch" || classified.kind === "group_cat" || classified.kind === "group_human") {
     return <GroupSpeakerRow props={props} env={env} actions={actions} group={classified.group} />;
   }
   if (classified.kind === "event") {

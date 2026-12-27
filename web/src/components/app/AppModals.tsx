@@ -1,9 +1,14 @@
-import type React from "react";
+import { openQuotaTrendFlow } from "../../lib/quotaDisplay";
+import React, { Suspense, lazy } from "react";
 import { HarnessLoginModal } from "../../ui/HarnessLoginModal";
+import { EvolutionDetailModal } from "../EvolutionDetailModal";
 import { InboxDrawer } from "../InboxDrawer";
 import { SearchModal } from "../SearchModal";
-import { SettingsModal } from "../SettingsModal";
 import { UpdateNotice } from "../UpdateNotice";
+
+const SettingsModal = lazy(() =>
+  import("../SettingsModal").then((m) => ({ default: m.SettingsModal })),
+);
 import type { useAppModals } from "../../hooks/useAppModals";
 import type { useAppPreferences } from "../../hooks/useAppPreferences";
 import type { useCompanionAndExtras } from "../../hooks/useCompanionAndExtras";
@@ -12,6 +17,7 @@ import type { useTopicActions } from "../../hooks/useTopicActions";
 import type { useTopicWorkbench } from "../../hooks/useTopicWorkbench";
 import type { useWorkspaceData } from "../../hooks/useWorkspaceData";
 import { api, type Topic } from "../../lib/api";
+import { EVOLUTION_APPLY_ACTION } from "../../lib/approvalCard";
 import { SCENE_OVERLAY_BREAKPOINT_PX } from "../../lib/paneWidth";
 import { returnToApproval } from "../../lib/workbenchTabs";
 
@@ -64,8 +70,7 @@ function AppSettingsModalSlot({
       onOpenTrend={(id) => {
         modals.setSettingsOpen(false);
         modals.setSettingsProvider(undefined);
-        modals.setQuotaTarget(id);
-        openUsageView();
+        openQuotaTrendFlow(id, openUsageView, modals.setQuotaTarget);
       }}
       onOpenWorks={() => {
         modals.setSettingsOpen(false);
@@ -92,8 +97,13 @@ function AppSettingsModalSlot({
         modals.settingsInitialTab === "plugins" ? modals.settingsPluginId : undefined
       }
       initialMemberId={modals.settingsMemberId}
+      initialMemberDetailTab={modals.settingsMemberDetailTab}
       initialFocusMemberAdd={modals.settingsFocusMemberAdd}
       initialOpenRoleTemplates={modals.settingsMemberOpenTemplates}
+      initialFeedbackDraft={
+        modals.settingsInitialTab === "feedback" ? modals.settingsFeedbackPrefill : null
+      }
+      onConsumeInitialFeedbackDraft={modals.clearFeedbackPrefill}
       harnessesRefreshTick={extras.harnessesRefreshTick}
       onChangeTheme={prefs.setThemePref}
       onChangeUIStyle={prefs.handleChangeUIStyle}
@@ -124,6 +134,7 @@ export function AppModals(props: AppModalsProps) {
     inboxButtonRef,
     customDesktopTitlebar,
     openTopicById,
+    openWorkLibrary,
     workspace,
     prefs,
     modals,
@@ -144,6 +155,11 @@ export function AppModals(props: AppModalsProps) {
           anchorRef={inboxButtonRef}
           onSelectEntry={(entry) => {
             onSetActiveInboxKey(entry.key);
+            if (entry.approval?.actionType === EVOLUTION_APPLY_ACTION && entry.approval.status !== "pending") {
+              modals.setEvolutionDetail(entry.approval);
+              onCloseInbox();
+              return;
+            }
             openTopicById(entry.topicId);
             if (prefs.viewportWidth <= SCENE_OVERLAY_BREAKPOINT_PX) {
               workbench.applyTopicWorkbench(entry.topicId, (curr) => returnToApproval(curr, true));
@@ -159,7 +175,35 @@ export function AppModals(props: AppModalsProps) {
         />
       )}
 
-      {modals.settingsOpen && <AppSettingsModalSlot {...props} />}
+      {modals.evolutionDetail && (
+        <EvolutionDetailModal
+          approval={modals.evolutionDetail}
+          agents={workspace.agents}
+          onClose={() => modals.setEvolutionDetail(null)}
+          onUpdated={(updated) => {
+            workspace.upsertApproval(updated);
+            modals.setEvolutionDetail(updated);
+          }}
+          onJumpToMessage={(topicId, msgId) => {
+            openTopicById(topicId);
+            workbench.setSceneExpanded(false);
+            workbench.requestFocusMessage(topicId, msgId);
+          }}
+          onManageTarget={(targetType, targetId) => {
+            if (targetType === "profile") {
+              modals.openMemberSettings(targetId, "profile");
+            } else {
+              extras.handleOpenCompanionMemory(targetId);
+            }
+          }}
+        />
+      )}
+
+      {modals.settingsOpen && (
+        <Suspense fallback={null}>
+          <AppSettingsModalSlot {...props} />
+        </Suspense>
+      )}
 
       {modals.loginRequest && (
         <HarnessLoginModal
@@ -180,12 +224,13 @@ export function AppModals(props: AppModalsProps) {
           initialQuery={modals.searchInitialQuery}
           projects={workspace.projects}
           agents={workspace.agents}
-          onJump={(topicId, msgId) => {
+          onJump={(topicId, msgId, seq) => {
             openTopicById(topicId);
             workbench.setSceneExpanded(false);
             modals.setSearchTarget(msgId ?? null);
-            workbench.requestFocusMessage(topicId, msgId);
+            workbench.requestFocusMessage(topicId, msgId, seq);
           }}
+          onOpenWork={(workId, version) => openWorkLibrary(workId, version)}
           onClose={() => modals.setSearchOpen(false)}
         />
       )}

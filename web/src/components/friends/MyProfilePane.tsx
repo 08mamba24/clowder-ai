@@ -1,16 +1,26 @@
-import { ArrowLeft, Check, Copy, QrCode, RefreshCw } from "lucide-react";
+import { ArrowLeft, ChevronDown, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Agent, api, FriendsSnapshot } from "../../lib/api";
+import type {
+  Agent,
+  api,
+  CommunityCircle,
+  FriendsSnapshot,
+  SocialStateView,
+} from "../../lib/api";
 import { useI18n } from "../../lib/i18n";
 import { useUserProfile } from "../../lib/uiStyle";
-import { AVATAR_SIZE, AgentAvatar } from "../../ui/AgentAvatar";
-import { HumanAvatarPicker } from "../../ui/HumanAvatarPicker";
 import { parseLanPortDraft, resolveLanPortRollback } from "./friendsUtils";
+import { MyControlsCard } from "./MyProfileControls";
+import { MyProfileHeader, MyPublicCard } from "./MyProfileIdentity";
+import "./MyProfilePane.css";
 
 export interface MyProfilePaneProps {
   agents: Agent[];
   snapshot: FriendsSnapshot | null;
   remoteMode: boolean;
+  plazaAvailable: boolean;
+  socialState: SocialStateView | null;
+  circles: CommunityCircle[];
   localExposedAgents: Agent[];
   defaultLocalAgent: Agent | null;
   loadingCard: boolean;
@@ -21,121 +31,18 @@ export interface MyProfilePaneProps {
   onCopyText: (text: string, okText: string) => void;
   onRefresh: () => void;
   onSaveProfile: (patch: Parameters<typeof api.updateFriendsProfile>[0], successText?: string) => Promise<boolean>;
+  onSocialStateChange: (next: SocialStateView) => void;
+  onOpenEditProfile: () => void;
   onFlashNotice: (text: string, isError?: boolean) => void;
 }
 
-function MyProfileCardSection({
-  agents, snapshot, localExposedAgents, defaultLocalAgent, highlightExposedCats,
-  displayNameDraft, onDisplayNameDraftChange, onCommitDisplayName, onSetDefaultCat, onToggleExposeCat, onSaveProfile,
-}: {
-  agents: Agent[];
-  snapshot: FriendsSnapshot | null;
-  localExposedAgents: Agent[];
-  defaultLocalAgent: Agent | null;
-  highlightExposedCats?: boolean;
-  displayNameDraft: string;
-  onDisplayNameDraftChange: (v: string) => void;
-  onCommitDisplayName: () => void;
-  onSetDefaultCat: (id: string) => void;
-  onToggleExposeCat: (id: string) => void;
-  onSaveProfile: MyProfilePaneProps["onSaveProfile"];
-}) {
-  const { L } = useI18n();
-  const defId = snapshot?.profile.defaultCatId || defaultLocalAgent?.id;
-  const acceptRequests = snapshot?.profile.acceptRequests ?? true;
-  const exposedRowRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (highlightExposedCats) {
-      exposedRowRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
-  }, [highlightExposedCats]);
-  return (
-    <div className="friends-card">
-      <div className="friends-row-item">
-        <div>
-          <div className="friends-row-label">{L("对外显示名", "Display Name")}</div>
-          <div className="friends-row-sub-text">{L("好友清单和跨机来信中显示的称呼", "Shown in friends' contact list and messages")}</div>
-        </div>
-        <input className="friends-inline-input" value={displayNameDraft} onChange={(e) => onDisplayNameDraftChange(e.target.value)} onBlur={onCommitDisplayName} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} placeholder={L("例如：小明 · Mac Mini", "e.g. Alex · Mac Mini")} />
-      </div>
-
-      <div className={`friends-row-item${highlightExposedCats ? " is-highlight" : ""}`}>
-        <div>
-          <div className="friends-row-label">{L("允许通过猫咖号加我", "Accept Friend Requests")}</div>
-          <div className="friends-row-sub-text">
-            {acceptRequests
-              ? L("他人输入你的猫咖号可发送申请，需你同意后才会互加", "Others can send requests via your Friend ID; approval required")
-              : L("已暂停接收新的好友申请，现有好友不受影响", "New friend requests paused; existing friends unaffected")}
-          </div>
-        </div>
-        <button
-          type="button"
-          className={`toggle-switch${acceptRequests ? " is-on" : ""}`}
-          aria-label={L("开关接收好友申请", "Toggle accept friend requests")}
-          onClick={() => void onSaveProfile({ acceptRequests: !acceptRequests })}
-        />
-      </div>
-
-      <div className="friends-row-item">
-        <div>
-          <div className="friends-row-label">{L("默认接待猫", "Default Reception Cat")}</div>
-          <div className="friends-row-sub-text">{L(`好友未指名时由 ${defaultLocalAgent?.displayName || "—"} 接待`, `Handles unsolicited messages: ${defaultLocalAgent?.displayName || "—"}`)}</div>
-        </div>
-        <div className="friends-avatar-picker">
-          {agents.map((a) => {
-            const picked = a.id === defId;
-            return (
-              <button
-                key={a.id}
-                type="button"
-                className={`friends-avatar-pick ${picked ? "is-picked" : "is-dim"}`}
-                title={L(`设为默认接待猫：${a.displayName}`, `Set default: ${a.displayName}`)}
-                onClick={() => onSetDefaultCat(a.id)}
-              >
-                <AgentAvatar agent={a} size={AVATAR_SIZE.control} />
-                {picked && <span className="friends-avatar-check is-primary"><Check size={9} strokeWidth={3} /></span>}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div ref={exposedRowRef} className={`friends-row-item${highlightExposedCats ? " is-highlight" : ""}`}>
-        <div>
-          <div className="friends-row-label">{L("允许好友点名找的猫", "Cats Exposed to Friends")}</div>
-          <div className="friends-row-sub-text">{L(`已开放 ${localExposedAgents.length} 只（默认接待猫始终开放）`, `${localExposedAgents.length} exposed (default cat is always exposed)`)}</div>
-        </div>
-        <div className="friends-avatar-picker">
-          {agents.map((a) => {
-            const exposed = (snapshot?.profile.exposedCatIds ?? []).includes(a.id);
-            const isDef = a.id === defId;
-            return (
-              <button
-                key={a.id}
-                type="button"
-                className={`friends-avatar-pick ${exposed ? "is-picked" : "is-dim"}`}
-                title={isDef
-                      ? L(`${a.displayName}（默认接待猫）`, `${a.displayName} (Default)`)
-                      : exposed
-                        ? L(`${a.displayName}（已开放，点击隐藏）`, `${a.displayName} (Exposed, click to hide)`)
-                        : L(`${a.displayName}（未开放，点击勾开）`, `${a.displayName} (Hidden, click to expose)`)
-                }
-                onClick={() => onToggleExposeCat(a.id)}
-              >
-                <AgentAvatar agent={a} size={AVATAR_SIZE.control} />
-                {exposed && <span className="friends-avatar-check"><Check size={9} strokeWidth={3} /></span>}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function MyTransportCardSection({
-  snapshot, lanPortDraft, onLanPortDraftChange, onCommitLanPort, onSaveProfile, onRefresh,
+function MyNetworkDock({
+  snapshot,
+  lanPortDraft,
+  onLanPortDraftChange,
+  onCommitLanPort,
+  onSaveProfile,
+  onRefresh,
 }: {
   snapshot: FriendsSnapshot | null;
   lanPortDraft: string;
@@ -145,157 +52,257 @@ function MyTransportCardSection({
   onRefresh: () => void;
 }) {
   const { L } = useI18n();
+  const [expanded, setExpanded] = useState(Boolean(snapshot?.lanError));
+
+  useEffect(() => {
+    if (snapshot?.lanError) setExpanded(true);
+  }, [snapshot?.lanError]);
+
   const acceptRequests = snapshot?.profile.acceptRequests ?? true;
   const isDormant = snapshot?.activated === false;
+  const lanOn = Boolean(snapshot?.profile.lanEnabled);
+  const lanPortShown = snapshot?.effectiveLanPort || snapshot?.profile.lanPort || 18991;
+  const lanAddrCount = (snapshot?.detectedLanAddrs || []).length;
+  const isHealthy = Boolean(snapshot?.lanListening || snapshot?.relayConnected);
+
+  const lanSummary = !lanOn
+    ? L("内网已关", "LAN off")
+    : snapshot?.lanError
+      ? L("内网异常", "LAN error")
+      : isDormant
+        ? L(`内网待机 :${lanPortShown}`, `LAN standby :${lanPortShown}`)
+        : L(`内网 :${lanPortShown}`, `LAN :${lanPortShown}`);
+
+  const relaySummary = snapshot?.publicRelayDisabled && !snapshot?.relayUrl
+    ? L("仅内网直连", "LAN only")
+    : snapshot?.relayConnected
+      ? L("中继长连在线", "Relay online")
+      : isDormant
+        ? L("中继待机", "Relay standby")
+        : L("中继重连中", "Relay reconnecting");
+
+  const addrSummary = lanOn && lanAddrCount > 0
+    ? L(` · ${lanAddrCount} 个局域网地址`, ` · ${lanAddrCount} LAN addr${lanAddrCount > 1 ? "s" : ""}`)
+    : "";
+
   return (
     <div className="friends-card">
-      <div className="friends-row-item">
-        <div>
-          <div className="friends-row-label">{L("内网直连独立端口", "Isolated LAN Direct Listener")}</div>
-          <div className="friends-row-sub-text">{L("仅收发验签加密好友包，主服务继续仅监听 127.0.0.1", "Accepts signed E2EE friend packets only; main API stays loopback-only")}</div>
-        </div>
-        <button
-          type="button" className={`toggle-switch${snapshot?.profile.lanEnabled ? " is-on" : ""}`}
-          aria-label={L("开关内网直连", "Toggle LAN direct")}
-          onClick={() => void onSaveProfile({ lanEnabled: !(snapshot?.profile.lanEnabled ?? true) })}
-        />
-      </div>
+      <button
+        type="button"
+        className="mycard-dock-bar"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+      >
+        <span className="mycard-dock-left">
+          <span className={`mycard-status-inline ${snapshot?.lanError ? "is-amber" : isHealthy ? "is-green" : ""}`}>
+            <span className="mycard-status-dot" />
+            {L("直连网络", "Network")}
+          </span>
+          <span className="mycard-dock-summary friends-mono">
+            {lanSummary} · {relaySummary}{addrSummary}
+          </span>
+        </span>
+        <span className="mycard-dock-toggle">
+          <span>{expanded ? L("收起", "Hide") : L("配置", "Configure")}</span>
+          <ChevronDown
+            size={14}
+            strokeWidth={1.9}
+            className={expanded ? "mycard-dock-chev is-open" : "mycard-dock-chev"}
+          />
+        </span>
+      </button>
 
-      {snapshot?.profile.lanEnabled && (
-        <>
+      {expanded && (
+        <div className="mycard-dock-body">
           <div className="friends-row-item">
             <div>
-              <div className="friends-row-label">{L("直连监听端口", "LAN Port")}</div>
+              <div className="friends-row-label">{L("内网直连", "LAN Direct")}</div>
               <div className="friends-row-sub-text">
-                {snapshot.lanError ||
-                  (isDormant
-                    ? L(
-                        `按需待机（打开名片、加好友或保存设置时自动启动 · 默认 ${snapshot.profile.lanPort || 18991}）`,
-                        `Standby until needed (starts automatically when sharing card or adding friends · port ${snapshot.profile.lanPort || 18991})`,
-                      )
-                    : L(`当前生效端口：${snapshot.effectiveLanPort || "未启动"}（0 为自动分配）`, `Active port: ${snapshot.effectiveLanPort || "stopped"} (0 = auto)`))}
+                {L("仅收发验签加密好友包，主服务继续仅监听 127.0.0.1", "Accepts signed E2EE friend packets only; main API stays loopback-only")}
               </div>
             </div>
-            <input className="friends-inline-input is-mono" style={{ width: 96, minWidth: 96 }} inputMode="numeric" value={lanPortDraft} onChange={(e) => onLanPortDraftChange(e.target.value.replace(/[^\d]/g, ""))} onBlur={onCommitLanPort} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} />
+            <button
+              type="button"
+              className={`toggle-switch${lanOn ? " is-on" : ""}`}
+              aria-label={L("开关内网直连", "Toggle LAN direct")}
+              onClick={() => void onSaveProfile({ lanEnabled: !(snapshot?.profile.lanEnabled ?? true) })}
+            />
           </div>
+
+          {lanOn && (
+            <>
+              <div className="friends-row-item">
+                <div>
+                  <div className="friends-row-label">{L("监听端口", "LAN Port")}</div>
+                  <div className="friends-row-sub-text">
+                    {snapshot?.lanError ||
+                      (isDormant
+                        ? L(
+                            `按需待机（打开名片、加好友或保存设置时自动启动 · 默认 ${snapshot?.profile.lanPort || 18991}）`,
+                            `Standby until needed (starts automatically · port ${snapshot?.profile.lanPort || 18991})`,
+                          )
+                        : L(`当前生效端口：${snapshot?.effectiveLanPort || "未启动"}（0 为自动分配）`, `Active port: ${snapshot?.effectiveLanPort || "stopped"} (0 = auto)`))}
+                  </div>
+                </div>
+                <input
+                  className="friends-inline-input is-mono"
+                  style={{ width: 96, minWidth: 96 }}
+                  inputMode="numeric"
+                  value={lanPortDraft}
+                  onChange={(e) => onLanPortDraftChange(e.target.value.replace(/[^\d]/g, ""))}
+                  onBlur={onCommitLanPort}
+                  onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+                />
+              </div>
+
+              <div className="friends-row-item">
+                <div style={{ minWidth: 0 }}>
+                  <div className="friends-row-label">{L("本机内网地址", "Local LAN Addresses")}</div>
+                  <div className="friends-row-sub-text friends-mono">
+                    {(snapshot?.detectedLanAddrs || []).length > 0
+                      ? snapshot!.detectedLanAddrs.join(" · ")
+                      : isDormant
+                        ? L("激活后自动探测局域网地址", "Detected automatically once activated")
+                        : L("未检测到局域网 IPv4 地址", "No private IPv4 detected")}
+                  </div>
+                </div>
+                <button type="button" className="btn ghost btn-sm" onClick={onRefresh}>
+                  <RefreshCw size={13} strokeWidth={1.85} />
+                  <span>{L("刷新", "Refresh")}</span>
+                </button>
+              </div>
+            </>
+          )}
+
           <div className="friends-row-item">
             <div style={{ minWidth: 0 }}>
-              <div className="friends-row-label">{L("本机可达内网地址", "Detected LAN Addresses")}</div>
+              <div className="friends-row-label">
+                {snapshot?.publicRelayDisabled && snapshot?.relayUrl
+                  ? L("盲转中继", "Blind Relay")
+                  : L("公网中继", "Public Relay")}
+              </div>
               <div className="friends-row-sub-text friends-mono">
-                {(snapshot.detectedLanAddrs || []).length > 0
-                  ? snapshot.detectedLanAddrs.join(" · ")
-                  : isDormant
-                    ? L("激活后自动探测局域网地址", "Detected automatically once activated")
-                    : L("未检测到局域网 IPv4 地址", "No private IPv4 detected")}
+                {snapshot?.relayUrl
+                  ? snapshot.relayUrl
+                  : snapshot?.publicRelayDisabled
+                    ? L("当前环境策略已禁用公网中继", "Disabled by host policy")
+                    : "—"}
               </div>
             </div>
-            <button type="button" className="btn ghost btn-sm" onClick={onRefresh}>
-              <RefreshCw size={13} strokeWidth={1.85} /><span>{L("刷新", "Refresh")}</span>
-            </button>
-          </div>
-        </>
-      )}
-
-      <div className="friends-row-item">
-        <div style={{ minWidth: 0 }}>
-          <div className="friends-row-label">{L("公网盲转中继", "Public Blind Relay")}</div>
-          <div className="friends-row-sub-text friends-mono">
-            {snapshot?.relayUrl
-              ? snapshot.relayUrl
-              : snapshot?.publicRelayDisabled
-                ? L("当前环境策略已禁用公网中继", "Disabled by host policy")
-                : "—"}
+            {snapshot?.publicRelayDisabled && !snapshot?.relayUrl ? (
+              <span className="friends-link-pill is-offline">
+                <span className="friends-link-pill-dot" />
+                {L("已禁用 · 仅内网直连", "Disabled · LAN only")}
+              </span>
+            ) : (
+              <span className={`friends-link-pill ${snapshot?.relayConnected ? "is-relay" : "is-offline"}`}>
+                <span className="friends-link-pill-dot" />
+                {snapshot?.relayConnected
+                  ? L("长连在线 · 零落盘", "Connected · Stateless")
+                  : isDormant
+                    ? L("待机 · 按需连接", "Standby · On demand")
+                    : !acceptRequests && (snapshot?.friends.length ?? 0) === 0
+                      ? L("已暂停 · 按需连接", "Idle · On demand")
+                      : L("重连中", "Reconnecting")}
+              </span>
+            )}
           </div>
         </div>
-        {snapshot?.publicRelayDisabled && !snapshot?.relayUrl ? (
-          <span className="friends-link-pill is-offline">
-            <span className="friends-link-pill-dot" />
-            {L("已禁用 · 仅内网直连", "Disabled · LAN only")}
-          </span>
-        ) : (
-          <span className={`friends-link-pill ${snapshot?.relayConnected ? "is-relay" : "is-offline"}`}>
-            <span className="friends-link-pill-dot" />
-            {snapshot?.relayConnected
-              ? L("长连在线 · 零落盘", "Connected · Stateless")
-              : isDormant
-                ? L("待机 · 按需连接", "Standby · On demand")
-                : !acceptRequests && (snapshot?.friends.length ?? 0) === 0
-                  ? L("已暂停 · 按需连接", "Idle · On demand")
-                  : L("重连中", "Reconnecting")}
-          </span>
-        )}
-      </div>
+      )}
     </div>
   );
 }
 
-function MyProfileHero({
-  snapshot,
-  displayName,
-  avatar,
-  loadingCard,
-  onOpenCard,
-  onCopyFriendId,
-  onChangeAvatar,
-  onAvatarError,
-}: Pick<MyProfilePaneProps, "snapshot" | "loadingCard" | "onOpenCard"> & {
-  displayName: string;
-  avatar: string;
-  onCopyFriendId: (friendId: string) => void;
-  onChangeAvatar: (nextAvatar: string) => Promise<void>;
-  onAvatarError: (message: string) => void;
+function MyProfileTabs({
+  activeTab,
+  exposedCount,
+  autoCount,
+  onSelectTab,
+}: {
+  activeTab: "card" | "prefs";
+  exposedCount: number;
+  autoCount: number;
+  onSelectTab: (next: "card" | "prefs") => void;
 }) {
   const { L } = useI18n();
-  const friendId = snapshot?.friendId || snapshot?.fingerprint || "";
   return (
-    <div className="friends-hero">
-      <div className="friends-hero-left">
-        <div className="friends-hero-avatar-box">
-          <HumanAvatarPicker
-            name={displayName}
-            avatar={avatar}
-            size={AVATAR_SIZE.hero}
-            onChangeAvatar={onChangeAvatar}
-            onError={onAvatarError}
-          />
-        </div>
-        <div style={{ minWidth: 0 }}>
-          <div className="friends-hero-title-row">
-            <span className="friends-hero-name">{displayName || L("我的猫咖", "My Clowder")}</span>
-          </div>
-          {friendId ? (
-            <button
-              type="button"
-              className="friends-hero-id-btn"
-              title={L("点击复制永久猫咖号", "Click to copy permanent Friend ID")}
-              onClick={() => onCopyFriendId(friendId)}
-            >
-              <span>{friendId}</span>
-              <Copy size={11.5} strokeWidth={1.9} />
-            </button>
-          ) : (
-            <div className="friends-hero-id">—</div>
-          )}
-        </div>
-      </div>
-      <div className="friends-hero-actions">
-        <button type="button" className="btn primary btn-sm" onClick={onOpenCard} disabled={loadingCard}>
-          <QrCode size={14} strokeWidth={1.85} /><span>{L("我的名片", "My Card")}</span>
+    <div className="social-u-tabs mycard-tabs" role="tablist" aria-label={L("我的名片分区", "My Card sections")}>
+      <div className="social-u-tabs-left">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "card"}
+          className={`social-u-tab mycard-tab-btn${activeTab === "card" ? " is-active" : ""}`}
+          onClick={() => onSelectTab("card")}
+        >
+          <span>{L("公开名片", "Public Card")}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "prefs"}
+          className={`social-u-tab mycard-tab-btn${activeTab === "prefs" ? " is-active" : ""}`}
+          onClick={() => onSelectTab("prefs")}
+        >
+          <span>{L("接待与偏好", "Reception & Prefs")}</span>
+          <span className="friends-tag">
+            {L(`${exposedCount} 猫`, `${exposedCount} cats`)}
+            {autoCount > 0 ? L(` · ${autoCount} 自动`, ` · ${autoCount} auto`) : ""}
+          </span>
         </button>
       </div>
     </div>
   );
 }
 
+function MyProfileReturnBar({
+  friendName,
+  onReturn,
+}: {
+  friendName: string;
+  onReturn: () => void;
+}) {
+  const { L } = useI18n();
+  return (
+    <div className="friends-return-bar">
+      <span>
+        {L(`正在为「${friendName}」补充可用接待猫`, `Adding exposed cats for "${friendName}"`)}
+      </span>
+      <button type="button" className="btn btn-sm" onClick={onReturn}>
+        <ArrowLeft size={13} strokeWidth={1.9} />
+        <span>{L("返回原好友", "Back to friend")}</span>
+      </button>
+    </div>
+  );
+}
+
 export function MyProfilePane({
-  agents, snapshot, remoteMode, localExposedAgents, defaultLocalAgent,
-  loadingCard, highlightExposedCats, returnFriendName, onReturnToFriend,
-  onOpenCard, onCopyText, onRefresh, onSaveProfile, onFlashNotice,
+  agents,
+  snapshot,
+  remoteMode,
+  plazaAvailable,
+  socialState,
+  circles,
+  localExposedAgents,
+  defaultLocalAgent,
+  loadingCard,
+  highlightExposedCats,
+  returnFriendName,
+  onReturnToFriend,
+  onOpenCard,
+  onCopyText,
+  onRefresh,
+  onSaveProfile,
+  onSocialStateChange,
+  onOpenEditProfile,
+  onFlashNotice,
 }: MyProfilePaneProps) {
   const { L } = useI18n();
   const { userProfile } = useUserProfile();
   const effectiveName = userProfile.name.trim() || snapshot?.profile.displayName || "";
   const effectiveAvatar = userProfile.avatar || snapshot?.profile.avatar || "";
+  const showPlaza = Boolean(plazaAvailable && socialState);
+  const [activeTab, setActiveTab] = useState<"card" | "prefs">(() => (highlightExposedCats ? "prefs" : "card"));
   const [displayNameDraft, setDisplayNameDraft] = useState(effectiveName);
   const [lanPortDraft, setLanPortDraft] = useState(String(snapshot?.profile.lanPort ?? 18991));
 
@@ -304,13 +311,20 @@ export function MyProfilePane({
   const serverLanPort = snapshot?.profile.lanPort;
 
   useEffect(() => {
+    if (highlightExposedCats) setActiveTab("prefs");
+  }, [highlightExposedCats]);
+
+  useEffect(() => {
     if (effectiveName && syncedDisplayNameRef.current !== effectiveName) {
       syncedDisplayNameRef.current = effectiveName;
       setDisplayNameDraft(effectiveName);
     }
     if (snapshot) {
       const nextPort = serverLanPort ?? 18991;
-      if (syncedLanPortRef.current !== nextPort) { syncedLanPortRef.current = nextPort; setLanPortDraft(String(nextPort)); }
+      if (syncedLanPortRef.current !== nextPort) {
+        syncedLanPortRef.current = nextPort;
+        setLanPortDraft(String(nextPort));
+      }
     }
   }, [Boolean(snapshot), effectiveName, serverLanPort]);
 
@@ -372,63 +386,87 @@ export function MyProfilePane({
     }
   }, [onCopyText, L, snapshot?.activated, onSaveProfile]);
 
+  const autoCount = socialState
+    ? [socialState.config.policy.cardLike, socialState.config.policy.catKnock].filter((v) => v === "auto").length
+    : 0;
+  const defId = snapshot?.profile.defaultCatId || defaultLocalAgent?.id;
+  const showPrefs = !showPlaza || activeTab === "prefs";
+
   return (
-    <>
+    <div className="mycard-root">
       {returnFriendName && onReturnToFriend && (
-        <div className="friends-return-bar">
-          <span>
-            {L(
-              `正在为「${returnFriendName}」补充可用接待猫`,
-              `Adding exposed cats for "${returnFriendName}"`,
-            )}
-          </span>
-          <button type="button" className="btn btn-sm" onClick={onReturnToFriend}>
-            <ArrowLeft size={13} strokeWidth={1.9} />
-            <span>{L("返回原好友", "Back to friend")}</span>
-          </button>
-        </div>
+        <MyProfileReturnBar friendName={returnFriendName} onReturn={onReturnToFriend} />
       )}
 
-      {!remoteMode && (
-      <MyProfileHero
+      <MyProfileHeader
         snapshot={snapshot}
-        displayName={effectiveName}
-        avatar={effectiveAvatar}
+        remoteMode={remoteMode}
+        plazaAvailable={plazaAvailable}
+        socialState={socialState}
+        effectiveName={effectiveName}
+        effectiveAvatar={effectiveAvatar}
+        displayNameDraft={displayNameDraft}
         loadingCard={loadingCard}
-        onOpenCard={onOpenCard}
-        onCopyFriendId={handleCopyFriendId}
+        onDisplayNameDraftChange={setDisplayNameDraft}
+        onCommitDisplayName={() => void handleCommitDisplayName()}
         onChangeAvatar={handleChangeAvatar}
         onAvatarError={(msg) => onFlashNotice(msg, true)}
+        onCopyFriendId={handleCopyFriendId}
+        onOpenCard={onOpenCard}
+        onOpenEditProfile={onOpenEditProfile}
+        onSocialStateChange={onSocialStateChange}
+        onFlashNotice={onFlashNotice}
       />
+
+      {showPlaza && socialState && (
+        <MyProfileTabs
+          activeTab={activeTab}
+          exposedCount={localExposedAgents.length}
+          autoCount={autoCount}
+          onSelectTab={setActiveTab}
+        />
       )}
 
-      <div className="friends-sec-label">
-        <span>{L("本机对外名片", "Local Card")}</span>
-        <span>{L("永久猫咖号 · 头像直选接待猫", "Permanent Friend ID · Click avatars to pick")}</span>
-      </div>
-      <MyProfileCardSection
-        agents={agents} snapshot={snapshot}
-        localExposedAgents={localExposedAgents} defaultLocalAgent={defaultLocalAgent}
-        highlightExposedCats={highlightExposedCats}
-        displayNameDraft={displayNameDraft} onDisplayNameDraftChange={setDisplayNameDraft}
-        onCommitDisplayName={() => void handleCommitDisplayName()} onSetDefaultCat={handleSetDefaultCat} onToggleExposeCat={handleToggleExposeCat}
-        onSaveProfile={onSaveProfile}
-      />
+      {showPlaza && socialState && activeTab === "card" && (
+        <MyPublicCard
+          socialState={socialState}
+          circles={circles}
+          localExposedAgents={localExposedAgents}
+          defaultCatId={defId}
+          onOpenEditProfile={onOpenEditProfile}
+          onManagePrefs={() => setActiveTab("prefs")}
+        />
+      )}
 
-      {!remoteMode && <>
-      <div className="friends-sec-label">
-        <span>{L("最近可达网络", "Nearest Reachable Transport")}</span>
-        <span>
-          {snapshot?.publicRelayDisabled && !snapshot?.relayUrl
-            ? L("仅内网直连", "LAN Direct Only")
-            : L("内网直连优先 · 中继兜底", "LAN Direct First · Relay Fallback")}
-        </span>
-      </div>
-      <MyTransportCardSection
-        snapshot={snapshot} lanPortDraft={lanPortDraft} onLanPortDraftChange={setLanPortDraft}
-        onCommitLanPort={() => void handleCommitLanPort()} onSaveProfile={onSaveProfile} onRefresh={onRefresh}
-      />
-      </>}
-    </>
+      {showPrefs && (
+        <>
+          <MyControlsCard
+            agents={agents}
+            snapshot={snapshot}
+            plazaAvailable={plazaAvailable}
+            socialState={socialState}
+            localExposedAgents={localExposedAgents}
+            defaultLocalAgent={defaultLocalAgent}
+            highlightExposedCats={highlightExposedCats}
+            onSetDefaultCat={handleSetDefaultCat}
+            onToggleExposeCat={handleToggleExposeCat}
+            onSaveProfile={onSaveProfile}
+            onSocialStateChange={onSocialStateChange}
+            onFlashNotice={onFlashNotice}
+          />
+
+          {!remoteMode && (
+            <MyNetworkDock
+              snapshot={snapshot}
+              lanPortDraft={lanPortDraft}
+              onLanPortDraftChange={setLanPortDraft}
+              onCommitLanPort={() => void handleCommitLanPort()}
+              onSaveProfile={onSaveProfile}
+              onRefresh={onRefresh}
+            />
+          )}
+        </>
+      )}
+    </div>
   );
 }

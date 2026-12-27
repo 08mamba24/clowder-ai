@@ -1,4 +1,29 @@
 import type { Agent, FriendCat, FriendView } from "../../lib/api";
+import { effectiveReplyPolicy } from "../../lib/friendPrivacy.ts";
+
+export type FriendReplyPolicy = "ask_before_send" | "auto";
+
+export interface ReplyPolicyTransition {
+  friendName: string;
+  fromPolicy: FriendReplyPolicy;
+  toPolicy: FriendReplyPolicy;
+  isEscalation: boolean;
+}
+
+export function buildReplyPolicyTransition(
+  friendName: string,
+  currentRawPolicy: string | undefined,
+  targetPolicy: FriendReplyPolicy,
+): ReplyPolicyTransition | null {
+  const fromPolicy = effectiveReplyPolicy(currentRawPolicy);
+  if (fromPolicy === targetPolicy) return null;
+  return {
+    friendName: friendName.trim(),
+    fromPolicy,
+    toPolicy: targetPolicy,
+    isEscalation: targetPolicy === "auto",
+  };
+}
 
 export function formatFriendStatusLabel(
   status: FriendView["status"],

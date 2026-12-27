@@ -58,7 +58,7 @@ func TestClipRunesAndBytes(t *testing.T) {
 	}
 }
 
-func TestValidateAgentAvatar(t *testing.T) {
+func TestSanitizeAgentAvatar(t *testing.T) {
 	t.Parallel()
 	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
 	for y := 0; y < 32; y++ {
@@ -96,7 +96,7 @@ func TestValidateAgentAvatar(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ValidateAgentAvatar(tc.avatar)
+			_, err := SanitizeAgentAvatar(tc.avatar)
 			if tc.wantErr && err == nil {
 				t.Fatalf("expected error for %s", tc.name)
 			}

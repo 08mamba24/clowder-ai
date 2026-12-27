@@ -87,14 +87,15 @@ func TestQueueDeliveryDeferredRecallReorderAndDrain(t *testing.T) {
 	}
 
 	// 5. Release codex -> q3 must execute before q2!
+	// drainSlot calls tryDrainTopic synchronously before wg.Done, so eng.Wait deterministically
+	// covers the full queued drain chain without wall-clock polling timeouts.
 	close(releaseA)
-	waitUntil(t, 4*time.Second, func() bool {
-		mu.Lock()
-		n := len(prompts)
-		mu.Unlock()
-		qNow, _ := eng.GetTopicQueue(ctx, tp.ID)
-		return n >= 3 && len(qNow.Items) == 0 && len(eng.ActiveAgents(tp.ID)) == 0
-	}, "reordered queue drained")
+	eng.Wait()
+
+	qNow, err := eng.GetTopicQueue(ctx, tp.ID)
+	if err != nil || len(qNow.Items) != 0 || len(eng.ActiveAgents(tp.ID)) != 0 {
+		t.Fatalf("expected reordered queue drained, got queue=%+v active=%v err=%v", qNow, eng.ActiveAgents(tp.ID), err)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -130,6 +131,12 @@ func TestQueuePerTargetDispatchAndCancelKeepQueue(t *testing.T) {
 			emit(runtime.Event{Kind: runtime.EventDone})
 			return
 		}
+		// Keep the mock turn active until the test pauses/cancels it so q2 cannot
+		// race ahead of SetTopicQueuePaused on concurrent test load.
+		select {
+		case <-releaseSteer:
+		case <-ctx.Done():
+		}
 		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "steered-ok"})
 		emit(runtime.Event{Kind: runtime.EventDone})
 	})
@@ -157,7 +164,7 @@ func TestQueuePerTargetDispatchAndCancelKeepQueue(t *testing.T) {
 	if _, err := eng.SetTopicQueuePaused(ctx, tp.ID, true, "手动暂停"); err != nil {
 		t.Fatalf("pause: %v", err)
 	}
-	eng.CancelRunningKeepQueue(tp.ID, "")
+	eng.StopRunning(tp.ID, "")
 	qs, err := eng.GetTopicQueue(ctx, tp.ID)
 	if err != nil || !qs.Paused || len(qs.Items) != 1 || qs.Items[0].ID != q2.QueuedEntry.ID {
 		t.Fatalf("expected q2 preserved and paused, got %+v err=%v", qs, err)
@@ -201,7 +208,7 @@ func TestCancelSingleAgentWhileSiblingRunning(t *testing.T) {
 	}
 
 	// Stop ONLY codex while claude is still running.
-	eng.CancelRunningKeepQueue(tp.ID, "codex")
+	eng.StopRunning(tp.ID, "codex")
 	waitSignal(t, codexCanceled, "timed out waiting for codex to cancel")
 	waitUntil(t, 3*time.Second, func() bool {
 		active := eng.ActiveAgents(tp.ID)
@@ -217,19 +224,18 @@ func TestCancelSingleAgentWhileSiblingRunning(t *testing.T) {
 	}
 
 	// Stale cancel on already-stopped codex must be a no-op.
-	eng.CancelRunningKeepQueue(tp.ID, "codex")
+	eng.StopRunning(tp.ID, "codex")
 	if curTp := mustGetTopic(t, st, tp.ID); curTp.Status != store.TopicWorking {
 		t.Fatalf("stale cancel clobbered working topic: %+v", curTp)
 	}
 
 	// Stop the last remaining agent (claude) -> topic goes idle and queue pauses.
-	eng.CancelRunningKeepQueue(tp.ID, "claude")
+	eng.StopRunning(tp.ID, "claude")
 	waitSignal(t, claudeCanceled, "timed out waiting for claude to cancel")
-	waitUntil(t, 3*time.Second, func() bool { return len(eng.ActiveAgents(tp.ID)) == 0 }, "all active agents stopped")
-
-	if gotTp = mustGetTopic(t, st, tp.ID); gotTp.Status != store.TopicIdle {
-		t.Fatalf("expected topic idle after stopping last agent, got %q", gotTp.Status)
-	}
+	// Slot release precedes the worker's final status update.
+	waitUntil(t, 3*time.Second, func() bool {
+		return len(eng.ActiveAgents(tp.ID)) == 0 && mustGetTopic(t, st, tp.ID).Status == store.TopicIdle
+	}, "last agent stopped and topic settled")
 	if qs, err := eng.GetTopicQueue(ctx, tp.ID); err != nil || !qs.Paused || len(qs.Items) != 1 {
 		t.Fatalf("expected queue paused with 1 preserved item after stopping last agent, got %+v err=%v", qs, err)
 	}
@@ -238,7 +244,7 @@ func TestCancelSingleAgentWhileSiblingRunning(t *testing.T) {
 	if _, err := st.UpdateTopicStatus(ctx, tp.ID, store.TopicNeedsReply, "等你拍板", "等你拍板"); err != nil {
 		t.Fatalf("set needs_reply: %v", err)
 	}
-	eng.CancelRunningKeepQueue(tp.ID, "codex")
+	eng.StopRunning(tp.ID, "codex")
 	if curTp := mustGetTopic(t, st, tp.ID); curTp.Status != store.TopicNeedsReply || curTp.NeedsReplyNote != "等你拍板" {
 		t.Fatalf("stale single-agent cancel clobbered needs_reply: %+v", curTp)
 	}
@@ -512,4 +518,103 @@ func TestTryDrainTopicHonorsCancelDuringMaterialize(t *testing.T) {
 	if gotTP := mustGetTopic(t, st, tp.ID); gotTP.Status == store.TopicWorking {
 		t.Fatalf("expected topic not working after Cancel, got %+v", gotTP)
 	}
+}
+
+func TestStopRunningSnapshot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	started := make(chan struct{}, 5)
+	first := make(chan struct{}, 1)
+	first <- struct{}{}
+	eng, st := setupTestEngine(t, func(run context.Context, _ runtime.RunRequest, emit func(runtime.Event)) {
+		select {
+		case <-first:
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "首轮完成"})
+			return
+		default:
+		}
+		started <- struct{}{}
+		<-run.Done()
+	})
+	a := mustTopicTitle(t, st, "多人")
+	b := mustTopicTitle(t, st, "私聊")
+	c := mustTopic(t, st, store.Topic{Title: "等待续跑", LeadAgentID: "claude", EndlessMode: true})
+	d := mustTopic(t, st, store.Topic{Title: "运行中续跑", LeadAgentID: "gemini", EndlessMode: true})
+	eng.SetEndlessTuningForTest(nil, time.Hour, time.Hour, 0)
+	mustPost(t, eng, c.ID, "开始续跑")
+	waitUntil(t, 3*time.Second, func() bool {
+		r := eng.RunningTopics()[c.ID]
+		return r != nil && r.Waiting && len(r.Members) == 0
+	}, "waiting for next round")
+	mustPost(t, eng, a.ID, "@claude @codex 开始")
+	mustPost(t, eng, d.ID, "@gemini 开始")
+	if _, err := eng.SendPeerDM(ctx, PeerDMInput{TopicID: b.ID, FromAgentID: "codex", ToAgentID: "claude", Content: "私聊"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		waitSignal(t, started, "missing run")
+	}
+	runs := eng.RunningTopics()
+	if len(runs) != 4 || len(runs[a.ID].Members) != 2 || runs[b.ID].Members["claude"] != "dm" || !runs[c.ID].Waiting {
+		t.Fatalf("runs: %+v", runs)
+	}
+	stop := func(id, member string) {
+		t.Helper()
+		if err := eng.StopRunning(id, member); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopDM := func(dm store.Topic, member string) {
+		t.Helper()
+		if _, err := eng.SendPeerDM(ctx, PeerDMInput{TopicID: dm.ID, FromAgentID: "codex", ToAgentID: "claude", Content: "私聊"}); err != nil {
+			t.Fatal(err)
+		}
+		waitSignal(t, started, "missing lead DM")
+		stop(dm.ID, member)
+		waitUntil(t, 3*time.Second, func() bool { return len(eng.ActiveAgents(dm.ID)) == 0 }, "lead DM stopped")
+		if !mustGetTopic(t, st, dm.ID).EndlessMode {
+			t.Errorf("stopping DM (member %q) disabled public endless mode", member)
+		}
+	}
+	stopDM(c, "claude")
+	if r := eng.RunningTopics()[c.ID]; r == nil || !r.Waiting {
+		t.Fatal("stopping lead DM canceled the pending public round")
+	}
+	for _, member := range []string{"claude", ""} {
+		stopDM(mustTopic(t, st, store.Topic{Title: "统筹私聊", LeadAgentID: "claude", EndlessMode: true}), member)
+	}
+	stop(a.ID, "claude")
+	waitUntil(t, 3*time.Second, func() bool { return len(eng.ActiveAgents(a.ID)) == 1 }, "individual stop")
+	if ids := eng.ActiveAgents(a.ID); len(ids) != 1 || ids[0] != "codex" {
+		t.Fatalf("remaining: %v", ids)
+	}
+	queued := mustPostInput(t, eng, PostInput{TopicID: a.ID, Content: "@codex 保留", Delivery: DeliveryQueue})
+	deferred := mustPost(t, eng, b.ID, "@claude 保留")
+	if _, err := st.UpdateTopicStatus(ctx, b.ID, store.TopicNeedsReply, "保留", "保留"); err != nil {
+		t.Fatal(err)
+	}
+	stop("", "")
+	waitUntil(t, 3*time.Second, func() bool { return len(eng.RunningTopics()) == 0 }, "global stop")
+	stop(b.ID, "")
+	if tp := mustGetTopic(t, st, b.ID); tp.Status != store.TopicNeedsReply || tp.NeedsReplyNote != "保留" {
+		t.Fatalf("changed public topic: %+v", tp)
+	}
+	if mustGetTopic(t, st, c.ID).EndlessMode || mustGetTopic(t, st, d.ID).EndlessMode {
+		t.Fatal("still endless")
+	}
+	for id, post := range map[string]PostResult{a.ID: queued, b.ID: deferred} {
+		if q, err := eng.GetTopicQueue(ctx, id); err != nil || !q.Paused || len(q.Items) != 1 || q.Items[0].ID != post.QueuedEntry.ID {
+			t.Fatalf("queue: %+v %v", q, err)
+		}
+	}
+	eng.Cancel(b.ID, "")
+	if tp := mustGetTopic(t, st, b.ID); tp.Status != store.TopicIdle || tp.NeedsReplyNote != "" || tp.StatusNote == "" {
+		t.Fatalf("explicit stop did not clear attention: %+v", tp)
+	}
+	if q, err := eng.GetTopicQueue(ctx, b.ID); err != nil || q.Paused || len(q.Items) != 0 {
+		t.Fatalf("explicit stop did not clear queue: %+v %v", q, err)
+	}
+	mustPost(t, eng, d.ID, "@gemini 再开工")
+	waitSignal(t, started, "new work blocked")
+	stop(d.ID, "gemini")
 }

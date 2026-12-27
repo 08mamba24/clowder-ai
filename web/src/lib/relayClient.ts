@@ -16,6 +16,7 @@ import {
 import { tr } from "./i18n.ts";
 import {
   ACTIVE_HOST_STORAGE_KEY,
+  encodeTunnelFrameWithinBudget,
   buildHandshakeInitBundle,
   buildRelaySnapshot,
   decodeTunneledHttpResponse,
@@ -401,7 +402,7 @@ class RelayClientManager {
         void this.handleEnvelope(env);
       });
 
-      ws.addEventListener("close", () => {
+      ws.addEventListener("close", (ev) => {
         if (this.sockets.get(key) === ws) {
           this.sockets.delete(key);
         }
@@ -418,8 +419,8 @@ class RelayClientManager {
           settled = true;
           reject(new Error(tr("中继连接已断开", "Relay connection closed")));
         }
-        // Schedule reconnect if hosts still use this relay
-        this.scheduleSocketReconnect(relayUrl, token);
+        // Schedule reconnect if hosts still use this relay; planned relay restarts (1001) use jittered quick reconnect.
+        this.scheduleSocketReconnect(relayUrl, token, ev.code === 1001);
       });
 
       ws.addEventListener("error", () => {
@@ -431,16 +432,18 @@ class RelayClientManager {
     });
   }
 
-  private scheduleSocketReconnect(relayUrl: string, token?: string): void {
+  private scheduleSocketReconnect(relayUrl: string, token?: string, plannedRestart = false): void {
     const key = this.socketKey(relayUrl, token);
     if (this.reconnectTimers.has(key)) return;
     const stillUsed = Array.from(this.hosts.values()).some(
       (h) => this.socketKey(h.relayUrl, h.token) === key,
     );
     if (!stillUsed) return;
-    const attempt = this.reconnectAttempts.get(key) ?? 0;
+    const attempt = plannedRestart ? 0 : (this.reconnectAttempts.get(key) ?? 0);
     const delays = [600, 1200, 2500, 5000];
-    const delay = delays[Math.min(attempt, delays.length - 1)];
+    const delay = plannedRestart
+      ? 300 + Math.floor(Math.random() * 600)
+      : delays[Math.min(attempt, delays.length - 1)];
     this.reconnectAttempts.set(key, attempt + 1);
     const timer = setTimeout(() => {
       this.reconnectTimers.delete(key);
@@ -675,11 +678,14 @@ class RelayClientManager {
       }
       const host = this.hosts.get(sess.deviceId);
       if (!host) throw new Error(tr("目标设备不存在", "Target device does not exist"));
+      // Pre-check UTF-8 plaintext + outer envelope size BEFORE opening/encrypting so oversized
+      // payloads never advance cipher seq or tear down concurrent chat/SSE traffic.
+      const pt = encodeTunnelFrameWithinBudget(frame, sess.deviceId, sess.sessionId);
       const ws = await this.openOrGetSocket(host.relayUrl, host.token);
       if (this.sessionById.get(sess.sessionId) !== sess) {
         throw new Error(formatRelayDropReason("session_closed"));
       }
-      const { seq, ctB64 } = await sess.cipher.sealJson(frame);
+      const { seq, ctB64 } = await sess.cipher.sealBytes(pt);
       if (ws.readyState !== (typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1)) {
         throw new Error(formatRelayDropReason("relay_disconnected"));
       }

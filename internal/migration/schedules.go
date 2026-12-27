@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/meow-club/clowder-ai-air/internal/sqliteutil"
 	"github.com/meow-club/clowder-ai-air/internal/store"
 )
 
@@ -112,7 +113,7 @@ func ImportSchedules(ctx context.Context, st *store.Store, schedulerDBPath strin
 	if !exists(schedulerDBPath, false) {
 		return res, fmt.Errorf("scheduler database not found: %s", schedulerDBPath)
 	}
-	db, err := sql.Open("sqlite", store.SQLiteFileURI(schedulerDBPath)+v1SchedulesRODSN)
+	db, err := sql.Open("sqlite", sqliteutil.FileURI(schedulerDBPath)+v1SchedulesRODSN)
 	if err != nil {
 		return res, fmt.Errorf("open v1 scheduler db: %w", err)
 	}

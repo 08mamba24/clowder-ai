@@ -49,26 +49,25 @@ type Manager struct {
 	socialPromptFn func(ctx context.Context, loc i18n.Locale) string
 	nowFn          func() time.Time
 
-	mu                   sync.Mutex
-	loaded               bool
-	cfg                  Config
-	memories             []Memory
-	loops                []OpenLoop
-	organizing           bool
-	runUpdatedID         map[string]bool
-	runUpdatedProfileID  map[string]bool
-	runLoopsAdded        int
-	runLoopsUpdated      map[string]bool
-	runLoopsClosed       map[string]bool
-	runSentSay           bool
-	hasPendingBacklog    bool
-	version              string
-	startedAt            time.Time
-	retryAfter           time.Time
-	proactiveSeq         uint64
-	proactiveCommittedAt string
-	proactiveCommittedTS time.Time
-	proactivePending     []proactiveReservation
+	mu                  sync.Mutex
+	loaded              bool
+	cfg                 Config
+	memories            []Memory
+	loops               []OpenLoop
+	organizing          bool
+	organizeScopeMsgIDs map[string]bool
+	organizeScopeSince  time.Time
+	organizeScopeActive bool
+	runUpdatedID        map[string]bool
+	runUpdatedProfileID map[string]bool
+	runLoopsAdded       int
+	runLoopsUpdated     map[string]bool
+	runLoopsClosed      map[string]bool
+	runSentSay          bool
+	hasPendingBacklog   bool
+	version             string
+	startedAt           time.Time
+	retryAfter          time.Time
 
 	loopMu  sync.Mutex
 	started bool
@@ -85,6 +84,21 @@ func NewManager(dir string, st *store.Store, eng *engine.Engine, runners *runtim
 		runners: runners,
 		nowFn:   time.Now,
 	}
+}
+
+// ActiveOrganizeScope reports the exact input message IDs and lower time bound of
+// the currently running organizer session; the policy layer treats them as trusted evidence.
+func (m *Manager) ActiveOrganizeScope() (map[string]bool, time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.organizeScopeActive {
+		return nil, time.Time{}, false
+	}
+	ids := make(map[string]bool, len(m.organizeScopeMsgIDs))
+	for id := range m.organizeScopeMsgIDs {
+		ids[id] = true
+	}
+	return ids, m.organizeScopeSince, true
 }
 
 func (m *Manager) SetLibrarySyncer(syncer LibrarySyncer) {
@@ -295,6 +309,7 @@ func normalizeMemory(mem *Memory, fallbackOrder int) {
 		mem.Sources = []string{}
 	}
 	mem.Sources = dedupeStrings(mem.Sources)
+	mem.Source = normalizeMemorySource(mem.Source)
 	if mem.SortOrder <= 0 {
 		mem.SortOrder = fallbackOrder
 	}

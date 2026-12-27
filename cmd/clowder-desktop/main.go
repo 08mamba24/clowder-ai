@@ -32,8 +32,20 @@ var (
 //go:embed assets/icon.png
 var appIcon []byte
 
+//go:embed assets/icon-dark.png
+var appIconDark []byte
+
+//go:embed assets/dock-light.png
+var dockLightIcon []byte
+
+//go:embed assets/dock-dark.png
+var dockDarkIcon []byte
+
 //go:embed assets/tray.png
 var trayIcon []byte
+
+//go:embed assets/tray-dark.png
+var trayIconDark []byte
 
 var (
 	hidePredecessorFromDockFn    = hidePredecessorFromDock
@@ -56,13 +68,15 @@ type desktopShell struct {
 	dataPath          string
 	startHidden       bool
 
-	uiMu      sync.Mutex
-	app       *application.App
-	mainWin   *application.WebviewWindow
-	tray      *application.SystemTray
-	bridge    *desktopBridge
-	badgeCtrl *wailsBadgeController
-	sysCtrl   *desktopSystemController
+	uiMu          sync.Mutex
+	app           *application.App
+	mainWin       *application.WebviewWindow
+	tray          *application.SystemTray
+	bridge        *desktopBridge
+	badgeCtrl     *wailsBadgeController
+	sysCtrl       *desktopSystemController
+	hasThemeDark  bool
+	lastThemeDark bool
 
 	startExe         string
 	startDesktopInst *updater.DesktopInstall
@@ -115,14 +129,13 @@ func main() {
 	syncInitialDesktopLocale(backend.URL)
 
 	shell.backendCtrl = newDesktopBackendController(backend, addr, dataPath, version, &shell.quitting)
+	safeNotifier := shell.initBridge(backend.URL)
 	if !useWailsSingleInstance() {
 		if takingOver {
 			_ = acquireDesktopInstanceWithWait(dataPath, 5*time.Second)
 		}
-		_ = updater.WriteDesktopState(dataPath, os.Getpid(), version)
+		shell.writeDesktopState()
 	}
-
-	safeNotifier := shell.initBridge(backend.URL)
 	if fresh && shell.bridge != nil {
 		shell.bridge.freshReset.Store(true)
 	}
@@ -196,6 +209,17 @@ func (s *desktopShell) stopWatchdog() {
 	})
 }
 
+func (s *desktopShell) writeDesktopState() {
+	s.uiMu.Lock()
+	br := s.bridge
+	s.uiMu.Unlock()
+	controlPort, quitToken := 0, ""
+	if br != nil {
+		controlPort, quitToken = br.port, br.quitToken
+	}
+	_ = updater.WriteDesktopStateWithControl(s.dataPath, os.Getpid(), version, controlPort, quitToken)
+}
+
 func (s *desktopShell) currentBackendURL() string {
 	curURL, _ := s.backendCtrl.Current()
 	return curURL
@@ -215,6 +239,7 @@ func (s *desktopShell) cleanup() {
 	if curBadge != nil {
 		curBadge.Close()
 	}
+	cleanupPlatformAppIcon()
 	if curBridge != nil {
 		_ = curBridge.Close()
 	}

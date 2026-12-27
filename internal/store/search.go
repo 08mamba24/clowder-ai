@@ -9,10 +9,16 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/meow-club/clowder-ai-air/internal/sqliteutil"
 )
 
 // SearchOptions filters Clowder-internal topic & message search.
 type SearchOptions struct {
+	SenderType      string
+	AgentID         string
+	IncludeSpeakers bool
+
 	Query         string
 	ProjectID     string
 	ProjectPath   string
@@ -22,16 +28,20 @@ type SearchOptions struct {
 	ViewerAgentID string // non-empty restricts DM rows to sender/recipient == ViewerAgentID
 	Since         time.Time
 	Limit         int
+	Offset        int  // optional zero-based message pagination offset
+	PerTopic      int  // 0 = flat (legacy default), 1..5 = cap hits per topic (ignored when TopicID != "")
+	IncludeWorks  bool // true = include up to 5 matched works in SearchResult.Works
 }
 
 // TopicSearchHit represents a topic matched by its title.
 type TopicSearchHit struct {
-	TopicID   string    `json:"topicId"`
-	Title     string    `json:"title"`
-	Status    string    `json:"status"`
-	Archived  bool      `json:"archived,omitempty"`
-	Projects  []Project `json:"projects,omitempty"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	TopicID         string    `json:"topicId"`
+	Title           string    `json:"title"`
+	MatchedOldTitle string    `json:"matchedOldTitle,omitempty"`
+	Status          string    `json:"status"`
+	Archived        bool      `json:"archived,omitempty"`
+	Projects        []Project `json:"projects,omitempty"`
+	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
 // MessageSearchHit represents a single matched message in Clowder's SQLite store.
@@ -48,14 +58,18 @@ type MessageSearchHit struct {
 	AgentID          string         `json:"agentId,omitempty"`
 	RecipientAgentID string         `json:"recipientAgentId,omitempty"`
 	Snippet          string         `json:"snippet"`
+	TopicHitCount    int            `json:"topicHitCount,omitempty"`
 	CreatedAt        time.Time      `json:"createdAt"`
 }
 
 // SearchResult holds matching topics (by title) and messages (by content).
 type SearchResult struct {
-	Query    string             `json:"query"`
-	Topics   []TopicSearchHit   `json:"topics"`
-	Messages []MessageSearchHit `json:"messages"`
+	Speakers        []TopicSpeaker     `json:"speakers,omitempty"`
+	Query           string             `json:"query"`
+	Topics          []TopicSearchHit   `json:"topics"`
+	Messages        []MessageSearchHit `json:"messages"`
+	Works           []WorkSearchHit    `json:"works,omitempty"`
+	HasMoreMessages bool               `json:"hasMoreMessages,omitempty"`
 }
 
 // OpenReadOnly opens an existing SQLite database in read-only mode without running migrations.
@@ -64,21 +78,19 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, err
 	}
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)&_pragma=query_only(ON)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sqliteutil.OpenReadOnly("file:"+dbPath, 3000)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite read-only: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	s := &Store{db: db, path: dbPath}
-	s.hasStreamRevCol = s.hasMessageColumn(context.Background(), "stream_rev")
-	s.hasWorkRefCol.Store(s.hasMessageColumn(context.Background(), "work_ref_json"))
+	s.initSchemaCapabilities()
 	return s, nil
 }
 
-func (s *Store) hasMessageColumn(ctx context.Context, col string) bool {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(messages)`)
+func (s *Store) hasTableColumn(ctx context.Context, table, col string) bool {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return false
 	}
@@ -94,6 +106,10 @@ func (s *Store) hasMessageColumn(ctx context.Context, col string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Store) hasMessageColumn(ctx context.Context, col string) bool {
+	return s.hasTableColumn(ctx, "messages", col)
 }
 
 func (s *Store) inspectFTSTriggers(ctx context.Context) (allCurrent, aiSkipsStreaming bool, err error) {
@@ -259,7 +275,7 @@ func (s *Store) Search(ctx context.Context, opts SearchOptions) (SearchResult, e
 		Topics:   []TopicSearchHit{},
 		Messages: []MessageSearchHit{},
 	}
-	if q == "" {
+	if q == "" && opts.TopicID == "" {
 		return res, nil
 	}
 
@@ -270,11 +286,11 @@ func (s *Store) Search(ctx context.Context, opts SearchOptions) (SearchResult, e
 	if limit > 100 {
 		limit = 100
 	}
+	if opts.Offset < 0 {
+		opts.Offset = 0
+	}
 
 	terms := splitSearchTerms(q)
-	if len(terms) == 0 {
-		return res, nil
-	}
 
 	// 1. Topic title hits (only when not restricting to a single topic).
 	if opts.TopicID == "" {
@@ -290,50 +306,27 @@ func (s *Store) Search(ctx context.Context, opts SearchOptions) (SearchResult, e
 	}
 
 	// 2. Message content hits.
-	msgs, err := s.searchMessages(ctx, terms, opts, limit)
+	msgs, hasMore, err := s.searchMessages(ctx, terms, opts, limit)
 	if err != nil {
 		return res, err
 	}
+	if opts.IncludeSpeakers && opts.TopicID != "" && opts.Offset == 0 {
+		res.Speakers, err = s.listTopicPublicSpeakers(ctx, opts.TopicID)
+		if err != nil {
+			return res, err
+		}
+	}
 	res.Messages = msgs
+	res.HasMoreMessages = hasMore
+	// 3. Optional works library hits (explicit opt-in to keep default query budget unchanged).
+	if opts.IncludeWorks && opts.TopicID == "" {
+		works, err := s.searchWorks(ctx, terms, opts, 5)
+		if err != nil {
+			return res, err
+		}
+		res.Works = works
+	}
 	return res, nil
-}
-
-func (s *Store) hasTopicArchivedColumn(ctx context.Context) bool {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(topics)`)
-	if err != nil {
-		return false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "archived_at" {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Store) hasProjectPathKeyColumn(ctx context.Context) bool {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(projects)`)
-	if err != nil {
-		return false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "path_key" {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Store) findLegacyProjectIDsByPathKey(ctx context.Context, pathKey string) []string {
@@ -365,7 +358,7 @@ func (s *Store) appendProjectPathPredicate(ctx context.Context, where []string, 
 	}
 	cleanPath := filepath.Clean(trimmed)
 	pathKey := s.projectPathKey(cleanPath)
-	if s.hasProjectPathKeyColumn(ctx) && pathKey != "" {
+	if s.hasProjectPathKeyCol.Load() && pathKey != "" {
 		if legacyIDs := s.findLegacyProjectIDsByPathKey(ctx, pathKey); len(legacyIDs) > 0 {
 			placeholders := strings.Repeat("?,", len(legacyIDs))
 			placeholders = placeholders[:len(placeholders)-1]
@@ -386,16 +379,23 @@ func (s *Store) appendProjectPathPredicate(ctx context.Context, where []string, 
 }
 
 func (s *Store) searchTopics(ctx context.Context, terms []string, opts SearchOptions, limit int) ([]TopicSearchHit, error) {
-	hasArchived := s.hasTopicArchivedColumn(ctx)
+	hasArchived := s.hasTopicArchivedCol.Load()
 	if !hasArchived && opts.Archived == "only" {
 		return []TopicSearchHit{}, nil
+	}
+	hasHistory := s.hasTitleHistoryCol.Load()
+	matchExpr := `LOWER(t.title || char(10) || t.group_name)`
+	historySelect := `''`
+	if hasHistory {
+		matchExpr = `LOWER(t.title || char(10) || t.group_name || char(10) || t.title_history)`
+		historySelect = `t.title_history`
 	}
 
 	var where []string
 	var args []any
 
 	for _, term := range terms {
-		where = append(where, `LOWER(t.title || char(10) || t.group_name) LIKE ? ESCAPE '\'`)
+		where = append(where, matchExpr+` LIKE ? ESCAPE '\'`)
 		args = append(args, "%"+escapeLike(strings.ToLower(term))+"%")
 	}
 	if opts.ProjectID != "" {
@@ -422,10 +422,8 @@ func (s *Store) searchTopics(ctx context.Context, terms []string, opts SearchOpt
 	if hasArchived {
 		archivedSelect = `t.archived_at`
 	}
-	sqlQuery := `SELECT t.id, t.title, t.status, ` + archivedSelect + `, t.updated_at FROM topics t WHERE ` +
-		strings.Join(where, " AND ") +
-		` ORDER BY t.updated_at DESC LIMIT ?`
-	args = append(args, limit)
+	sqlQuery := `SELECT t.id, t.title, t.group_name, ` + historySelect + `, t.status, ` + archivedSelect + `, t.updated_at FROM topics t WHERE ` +
+		strings.Join(where, " AND ") + ` ORDER BY t.updated_at DESC`
 
 	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
@@ -436,15 +434,26 @@ func (s *Store) searchTopics(ctx context.Context, terms []string, opts SearchOpt
 	hits := []TopicSearchHit{}
 	for rows.Next() {
 		var h TopicSearchHit
-		var archivedRaw, updated string
-		if err := rows.Scan(&h.TopicID, &h.Title, &h.Status, &archivedRaw, &updated); err != nil {
+		var groupName, historyRaw, archivedRaw, updated string
+		if err := rows.Scan(&h.TopicID, &h.Title, &groupName, &historyRaw, &h.Status, &archivedRaw, &updated); err != nil {
 			return nil, err
+		}
+		if hasHistory && !termsMatchText(h.Title+"\n"+groupName, terms) {
+			if h.MatchedOldTitle = matchOldTitle(historyRaw, terms); h.MatchedOldTitle == "" {
+				continue
+			}
 		}
 		h.Archived = strings.TrimSpace(archivedRaw) != ""
 		h.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 		hits = append(hits, h)
+		if len(hits) >= limit {
+			break
+		}
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	if len(hits) > 0 {
@@ -465,82 +474,81 @@ func (s *Store) searchTopics(ctx context.Context, terms []string, opts SearchOpt
 	return hits, nil
 }
 
-func (s *Store) hasAttachmentsColumn(ctx context.Context) bool {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(messages)`)
-	if err != nil {
-		return false
+func (s *Store) searchMessages(ctx context.Context, terms []string, opts SearchOptions, limit int) ([]MessageSearchHit, bool, error) {
+	hasAttCol := s.hasAttachmentsCol.Load()
+	hasArchived := s.hasTopicArchivedCol.Load()
+	if !hasArchived && opts.Archived == "only" {
+		return []MessageSearchHit{}, false, nil
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == "attachments_json" {
-			return true
+	if opts.PerTopic > 0 && opts.TopicID == "" {
+		return s.searchMessagesGrouped(ctx, terms, opts, limit, hasAttCol, hasArchived)
+	}
+	attSelect, archivedSelect := searchHitColumnExprs(hasAttCol, hasArchived)
+	fetchLimit, checkMore := limit, opts.TopicID != "" || opts.Offset > 0
+	if checkMore {
+		fetchLimit = limit + 1
+	}
+	var sqlQuery string
+	var args []any
+	if opts.TopicID == "" {
+		if unionSQL, unionArgs, ok := s.buildMessageRowIDUnionSQL(ctx, terms, hasAttCol); ok {
+			filters, fargs := s.messageFilterPredicates(ctx, opts, hasAttCol, hasArchived)
+			sqlQuery = `WITH ids AS (` + unionSQL + `)
+				SELECT ` + messageHitSelect(attSelect, archivedSelect) + `, 0
+				FROM ids
+				CROSS JOIN messages m ON m.rowid = ids.rid
+				JOIN topics t ON t.id = m.topic_id
+				WHERE ` + strings.Join(filters, " AND ") +
+				` ORDER BY m.created_at DESC, m.seq DESC LIMIT ? OFFSET ?`
+			args = append(unionArgs, fargs...)
 		}
 	}
-	return false
-}
-
-func (s *Store) searchMessages(ctx context.Context, terms []string, opts SearchOptions, limit int) ([]MessageSearchHit, error) {
-	hasAttCol := s.hasAttachmentsColumn(ctx)
-	hasArchived := s.hasTopicArchivedColumn(ctx)
-	if !hasArchived && opts.Archived == "only" {
-		return []MessageSearchHit{}, nil
+	if sqlQuery == "" {
+		order := "m.created_at DESC, m.seq DESC"
+		if opts.TopicID != "" {
+			order = "m.seq DESC"
+		}
+		where, wargs := s.buildMessageSearchPredicates(ctx, terms, opts, hasAttCol, hasArchived)
+		sqlQuery = `SELECT ` + messageHitSelect(attSelect, archivedSelect) + `, 0
+			FROM messages m
+			JOIN topics t ON t.id = m.topic_id
+			WHERE ` + strings.Join(where, " AND ") +
+			` ORDER BY ` + order + ` LIMIT ? OFFSET ?`
+		args = wargs
 	}
-
-	where, args := s.buildMessageSearchPredicates(ctx, terms, opts, hasAttCol, hasArchived)
-	attSelect := `'[]'`
-	if hasAttCol {
-		attSelect = `m.attachments_json`
-	}
-	archivedSelect := `''`
-	if hasArchived {
-		archivedSelect = `t.archived_at`
-	}
-	sqlQuery := `SELECT m.topic_id, t.title, ` + archivedSelect + `, m.id, m.seq, m.channel, m.sender_type, m.sender_name,
-		m.agent_id, m.recipient_agent_id, m.content, ` + attSelect + `, m.created_at
-		FROM messages m
-		JOIN topics t ON t.id = m.topic_id` +
-		` WHERE ` + strings.Join(where, " AND ") +
-		` ORDER BY m.created_at DESC, m.seq DESC LIMIT ?`
-	args = append(args, limit)
-
+	args = append(args, fetchLimit, opts.Offset)
 	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 
 	hits, err := scanMessageSearchHits(rows, terms)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, false, err
+	}
+	hasMore := false
+	if len(hits) > limit {
+		hits, hasMore = hits[:limit], true
 	}
 	s.hydrateSearchHitProjects(ctx, hits)
-	return hits, nil
+	return hits, hasMore, nil
 }
 
 func (s *Store) buildMessageSearchPredicates(ctx context.Context, terms []string, opts SearchOptions, hasAttCol, hasArchived bool) ([]string, []any) {
-	where, args := s.buildMessageTermPredicates(ctx, terms, hasAttCol)
-	if hasAttCol {
-		where = append(where, `(m.content != '' OR (m.attachments_json != '' AND m.attachments_json != '[]'))`)
-	} else {
-		where = append(where, `m.content != ''`)
+	if len(terms) == 0 {
+		return s.messageFilterPredicates(ctx, opts, hasAttCol, hasArchived)
 	}
-	return s.appendMessageSearchFilters(ctx, where, args, opts, hasArchived)
+	where, args := s.buildMessageTermPredicates(ctx, terms, hasAttCol)
+	filters, fargs := s.messageFilterPredicates(ctx, opts, hasAttCol, hasArchived)
+	return append(where, filters...), append(args, fargs...)
 }
 
 func (s *Store) buildMessageTermPredicates(ctx context.Context, terms []string, hasAttCol bool) ([]string, []any) {
-	var ftsTerms, likeTerms []string
-	for _, t := range terms {
-		if utf8.RuneCountInString(t) >= 3 {
-			ftsTerms = append(ftsTerms, t)
-		} else {
-			likeTerms = append(likeTerms, t)
-		}
-	}
+	ftsTerms, likeTerms := classifySearchTerms(terms)
 	useFTS := len(ftsTerms) > 0 && s.hasMessagesFTS(ctx)
 
 	var contentConds []string
@@ -586,7 +594,28 @@ func (s *Store) appendMessageSearchFilters(ctx context.Context, where []string, 
 	if opts.ProjectPath != "" {
 		where, args = s.appendProjectPathPredicate(ctx, where, args, "m.topic_id", opts.ProjectPath)
 	}
-	if opts.Channel != "" {
+	// Spawn prompts retain user turn semantics. Older rows only carry the generated byline.
+	const dispatch = `(m.seq = 1 AND m.channel != 'dm' AND (
+		m.sender_name GLOB '?*（派生任务）' OR m.sender_name GLOB '?*（伙伴转派）' OR m.sender_name GLOB '?*（转派任务）'
+		OR m.sender_name GLOB '?* (Spawned)' OR m.sender_name GLOB '?* (Companion handoff)' OR m.sender_name GLOB '?* (Delegated)'))`
+	switch opts.SenderType {
+	case "user":
+		where = append(where, `m.sender_type = 'user' AND NOT `+dispatch)
+	case "agent":
+		where = append(where, `(m.sender_type = 'agent' OR (m.sender_type = 'user'
+			AND m.agent_id NOT IN ('', 'system:agent-spawn') AND `+dispatch+`))`)
+	case "":
+	default:
+		where = append(where, `m.sender_type = ?`)
+		args = append(args, opts.SenderType)
+	}
+	if opts.AgentID != "" || opts.SenderType == "user" {
+		where = append(where, `m.agent_id = ?`)
+		args = append(args, opts.AgentID)
+	}
+	if opts.Channel == "public" {
+		where = append(where, `m.channel != 'dm'`)
+	} else if opts.Channel != "" {
 		where = append(where, `m.channel = ?`)
 		args = append(args, opts.Channel)
 	}
@@ -616,7 +645,7 @@ func scanMessageSearchHits(rows *sql.Rows, terms []string) ([]MessageSearchHit, 
 		var archivedRaw, ch, st, content, attRaw, created string
 		if err := rows.Scan(
 			&h.TopicID, &h.TopicTitle, &archivedRaw, &h.MessageID, &h.Seq, &ch, &st, &h.SenderName,
-			&h.AgentID, &h.RecipientAgentID, &content, &attRaw, &created,
+			&h.AgentID, &h.RecipientAgentID, &content, &attRaw, &created, &h.TopicHitCount,
 		); err != nil {
 			return nil, err
 		}

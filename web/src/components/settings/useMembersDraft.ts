@@ -17,8 +17,9 @@ import {
   shouldRollbackFailedMemberDraft,
   type MemberDeleteErrorState,
 } from "../../lib/memberDraft";
+import { resizeImageToAvatarDataURL } from "../../lib/humanAvatar";
 import { findCatCafePreset } from "../../lib/uiStyle";
-import { getHarnessInfo, resizeImageToAvatarDataURL } from "../../ui/AgentAvatar";
+import { getHarnessInfo } from "../../ui/AgentAvatar";
 import type { AgentProfileSaveFeedback } from "./AgentProfilePane";
 import { useMemberDragReorder } from "./useMemberDragReorder";
 
@@ -33,6 +34,7 @@ export interface UseMembersDraftOptions {
   presets: CatCafePreset[];
   uiStyle: UIStyle;
   initialMemberId?: string;
+  initialMemberDetailTab?: "config" | "profile";
   onAgentsChanged: (nextAgents?: Agent[]) => Promise<void> | void;
   loadHarnesses: (refresh?: boolean) => Promise<boolean>;
   L: (zh: string, en: string) => string;
@@ -360,7 +362,7 @@ function useMemberCrudActions({
     if (!draft) return;
     setMemberErr("");
     try {
-      const url = await resizeImageToAvatarDataURL(file, 160);
+      const url = await resizeImageToAvatarDataURL(file);
       const latest = refs.draftRef.current;
       const base = latest.draft && latest.draft.id === draft.id ? latest.draft : draft;
       updateMemberDraft({ ...base, avatar: url }, latest.aliasesText, true);
@@ -496,10 +498,10 @@ function useMemberHarnessBuckets(harnesses: DetectedHarness[], agents: Agent[]) 
 }
 
 export function useMembersDraft({
-  agents, harnesses, presets, uiStyle, initialMemberId, onAgentsChanged, loadHarnesses, L,
+  agents, harnesses, presets, uiStyle, initialMemberId, initialMemberDetailTab, onAgentsChanged, loadHarnesses, L,
 }: UseMembersDraftOptions) {
   const [selectedId, setSelectedId] = useState<string>(() => initialMemberId ?? agents[0]?.id ?? "");
-  const [memberDetailTab, setMemberDetailTab] = useState<"config" | "profile">("config");
+  const [memberDetailTab, setMemberDetailTab] = useState<"config" | "profile">(initialMemberDetailTab ?? "config");
   const [draft, setDraft] = useState<Agent | null>(null);
   const [aliasesText, setAliasesText] = useState("");
   const [openPop, setOpenPop] = useState<MemberPopover>("none");

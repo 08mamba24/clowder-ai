@@ -1,5 +1,5 @@
 import { createContext, useContext, useMemo, useRef, type ReactNode } from "react";
-import type { Agent, CatGroupMember, Message, Work } from "../lib/api";
+import type { Agent, Approval, ApprovalResolveDecision, CatGroupMember, CatGroupView, FriendView, Message, Work } from "../lib/api";
 import type { FriendDirectTarget } from "../lib/friendDirect";
 import type { ReplyFoldMode } from "../lib/messageFold";
 import type { EffortTier } from "../lib/topicEffort";
@@ -17,8 +17,8 @@ export interface AgentRuntimeMeta {
 
 export type ApprovalResolver = (
   approvalId: string,
-  body: { decision: "approve" | "reject" | "choose"; option?: string; reason?: string },
-) => Promise<void>;
+  body: { decision: ApprovalResolveDecision; option?: string; reason?: string },
+) => Promise<Approval | void>;
 
 export interface TimelineActions {
   onToggleBody: () => void;
@@ -41,6 +41,9 @@ export interface TimelineActions {
   onSelectTopic: (topicId: string) => void;
   onContinueDirect: (target: FriendDirectTarget) => void;
   onRelayViaLocalCat: (text: string) => void;
+  onTightenFriendPolicy: (deviceId: string) => Promise<void>;
+  onTightenGroupWakePolicy: (groupId: string) => Promise<void>;
+  onOpenGroupSafetySettings: () => void;
 }
 
 type OptionalActionKey =
@@ -49,7 +52,10 @@ type OptionalActionKey =
   | "onSpawnFromMessage"
   | "onSelectTopic"
   | "onContinueDirect"
-  | "onRelayViaLocalCat";
+  | "onRelayViaLocalCat"
+  | "onTightenFriendPolicy"
+  | "onTightenGroupWakePolicy"
+  | "onOpenGroupSafetySettings";
 
 export type TimelineActionsInput = Omit<TimelineActions, OptionalActionKey> &
   Partial<Pick<TimelineActions, OptionalActionKey>>;
@@ -64,6 +70,8 @@ export interface TimelineEnv {
   works: readonly Work[];
   worksById: Map<string, Work>;
   groupMembers?: readonly CatGroupMember[];
+  activeGroup?: CatGroupView | null;
+  friendsById?: ReadonlyMap<string, FriendView>;
   friendTargets?: readonly FriendDirectTarget[];
   friendHostCatName?: string;
   canResolveApproval: boolean;
@@ -72,6 +80,9 @@ export interface TimelineEnv {
   canSelectTopic: boolean;
   canContinueDirect: boolean;
   canRelayViaLocalCat: boolean;
+  canTightenFriendPolicy: boolean;
+  canTightenGroupWakePolicy: boolean;
+  canOpenGroupSafetySettings: boolean;
 }
 
 const TimelineActionsContext = createContext<TimelineActions | null>(null);
@@ -99,6 +110,11 @@ export function createStableTimelineActions(
     onSelectTopic: (topicId) => actionsRef.current.onSelectTopic?.(topicId),
     onContinueDirect: (target) => actionsRef.current.onContinueDirect?.(target),
     onRelayViaLocalCat: (text) => actionsRef.current.onRelayViaLocalCat?.(text),
+    onTightenFriendPolicy: (deviceId) =>
+      actionsRef.current.onTightenFriendPolicy?.(deviceId) ?? Promise.resolve(),
+    onTightenGroupWakePolicy: (groupId) =>
+      actionsRef.current.onTightenGroupWakePolicy?.(groupId) ?? Promise.resolve(),
+    onOpenGroupSafetySettings: () => actionsRef.current.onOpenGroupSafetySettings?.(),
   };
 }
 

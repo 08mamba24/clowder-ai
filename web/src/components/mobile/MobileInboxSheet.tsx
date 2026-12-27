@@ -1,37 +1,31 @@
-import { X } from "lucide-react";
 import { useMemo, useState } from "react";
-import { api, type Agent, type Approval } from "../../lib/api";
-import { classifyApprovalState } from "../../lib/approvalCard";
+import { api, type Agent, type Approval, type ApprovalResolveBody } from "../../lib/api";
+import { EVOLUTION_APPLY_ACTION, classifyApprovalState } from "../../lib/approvalCard";
 import { relayClient, type RelayHostState } from "../../lib/relayClient";
 import { ApprovalHistoryWorks } from "../ApprovalWorks";
+import { type EvolutionDetailOpenOptions } from "../EvolutionDetailModal";
 import { InlineApprovalCard } from "../InlineApprovalCard";
-import { MobileBottomSheet } from "./MobileBottomSheet";
 import type { MultiHostInboxEntry } from "./mobileTypes";
 
-export interface MobileInboxSheetProps {
-  open: boolean;
+export interface MobileInboxTabProps {
   hosts: RelayHostState[];
   activeHost: RelayHostState | undefined;
   agents: Agent[];
   pendingByHost: Record<string, MultiHostInboxEntry[]>;
   handledApprovals: Approval[];
   L: (zh: string, en: string) => string;
-  onClose: () => void;
   onSelectTopic: (tid: string, hostId?: string, focusMessageId?: string) => void;
   setTopicApprovals: React.Dispatch<React.SetStateAction<Record<string, Approval>>>;
   refreshAllHostsInbox: () => Promise<void>;
   showToast: (msg: string) => void;
+  onOpenEvolution: (approval: Approval, opts?: EvolutionDetailOpenOptions) => void;
 }
-
-type InboxResolveBody = {
-  decision: "approve" | "reject" | "choose";
-  option?: string;
-  reason?: string;
-};
 
 function formatApprovalStateLabel(apr: Approval, L: (zh: string, en: string) => string): string {
   if (apr.chosenOption) return apr.chosenOption;
   const st = classifyApprovalState(apr);
+  if (st === "auto_updated") return L("自动更新", "Auto-updated");
+  if (st === "undone") return L("已撤回", "Undone");
   if (st === "approved") {
     return apr.execStatus === "failed" ? L("执行失败", "Failed") : L("已通过", "Approved");
   }
@@ -44,7 +38,7 @@ function formatApprovalStateLabel(apr: Approval, L: (zh: string, en: string) => 
 
 function formatResolveToast(
   apr: Approval,
-  body: InboxResolveBody,
+  body: ApprovalResolveBody,
   L: (zh: string, en: string) => string,
   settled?: Approval,
 ): string {
@@ -57,7 +51,7 @@ function formatResolveToast(
   if (selected) return L(`已选：${selected}`, `Selected: ${selected}`);
   if (body.decision === "approve") return L("已批准", "Approved");
   if (apr.kind === "decision") {
-    return body.reason?.trim() ? L("已回复", "Responded") : L("已跳过", "Skipped");
+    return body.decision === "steer" || (body.decision === "reject" && body.reason?.trim()) ? L("已回复", "Responded") : L("已跳过", "Skipped");
   }
   return L("已拒绝", "Rejected");
 }
@@ -65,7 +59,7 @@ function formatResolveToast(
 async function resolveRemoteApproval(
   hostId: string,
   approvalId: string,
-  payload: InboxResolveBody & { decidedBy: string },
+  payload: ApprovalResolveBody & { decidedBy: string },
 ): Promise<Approval | undefined> {
   const res = await relayClient.request(
     `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`,
@@ -105,7 +99,7 @@ function MobileInboxPendingList({
   agents: Agent[];
   L: (zh: string, en: string) => string;
   onSelectTopic: (tid: string, hostId?: string, focusMessageId?: string) => void;
-  onResolve: (entry: MultiHostInboxEntry, body: InboxResolveBody) => Promise<void>;
+  onResolve: (entry: MultiHostInboxEntry, body: ApprovalResolveBody) => Promise<void>;
 }) {
   if (entries.length === 0) {
     return <div className="m-bs-empty">{L("全部待办已清空", "All caught up")}</div>;
@@ -158,41 +152,53 @@ function MobileInboxHistoryList({
   activeHostId,
   L,
   onSelectTopic,
+  onOpenEvolution,
 }: {
   handledApprovals: Approval[];
   agents: Agent[];
   activeHostId: string | undefined;
   L: (zh: string, en: string) => string;
   onSelectTopic: (tid: string, hostId?: string, focusMessageId?: string) => void;
+  onOpenEvolution: (apr: Approval) => void;
 }) {
   if (handledApprovals.length === 0) {
-    return <div className="m-bs-empty">{L("暂无历史审批记录", "No approval history yet")}</div>;
+    return <div className="m-bs-empty">{L("暂无历史记录（自动更新与审批都会留档）", "No history yet (auto-updates and approvals appear here)")}</div>;
   }
   return (
     <div className="m-bs-group">
-      {handledApprovals.map((apr, idx) => (
-        <div className="approval-history-row" key={apr.id}>
-          {idx > 0 && <div className="m-bs-div" />}
-          <button
-            type="button"
-            className="m-bs-row"
-            onClick={() =>
-              onSelectTopic(apr.topicId, undefined, apr.cardMessageId || apr.sourceMessageId || undefined)
-            }
-          >
-            <span className="m-bs-row-main">
-              <span className="m-bs-row-title">{apr.title}</span>
-              <span className="m-bs-row-sub">
-                {apr.topicTitle || L("未命名话题", "Untitled topic")}
+      {handledApprovals.map((apr, idx) => {
+        const isEvolution = apr.actionType === EVOLUTION_APPLY_ACTION;
+        const st = classifyApprovalState(apr);
+        const isErr = apr.execStatus === "failed";
+        const isUndone = st === "undone";
+        return (
+          <div className="approval-history-row" key={apr.id}>
+            {idx > 0 && <div className="m-bs-div" />}
+            <button
+              type="button"
+              className="m-bs-row"
+              onClick={() => {
+                if (isEvolution) {
+                  onOpenEvolution(apr);
+                  return;
+                }
+                onSelectTopic(apr.topicId, undefined, apr.cardMessageId || apr.sourceMessageId || undefined);
+              }}
+            >
+              <span className="m-bs-row-main">
+                <span className="m-bs-row-title">{apr.title}</span>
+                <span className="m-bs-row-sub">
+                  {apr.topicTitle || L("未命名话题", "Untitled topic")}
+                </span>
               </span>
-            </span>
-            <span className={`m-inbox-kind ${apr.execStatus === "failed" ? "is-err" : "is-done"}`}>
-              {formatApprovalStateLabel(apr, L)}
-            </span>
-          </button>
-          <ApprovalHistoryWorks approval={apr} agents={agents} hostId={activeHostId} />
-        </div>
-      ))}
+              <span className={`m-inbox-kind ${isErr ? "is-err" : isUndone ? "" : "is-done"}`}>
+                {formatApprovalStateLabel(apr, L)}
+              </span>
+            </button>
+            <ApprovalHistoryWorks approval={apr} agents={agents} hostId={activeHostId} />
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -233,59 +239,51 @@ function MobileInboxScopePills({
   );
 }
 
-function MobileInboxSheetHeader({
+function MobileInboxTabHeader({
   inboxTab,
   L,
   onChangeTab,
-  onClose,
 }: {
   inboxTab: "pending" | "history";
   L: (zh: string, en: string) => string;
   onChangeTab: (tab: "pending" | "history") => void;
-  onClose: () => void;
 }) {
   return (
-    <>
-      <h3>{L("收件箱", "Inbox")}</h3>
-      <div className="m-bs-head-right">
-        <span className="seg">
-          <button
-            type="button"
-            className={`seg-btn${inboxTab === "pending" ? " is-active" : ""}`}
-            onClick={() => onChangeTab("pending")}
-          >
-            {L("待办", "Pending")}
-          </button>
-          <button
-            type="button"
-            className={`seg-btn${inboxTab === "history" ? " is-active" : ""}`}
-            onClick={() => onChangeTab("history")}
-          >
-            {L("历史", "History")}
-          </button>
-        </span>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label={L("关闭", "Close")}>
-          <X size={16} />
+    <header className="m-page-header">
+      <h1 className="m-page-title">{L("待办", "Inbox")}</h1>
+      <span className="seg">
+        <button
+          type="button"
+          className={`seg-btn${inboxTab === "pending" ? " is-active" : ""}`}
+          onClick={() => onChangeTab("pending")}
+        >
+          {L("待处理", "Pending")}
         </button>
-      </div>
-    </>
+        <button
+          type="button"
+          className={`seg-btn${inboxTab === "history" ? " is-active" : ""}`}
+          onClick={() => onChangeTab("history")}
+        >
+          {L("历史", "History")}
+        </button>
+      </span>
+    </header>
   );
 }
 
-export function MobileInboxSheet({
-  open,
+export function MobileInboxTab({
   hosts,
   activeHost,
   agents,
   pendingByHost,
   handledApprovals,
   L,
-  onClose,
   onSelectTopic,
   setTopicApprovals,
   refreshAllHostsInbox,
   showToast,
-}: MobileInboxSheetProps) {
+  onOpenEvolution,
+}: MobileInboxTabProps) {
   const [inboxTab, setInboxTab] = useState<"pending" | "history">("pending");
   const [inboxScope, setInboxScope] = useState<"all" | "current">("all");
 
@@ -299,7 +297,7 @@ export function MobileInboxSheet({
 
   const handleResolveInboxApproval = async (
     entry: MultiHostInboxEntry,
-    body: InboxResolveBody,
+    body: ApprovalResolveBody,
   ) => {
     const apr = entry.approval;
     if (!apr) return;
@@ -313,7 +311,7 @@ export function MobileInboxSheet({
         settled = await resolveRemoteApproval(entry.hostId, apr.id, payload);
       }
       showToast(formatResolveToast(apr, body, L, settled));
-      await refreshAllHostsInbox();
+      void refreshAllHostsInbox().catch(() => {});
     } catch (e) {
       showToast(e instanceof Error ? e.message : L("操作失败", "Action failed"));
       throw e;
@@ -321,47 +319,44 @@ export function MobileInboxSheet({
   };
 
   return (
-    <MobileBottomSheet
-      open={open}
-      onClose={onClose}
-      ariaLabel={L("收件箱", "Inbox")}
-      header={
-        <MobileInboxSheetHeader
-          inboxTab={inboxTab}
-          L={L}
-          onChangeTab={setInboxTab}
-          onClose={onClose}
-        />
-      }
-    >
-      {inboxTab === "pending" && (
-        <MobileInboxScopePills
-          hostsCount={hosts.length}
-          activeHost={activeHost}
-          inboxScope={inboxScope}
-          L={L}
-          onChangeScope={setInboxScope}
-        />
-      )}
+    <div className="m-tab-page">
+      <MobileInboxTabHeader inboxTab={inboxTab} L={L} onChangeTab={setInboxTab} />
+      <div className="m-page-scroll">
+        {inboxTab === "pending" && (
+          <MobileInboxScopePills
+            hostsCount={hosts.length}
+            activeHost={activeHost}
+            inboxScope={inboxScope}
+            L={L}
+            onChangeScope={setInboxScope}
+          />
+        )}
 
-      {inboxTab === "pending" ? (
-        <MobileInboxPendingList
-          entries={visibleInboxEntries}
-          activeHostId={activeHost?.deviceId}
-          agents={agents}
-          L={L}
-          onSelectTopic={onSelectTopic}
-          onResolve={handleResolveInboxApproval}
-        />
-      ) : (
-        <MobileInboxHistoryList
-          handledApprovals={handledApprovals}
-          agents={agents}
-          activeHostId={activeHost?.deviceId}
-          L={L}
-          onSelectTopic={onSelectTopic}
-        />
-      )}
-    </MobileBottomSheet>
+        {inboxTab === "pending" ? (
+          <MobileInboxPendingList
+            entries={visibleInboxEntries}
+            activeHostId={activeHost?.deviceId}
+            agents={agents}
+            L={L}
+            onSelectTopic={onSelectTopic}
+            onResolve={handleResolveInboxApproval}
+          />
+        ) : (
+          <MobileInboxHistoryList
+            handledApprovals={handledApprovals}
+            agents={agents}
+            activeHostId={activeHost?.deviceId}
+            L={L}
+            onSelectTopic={onSelectTopic}
+            onOpenEvolution={(apr) =>
+              onOpenEvolution(apr, {
+                hostId: activeHost?.deviceId,
+                hostName: activeHost?.deviceName,
+              })
+            }
+          />
+        )}
+      </div>
+    </div>
   );
 }

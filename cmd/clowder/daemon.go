@@ -222,11 +222,21 @@ func stopRunningServerWithOptions(dataPath string, force bool, plannedRestartRea
 		cancel()
 	}
 
-	if err := stopServerProcessFn(st.PID, force); err != nil {
-		clearPlannedRestartBestEffort(plannedPreparedAddr)
-		return prevAddr, true, err
+	stoppedGracefully := false
+	if runtime.GOOS == "windows" && st.ManagedByDesktop && strings.TrimSpace(st.Addr) != "" {
+		sdCtx, sdCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if sdErr := handoff.RequestShutdown(sdCtx, st.Addr, "clowder restart"); sdErr == nil {
+			stoppedGracefully = waitForProcessExit(st.PID, 8*time.Second)
+		}
+		sdCancel()
 	}
-	_ = procutil.Remove(serverStatePath(dataPath))
+	if !stoppedGracefully {
+		if err := stopServerProcessFn(st.PID, force); err != nil {
+			clearPlannedRestartBestEffort(plannedPreparedAddr)
+			return prevAddr, true, err
+		}
+	}
+	handoff.RemoveStateIfOwner(dataPath, st.PID)
 	if out != nil {
 		fmt.Fprintf(out, "已停止 Clowder AI (pid=%d)\n", st.PID)
 	}
@@ -355,56 +365,49 @@ func runRestartCLI(args []string, defaultDB string, out io.Writer) error {
 		return finalizeRestartPostChecks(targetAddr, absData, strings.TrimSpace(*verifyBackup), strings.TrimSpace(*restartDesktopPath), out)
 	}
 
-	// If desktop owns the embedded server and --restart-desktop was requested (Windows idle watcher),
-	// relaunching the desktop binary cleanly stops the embedded backend and brings up the new build.
-	if dp := strings.TrimSpace(*restartDesktopPath); dp != "" {
-		if inst, ok := updater.DetectDesktopInstall(dp); ok && updater.IsDesktopRunningForData(absData) {
-			plannedPreparedAddr := ""
-			if st, readErr := readServerState(absData); readErr == nil && isProcessAlive(st.PID) && strings.TrimSpace(st.Addr) != "" {
-				plannedPreparedAddr = st.Addr
-				prepCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-				_, _ = localserver.RequestPlannedRestart(prepCtx, st.Addr, server.PlannedRestartRequest{
-					Reason:       "clowder idle restart",
-					CancelActive: false,
-				})
-				cancel()
+	forceStop := *force || *waitIdle
+	prevManaged := false
+	if st, err := readServerState(absData); err == nil && st != nil {
+		prevManaged = st.ManagedByDesktop
+		if isProcessAlive(st.PID) {
+			if err := checkWorkingGuard(st.Addr, forceStop); err != nil {
+				return err
 			}
-			_ = updater.MarkQuietRestart(filepath.Dir(absData), false)
-			if err := updater.RestartDesktopAppWithOptions(inst, updater.RestartDesktopOptions{
-				DataPath:    absData,
-				KeepBackend: false,
-			}); err != nil {
-				clearPlannedRestartBestEffort(plannedPreparedAddr)
-				return fmt.Errorf("重启桌面版失败: %w", err)
-			}
-			return nil
 		}
 	}
 
-	prevManaged := false
-	if prevState, readErr := readServerState(absData); readErr == nil && prevState != nil {
-		prevManaged = prevState.ManagedByDesktop
-	}
-	prevAddr, _, err := stopRunningServerWithOptions(absData, *force || *waitIdle, "clowder restart", out)
-	if err != nil {
-		return err
-	}
-	targetAddr := strings.TrimSpace(*addr)
-	if targetAddr == "" {
-		if prevAddr != "" {
+	restartBackend := func() error {
+		prevAddr, _, err := stopRunningServerWithOptions(absData, forceStop, "clowder restart", out)
+		if err != nil {
+			return err
+		}
+		targetAddr := strings.TrimSpace(*addr)
+		if targetAddr == "" {
 			targetAddr = prevAddr
-		} else {
+		}
+		if targetAddr == "" {
 			targetAddr = defaultListenAddr
 		}
+		exe, err := resolveExecutablePath()
+		if err != nil {
+			return err
+		}
+		if err := startDetachedServerWithOptions(exe, targetAddr, absData, prevManaged, out); err != nil {
+			return err
+		}
+		return finalizeRestartPostChecks(targetAddr, absData, strings.TrimSpace(*verifyBackup), "", out)
 	}
-	exe, err := resolveExecutablePath()
-	if err != nil {
-		return err
+
+	if dp := strings.TrimSpace(*restartDesktopPath); dp != "" && updater.IsDesktopRunningForData(absData) {
+		if inst, ok := updater.DetectDesktopInstall(dp); ok {
+			return updater.RestartDesktopAppWithOptions(inst, updater.RestartDesktopOptions{
+				DataPath:       absData,
+				KeepBackend:    true,
+				RestartBackend: restartBackend,
+			})
+		}
 	}
-	if err := startDetachedServerWithOptions(exe, targetAddr, absData, prevManaged, out); err != nil {
-		return err
-	}
-	return finalizeRestartPostChecks(targetAddr, absData, strings.TrimSpace(*verifyBackup), strings.TrimSpace(*restartDesktopPath), out)
+	return restartBackend()
 }
 
 func waitForIdleBeforeRestart(absData, explicitAddr string, out io.Writer) {
@@ -779,19 +782,15 @@ func printLastLinesFiltered(r io.Reader, limit int, filter logLineFilter, out io
 }
 
 func sameCleanPath(a, b string) bool {
-	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == "" || b == "" {
 		return false
 	}
-	aa, err1 := filepath.Abs(a)
-	bb, err2 := filepath.Abs(b)
-	if err1 != nil {
-		aa = filepath.Clean(a)
+	if aa, err := filepath.Abs(a); err == nil {
+		a = aa
 	}
-	if err2 != nil {
-		bb = filepath.Clean(b)
+	if bb, err := filepath.Abs(b); err == nil {
+		b = bb
 	}
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(aa, bb)
-	}
-	return aa == bb
+	return procutil.SamePath(a, b)
 }

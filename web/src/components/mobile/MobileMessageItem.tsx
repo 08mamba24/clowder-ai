@@ -3,9 +3,11 @@ import { Check, ChevronRight, Copy, MessageSquare } from "lucide-react";
 import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   api,
+  isAutoAuthorizedGroupReply,
   type ActiveAgentState,
   type Agent,
   type Approval,
+  type ApprovalResolveDecision,
   type Attachment,
   type CatGroupMember,
   type Message,
@@ -13,13 +15,16 @@ import {
   type Work,
 } from "../../lib/api";
 import { resolveAgentLastEventMs } from "../../lib/agentSilence";
+import { extractFriendDeviceId, isAutoAuthorizedFriendOutbound } from "../../lib/friendDm";
 import { isFriendDMMessage } from "../../lib/friendPrivacy";
 import { useI18n } from "../../lib/i18n";
+import { AutoAllowWarningBadge } from "../../ui/OutboundSafetyUI";
 import { copyUserMessageToClipboard, writeTextToClipboard } from "../../lib/messageCopy";
 import {
   classifyTimelineMessage,
   formatGroupCatByline,
-  type NormalizedGroupMessage,
+  speakerContent,
+  type TimelineSpeaker,
 } from "../../lib/messagePresentation";
 import { useAgentSilenceHint } from "../../lib/useAgentSilenceHint";
 import { workQuote } from "../../lib/works";
@@ -65,7 +70,7 @@ export interface MobileMessageItemProps {
   approval?: Approval;
   onResolveApproval: (
     approvalId: string,
-    body: { decision: "approve" | "reject" | "choose"; option?: string; reason?: string },
+    body: { decision: ApprovalResolveDecision; option?: string; reason?: string },
   ) => Promise<void>;
   onOpenFile: (path: string) => void;
   onFillComposer: (text: string) => void;
@@ -124,7 +129,7 @@ function MobileGroupMessage({
   onOpenLightbox,
 }: {
   msg: Message;
-  group: NormalizedGroupMessage;
+  group: TimelineSpeaker;
   topicId: string;
   agents: Agent[];
   worksList?: Work[];
@@ -137,7 +142,7 @@ function MobileGroupMessage({
 }) {
   const { L, resolvedLocale } = useI18n();
   const atts = msg.attachments ?? [];
-  const isCat = group.kind === "cat";
+  const isCat = group.kind !== "human";
   const senderLabel = isCat ? group.catName : group.ownerName;
 
   const head = (
@@ -145,7 +150,7 @@ function MobileGroupMessage({
       <div className="m-msg-agent-who">
         <span className="msg-author-group">
           {isCat ? (
-            <AgentAvatar agent={group.catAgent} size={AVATAR_SIZE.compact} showHarnessCorner />
+            <AgentAvatar agent={group.catAgent} size={AVATAR_SIZE.compact} showHarnessCorner={group.kind === "cat" || group.known} />
           ) : (
             <HumanAvatar
               name={group.ownerName}
@@ -156,13 +161,15 @@ function MobileGroupMessage({
           )}
           <span className="m-msg-agent-name">{senderLabel}</span>
         </span>
-        {isCat && (
+        {group.kind === "dispatch" && <span className="m-msg-group-owner">{group.label}</span>}
+        {group.kind === "cat" && (
           <span className="m-msg-group-owner">
             {formatGroupCatByline(group, resolvedLocale)}
           </span>
         )}
       </div>
       <div className="m-msg-agent-acts">
+        {group.kind === "cat" && isAutoAuthorizedGroupReply(msg) && <AutoAllowWarningBadge kind="group" />}
         <span className="m-msg-agent-time">{formatMsgTime(msg.createdAt)}</span>
         {msg.content?.trim() && (
           <button
@@ -180,12 +187,12 @@ function MobileGroupMessage({
 
   const md = msg.content ? (
     <MarkdownContent
-      content={msg.content}
+      content={speakerContent(group, msg.content)}
       topicId={topicId}
       agents={agents}
       works={worksList}
       compact={!isCat}
-      untrusted
+      untrusted={group.kind !== "dispatch"}
       onOpenFile={onOpenFile}
       onOpenWork={openWork}
       onOpenLightbox={onOpenLightbox}
@@ -238,6 +245,7 @@ export const MobileMessageItem = memo(function MobileMessageItem(props: MobileMe
   const [preview, setPreview] = useState<{ id: string; version?: number; title: string } | null>(null);
 
   const classified = classifyTimelineMessage(msg, {
+    agentMap: agentById,
     topicExternalKey,
     groupMembers,
     locale: resolvedLocale,
@@ -256,6 +264,10 @@ export const MobileMessageItem = memo(function MobileMessageItem(props: MobileMe
         topicId={topicId}
         agents={effectiveMentionAgents}
         agentMap={agentById}
+        onTightenFriendPolicy={async (deviceId) => {
+          await api.updateFriend(deviceId, { replyPolicy: "ask_before_send" });
+          onToast(L("已切回「发送前问我」", "Switched to \"Ask before sending\""));
+        }}
         onOpenFile={onOpenFile}
         onOpenLightbox={onOpenLightbox}
         onFillComposer={onFillComposer}
@@ -310,7 +322,7 @@ export const MobileMessageItem = memo(function MobileMessageItem(props: MobileMe
       />
     );
   }
-  if (classified.kind === "group_cat" || classified.kind === "group_human") {
+  if (classified.kind === "dispatch" || classified.kind === "group_cat" || classified.kind === "group_human") {
     return (
       <MobileGroupMessage
         {...shared}
@@ -396,6 +408,8 @@ function MobileDmEntryCard({
     : "";
   const peerLabel = dm.peerTopicTitle || dm.peerTopicId || "";
   const isFriendDM = isFriendDMMessage(dm);
+  const showAutoAllowBadge = isAutoAuthorizedFriendOutbound(dm);
+  const friendDeviceId = showAutoAllowBadge ? extractFriendDeviceId(dm) : "";
   const peerChip = dm.peerTopicId ? (
     isFriendDM ? (
       <FriendPeerTopicChip className="m-dm-peer-btn"
@@ -420,7 +434,21 @@ function MobileDmEntryCard({
           </span>
           {dm.peerDirection === "out" && peerChip}
         </span>
-        <span className="m-msg-agent-time">{formatMsgTime(dm.createdAt)}</span>
+        <span className="friend-glass-right">
+          {showAutoAllowBadge && (
+            <AutoAllowWarningBadge
+              kind="friend"
+              onTighten={
+                friendDeviceId
+                  ? async () => {
+                      await api.updateFriend(friendDeviceId, { replyPolicy: "ask_before_send" });
+                    }
+                  : undefined
+              }
+            />
+          )}
+          <span className="m-msg-agent-time">{formatMsgTime(dm.createdAt)}</span>
+        </span>
       </div>
       {dm.content && (
         <div className="m-dm-item-body">

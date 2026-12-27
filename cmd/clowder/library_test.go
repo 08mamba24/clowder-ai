@@ -88,4 +88,42 @@ func TestLibraryCLIWorkflow(t *testing.T) {
 	if !strings.Contains(restoreOut, library.UserProfileSetID) {
 		t.Fatalf("unexpected restore output:\n%s", restoreOut)
 	}
+
+	// 6. MCP cleanup + off/rm --cleanup-external (and non-zero exit on cleanup failure)
+	run("", "mcp", "off", "demo", "--cleanup-external")
+	cleanupOut := run("", "mcp", "cleanup", "demo", "--json")
+	if !strings.Contains(cleanupOut, `"name": "demo"`) {
+		t.Fatalf("unexpected mcp cleanup json:\n%s", cleanupOut)
+	}
+	claudePath := filepath.Join(home, ".claude.json")
+	_ = os.WriteFile(claudePath, []byte(`{"mcpServers":{"demo":{"command":"npx","args":["-y","demo-mcp"],"env":{"FOO":"bar"}}}}`+"\n"), 0o600)
+	blocker := filepath.Join(home, ".clowder-l", "library", "backups")
+	_ = os.RemoveAll(blocker)
+	if err := os.WriteFile(blocker, []byte("block"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var failBuf bytes.Buffer
+	if err := runLibraryWithManager(mgr, []string{"mcp", "cleanup", "demo"}, strings.NewReader(""), &failBuf); err == nil {
+		t.Fatalf("expected non-zero error on cleanup failure, out=%s", failBuf.String())
+	}
+	_ = os.Remove(blocker)
+	run("", "mcp", "rm", "demo", "--cleanup-external")
+
+	// 7. Reject misplaced "router" subcommand under instructions/skill (only valid under mcp).
+	for _, bad := range [][]string{{"instructions", "router"}, {"skill", "router"}} {
+		var errBuf bytes.Buffer
+		if err := runLibraryWithManager(mgr, bad, strings.NewReader(""), &errBuf); err == nil {
+			t.Fatalf("expected unknown subcommand error for %v, got nil (out=%s)", bad, errBuf.String())
+		}
+	}
+
+	// 8. MCP add with "--" passthrough args + project overrides.
+	run("", "mcp", "add", "dash", "--agents", "claude", "--", "demo-bin", "--flag-x")
+	if got := run("", "mcp", "show", "dash"); !strings.Contains(got, `"--flag-x"`) {
+		t.Fatalf("expected --flag-x preserved after --:\n%s", got)
+	}
+	projDir := t.TempDir()
+	run("", "project", "add", projDir)
+	run("", "project", "skill", projDir, "cli-skill", "all")
+	run("", "project", "mcp", projDir, "dash", "claude")
 }

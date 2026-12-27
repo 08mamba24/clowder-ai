@@ -17,6 +17,7 @@ import {
   updateBrowserAttentionBadge,
   type NotificationPrefs,
 } from "../lib/notifications";
+import { isImeComposing } from "../lib/ime";
 import { openQuickBrowserLink } from "../lib/openRouter";
 import { getStyleCopy } from "../lib/uiStyle";
 
@@ -32,7 +33,6 @@ export interface UseDesktopWindowAndBadgesOptions {
 }
 
 function useWindowFocusAndShortcuts(onToggleSearch: () => void) {
-  const [windowFixed, setWindowFixed] = useState(false);
   const [windowFocused, setWindowFocused] = useState<boolean>(() => {
     if (typeof document === "undefined") return true;
     if (isDesktopApp()) return document.visibilityState === "visible";
@@ -54,7 +54,6 @@ function useWindowFocusAndShortcuts(onToggleSearch: () => void) {
       };
       const applyNativeState = (st: { maximised: boolean; fullscreen: boolean; focused: boolean } | null) => {
         if (!active || !st) return;
-        setWindowFixed(st.maximised || st.fullscreen);
         nativeFocused = st.focused;
         sync();
       };
@@ -101,6 +100,7 @@ function useWindowFocusAndShortcuts(onToggleSearch: () => void) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         onToggleSearchRef.current();
@@ -120,7 +120,7 @@ function useWindowFocusAndShortcuts(onToggleSearch: () => void) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  return { windowFixed, windowFocused, windowFocusedRef };
+  return { windowFocused, windowFocusedRef };
 }
 
 function useBadgeSyncEffects(params: {
@@ -176,7 +176,7 @@ export function useDesktopWindowAndBadges({
   resolvedLocale,
   onToggleSearch,
 }: UseDesktopWindowAndBadgesOptions) {
-  const { windowFixed, windowFocused, windowFocusedRef } = useWindowFocusAndShortcuts(onToggleSearch);
+  const { windowFocused, windowFocusedRef } = useWindowFocusAndShortcuts(onToggleSearch);
 
   const inboxPendingCount = useMemo(
     () => buildInboxPendingEntries(pendingApprovals, topics).length,
@@ -206,7 +206,6 @@ export function useDesktopWindowAndBadges({
   }, [pendingApprovals]);
 
   return {
-    windowFixed,
     windowFocused,
     windowFocusedRef,
     activeViewedTopicId,

@@ -24,19 +24,37 @@ func (s *Server) SetAccountsManager(mgr *accounts.Manager) {
 	if mgr == nil {
 		return
 	}
-	mgr.OnSwitch(func(adapter string) {
-		s.ClearAdapterAuthFailures(adapter)
-		s.ClearAdapterQuotaExhaustions(adapter)
-		if s.store != nil {
-			_ = s.store.ClearUnboundAdapterSessions(context.Background(), adapter)
+	mgr.OnSwitch(func(ev accounts.SwitchEvent) {
+		adapter := ev.Adapter
+		if ev.AccountID != "" && ev.Reason == accounts.SwitchReasonCredentialRefresh {
+			s.ClearAccountAuthFailure(adapter, ev.AccountID)
+			s.ClearAccountQuotaExhaustion(adapter, ev.AccountID)
+		} else {
+			s.ClearAdapterAuthFailures(adapter)
+			s.ClearAdapterQuotaExhaustions(adapter)
 		}
-		s.invalidateHarnessesCache()
+		switch ev.Reason {
+		case accounts.SwitchReasonActiveSwitch, accounts.SwitchReasonProviderChange:
+			if s.store != nil {
+				affected, deleted, err := s.store.ClearUnboundAdapterSessions(context.Background(), adapter)
+				if err != nil {
+					log.Printf("accounts: clear unbound sessions failed adapter=%s reason=%s affected_agents=%d deleted_sessions=%d err=%v", adapter, ev.Reason, affected, deleted, err)
+				} else {
+					log.Printf("accounts: cleared unbound sessions adapter=%s reason=%s affected_agents=%d deleted_sessions=%d", adapter, ev.Reason, affected, deleted)
+				}
+			}
+		default:
+			log.Printf("accounts: preserved unbound sessions adapter=%s reason=%s affected_agents=0 deleted_sessions=0", adapter, ev.Reason)
+		}
+		shouldRefresh := s.supersedeHarnessesProbeForAdapter(adapter)
 		if s.quotas != nil {
 			s.quotas.InvalidateProvider(adapter)
 			s.quotas.TriggerBackgroundRefresh(adapter, true)
 		}
 		s.publishAgentsChanged(context.Background(), nil)
-		s.triggerAsyncHarnessRefresh(true, 12*time.Second)
+		if shouldRefresh {
+			s.triggerAsyncHarnessRefresh(true, 12*time.Second)
+		}
 	})
 	if s.webSearch != nil {
 		s.webSearch.SetCodexAuthProvider(mgr.BestCodexAuth)
@@ -440,7 +458,9 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	s.harnessState.autoProvisionMu.Lock()
 	_ = s.store.ClearAgentAccountID(r.Context(), id)
+	s.harnessState.autoProvisionMu.Unlock()
 	s.publishAgentsChanged(r.Context(), nil)
 	s.publishEnrichedUsageQuotas(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{

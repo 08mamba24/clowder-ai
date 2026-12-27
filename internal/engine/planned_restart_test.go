@@ -375,6 +375,7 @@ func TestPlannedRestartParallel(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"reverse", "stagger", "human", "paused", "invalid", "late", "backfill", "summarized", "ping", "approval", "approvalFinished", "resolved", "handoff", "missing", "user", "archive", "cancel", "stop", "clear", "endless", "endlessFallback"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			started := make(chan string, 4)
 			releases := map[string]chan struct{}{"codex": make(chan struct{}), "gemini": make(chan struct{}), "extra": make(chan struct{})}
@@ -499,10 +500,7 @@ func TestPlannedRestartParallel(t *testing.T) {
 							t.Error("lead ran before summary")
 						}
 						cur, _ := st.GetTopic(ctx, tp.ID)
-						cur.EndlessMode = false
-						if _, err := st.UpdateTopic(ctx, cur); err != nil {
-							t.Error(err)
-						}
+						_, _ = st.SetTopicEndlessMode(ctx, cur.ID, false)
 					}
 				} else {
 					workers.Add(1)
@@ -550,8 +548,10 @@ func TestPlannedRestartParallel(t *testing.T) {
 				}
 				cur, _ := st.GetTopic(ctx, tp.ID)
 				cur.Archived = scenario == "archive"
-				cur.EndlessMode = strings.HasPrefix(scenario, "endless")
 				if _, err := st.UpdateTopic(ctx, cur); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.SetTopicEndlessMode(ctx, tp.ID, strings.HasPrefix(scenario, "endless")); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -561,10 +561,10 @@ func TestPlannedRestartParallel(t *testing.T) {
 			if scenario == "cancel" || scenario == "stop" {
 				waitUntil(t, 5*time.Second, func() bool { return workers.Load() == 2 }, "resumed workers")
 				if scenario == "stop" {
-					next.CancelRunningKeepQueue(tp.ID, "")
+					next.StopRunning(tp.ID, "")
 				} else {
 					for _, id := range targets {
-						next.CancelRunningKeepQueue(tp.ID, id)
+						next.StopRunning(tp.ID, id)
 					}
 				}
 			}

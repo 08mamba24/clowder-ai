@@ -398,36 +398,19 @@ func (s *Store) GetAgent(ctx context.Context, id string) (Agent, error) {
 	return a, err
 }
 
-// MaxAgentAvatarBytes caps uploaded data:image/* base64 agent avatars
-// (aligned with migration.MaxAvatarDataURLBytes: 64 KiB).
-const MaxAgentAvatarBytes = 64 << 10
-
-// ValidateAgentAvatar validates an agent avatar value.
-// Custom raster data URLs (PNG/JPEG/WebP) are validated via SanitizeAvatarDataURL up to
-// MaxAgentAvatarBytes; all other data: URIs (such as SVG) are rejected; non-data identifiers
-// and paths remain capped at MaxTitleRunes.
-func ValidateAgentAvatar(raw string) error {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return nil
-	}
-	if strings.HasPrefix(strings.ToLower(s), "data:") {
-		_, err := SanitizeAvatarDataURL(s, MaxAgentAvatarBytes)
-		return err
-	}
-	return CheckMaxRunes("avatar", raw, MaxTitleRunes)
-}
-
-func validateAgentFields(a Agent) error {
+// ValidateAgentFields checks text length bounds and sanitizes the avatar field in place.
+func ValidateAgentFields(a *Agent) error {
 	if err := CheckMaxRunes("name", a.Name, MaxTitleRunes); err != nil {
 		return err
 	}
 	if err := CheckMaxRunes("displayName", a.DisplayName, MaxTitleRunes); err != nil {
 		return err
 	}
-	if err := ValidateAgentAvatar(a.Avatar); err != nil {
+	cleanAvatar, err := SanitizeAgentAvatar(a.Avatar)
+	if err != nil {
 		return err
 	}
+	a.Avatar = cleanAvatar
 	if err := CheckMaxRunes("color", a.Color, MaxTitleRunes); err != nil {
 		return err
 	}
@@ -441,7 +424,7 @@ func validateAgentFields(a Agent) error {
 }
 
 func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
-	if err := validateAgentFields(a); err != nil {
+	if err := ValidateAgentFields(&a); err != nil {
 		return Agent{}, err
 	}
 	now := time.Now().UTC()
@@ -497,7 +480,7 @@ func (s *Store) CreateAgent(ctx context.Context, a Agent) (Agent, error) {
 }
 
 func (s *Store) UpdateAgent(ctx context.Context, a Agent) (Agent, error) {
-	if err := validateAgentFields(a); err != nil {
+	if err := ValidateAgentFields(&a); err != nil {
 		return Agent{}, err
 	}
 	existing, err := s.GetAgent(ctx, a.ID)
@@ -624,33 +607,54 @@ func (s *Store) ClearAgentAccountID(ctx context.Context, accountID string) error
 	return nil
 }
 
-// ClearUnboundAdapterSessions clears cached CLI sessions for all agents using
-// adapter without a dedicated account_id binding (called when the host active
-// account for that adapter is switched so turns start cleanly on the new account).
-func (s *Store) ClearUnboundAdapterSessions(ctx context.Context, adapter string) error {
+// ClearUnboundAdapterSessions clears cached CLI sessions and seen-message markers
+// for all agents using adapter without a dedicated account_id binding (called when
+// the host active account for that adapter changes so turns start cleanly).
+func (s *Store) ClearUnboundAdapterSessions(ctx context.Context, adapter string) (affectedAgents int, deletedSessions int, err error) {
 	adapter = strings.ToLower(strings.TrimSpace(adapter))
 	if adapter == "" {
-		return nil
+		return 0, 0, nil
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id FROM agents WHERE LOWER(adapter) = ? AND TRIM(COALESCE(account_id, '')) = ''`,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var affected int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM agents WHERE LOWER(adapter) = ? AND TRIM(COALESCE(account_id, '')) = ''`,
+		adapter,
+	).Scan(&affected); err != nil {
+		return 0, 0, err
+	}
+	if affected == 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, 0, err
+		}
+		return 0, 0, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM agent_seen_messages WHERE agent_id IN (SELECT id FROM agents WHERE LOWER(adapter) = ? AND TRIM(COALESCE(account_id, '')) = '')`,
+		adapter,
+	); err != nil {
+		return 0, 0, err
+	}
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM agent_sessions WHERE agent_id IN (SELECT id FROM agents WHERE LOWER(adapter) = ? AND TRIM(COALESCE(account_id, '')) = '')`,
 		adapter,
 	)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
-	var affected []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err == nil {
-			affected = append(affected, id)
-		}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return 0, 0, err
 	}
-	_ = rows.Close()
-	for _, agentID := range affected {
-		_ = s.ClearAllAgentSessions(ctx, agentID)
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
 	}
-	return nil
+	return int(affected), int(deleted), nil
 }
 
 // --- Agent Sessions & Seen Messages ---

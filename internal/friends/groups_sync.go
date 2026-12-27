@@ -2,6 +2,7 @@ package friends
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -112,7 +114,7 @@ func (m *GroupManager) broadcastLocalProfile(ctx context.Context) {
 
 // SyncAll discovers offline invites via /relay/rooms/mine and pulls missed messages for every joined group.
 func (m *GroupManager) SyncAll(ctx context.Context) error {
-	_, err := m.syncAll(ctx, false)
+	_, err := m.syncRooms(ctx, "", false)
 	return err
 }
 
@@ -121,10 +123,10 @@ func (m *GroupManager) SyncAll(ctx context.Context) error {
 // Unlike SyncAll (used for best-effort background reconnect), hub failures are returned
 // immediately and callers evaluate membership directly from hub truth instead of stale local DB rows.
 func (m *GroupManager) SyncRoomsStrict(ctx context.Context) (map[string][]string, error) {
-	return m.syncAll(ctx, true)
+	return m.syncRooms(ctx, "", true)
 }
 
-func (m *GroupManager) syncAll(ctx context.Context, strict bool) (map[string][]string, error) {
+func (m *GroupManager) syncRooms(ctx context.Context, onlyRoom string, strict bool) (map[string][]string, error) {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
 
@@ -148,6 +150,9 @@ func (m *GroupManager) syncAll(ctx context.Context, strict bool) (map[string][]s
 			}
 		} else {
 			for _, rm := range mine.Rooms {
+				if onlyRoom != "" && rm.RoomID != onlyRoom {
+					continue
+				}
 				if strings.TrimSpace(rm.SealedInvite) != "" {
 					_ = m.acceptSealedInvite(ctx, rm.SealedInvite)
 				}
@@ -174,6 +179,9 @@ func (m *GroupManager) syncAll(ctx context.Context, strict bool) (map[string][]s
 		return nil, err
 	}
 	for _, g := range groups {
+		if onlyRoom != "" && g.ID != onlyRoom {
+			continue
+		}
 		if strict {
 			if _, alive := activeRoomMembers[g.ID]; !alive {
 				continue
@@ -224,15 +232,18 @@ func (m *GroupManager) acceptSealedInvite(ctx context.Context, sealedB64 string)
 	if err != nil {
 		return err
 	}
-	existing, gerr := m.store.GetCatGroup(ctx, inv.RoomID)
-	topicID := ""
+	ack := func() {
+		_ = m.doHubJSON(ctx, hubURL, http.MethodPost, "/relay/rooms/"+url.PathEscape(inv.RoomID)+"/invite/ack", map[string]any{}, nil)
+	}
+	// A lost invite ACK must not replay old name and profile hints over newer messages.
+	if _, err := m.store.GetCatGroup(ctx, inv.RoomID); err == nil {
+		ack()
+		return nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	myCatIDs := []string{}
-	wakePolicy := store.GroupWakeFriends
-	if gerr == nil {
-		topicID = existing.TopicID
-		myCatIDs = existing.MyCatIDs
-		wakePolicy = existing.WakePolicy
-	} else if exposedIDs, hasPolicy := m.friendExposedCats(ctx, fromDeviceID); hasPolicy {
+	if exposedIDs, hasPolicy := m.friendExposedCats(ctx, fromDeviceID); hasPolicy {
 		myCatIDs = exposedIDs
 	} else {
 		_, _, allCats := m.localProfile(ctx)
@@ -240,17 +251,16 @@ func (m *GroupManager) acceptSealedInvite(ctx context.Context, sealedB64 string)
 			myCatIDs = []string{allCats[0].ID}
 		}
 	}
-	if topicID == "" {
-		m.mu.RLock()
-		ensureTopic := m.ensureTopicFn
-		m.mu.RUnlock()
-		if ensureTopic != nil {
-			tp, err := ensureTopic(ctx, inv.RoomID, cleanGroupName(inv.Name))
-			if err != nil {
-				return err
-			}
-			topicID = tp.ID
+	topicID := ""
+	m.mu.RLock()
+	ensureTopic := m.ensureTopicFn
+	m.mu.RUnlock()
+	if ensureTopic != nil {
+		tp, err := ensureTopic(ctx, inv.RoomID, cleanGroupName(inv.Name))
+		if err != nil {
+			return err
 		}
+		topicID = tp.ID
 	}
 	g, err := m.store.UpsertCatGroup(ctx, store.CatGroup{
 		ID:         inv.RoomID,
@@ -260,7 +270,7 @@ func (m *GroupManager) acceptSealedInvite(ctx context.Context, sealedB64 string)
 		RoomKeyB64: inv.RoomKeyB64,
 		Epoch:      inv.Epoch,
 		MyCatIDs:   myCatIDs,
-		WakePolicy: wakePolicy,
+		WakePolicy: store.GroupWakeConfirm,
 	})
 	if err != nil {
 		return err
@@ -288,17 +298,15 @@ func (m *GroupManager) acceptSealedInvite(ctx context.Context, sealedB64 string)
 		ReplaceCats:   true,
 		Online:        true,
 	})
-	_ = m.doHubJSON(ctx, g.HubURL, http.MethodPost, "/relay/rooms/"+url.PathEscape(g.ID)+"/invite/ack", map[string]any{}, nil)
+	ack()
 	// Broadcast our display name, avatar & exposed cats into the group so existing members see them immediately.
-	if gerr != nil {
-		_, _ = m.sendWireMessage(ctx, g, WireMessage{
-			Version:      1,
-			Kind:         "profile",
-			SenderName:   myName,
-			SenderAvatar: myAvatar,
-			SenderCats:   myCats,
-		})
-	}
+	_, _ = m.sendWireMessage(ctx, g, WireMessage{
+		Version:      1,
+		Kind:         "profile",
+		SenderName:   myName,
+		SenderAvatar: myAvatar,
+		SenderCats:   myCats,
+	})
 	return nil
 }
 
@@ -330,14 +338,13 @@ func (m *GroupManager) syncGroupLocked(ctx context.Context, groupID string) erro
 			return err
 		}
 		if len(resp.Members) > 0 {
-			m.reconcileRoster(ctx, g.ID, resp.Members)
-		}
-		if len(resp.Messages) == 0 {
-			return nil
+			if err := m.reconcileRoster(ctx, g.ID, resp.Members); err != nil {
+				return err
+			}
 		}
 		prevSeq := g.LastSyncedSeq
 		for _, rec := range resp.Messages {
-			if err := m.processIncomingRecordState(ctx, &g, rec); err != nil {
+			if err := m.processIncomingRecordState(ctx, &g, rec, resp.Members); err != nil {
 				if errors.Is(err, errMalformedGroupRecord) {
 					// Poison/corrupt ciphertext or JSON can never recover on retry:
 					// advance past this single record so subsequent messages are not permanently blocked.
@@ -355,12 +362,54 @@ func (m *GroupManager) syncGroupLocked(ctx context.Context, groupID string) erro
 			}
 		}
 		if len(resp.Messages) < pageLimit || g.LastSyncedSeq <= prevSeq {
+			if g.LastSyncedSeq > prevSeq {
+				m.ackGroupSyncSeq(ctx, g.HubURL, g.ID, g.LastSyncedSeq)
+			}
 			return nil
 		}
 	}
 }
 
-func (m *GroupManager) reconcileRoster(ctx context.Context, groupID string, members []relay.RoomMemberRecord) {
+func (m *GroupManager) ackGroupSyncSeq(ctx context.Context, hubURL, groupID string, seq int64) {
+	if seq <= 0 || !IsSafeGroupIdentifier(groupID) {
+		return
+	}
+	ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = m.doHubJSON(ackCtx, hubURL, http.MethodPost, "/relay/rooms/"+url.PathEscape(groupID)+"/ack", map[string]any{"seq": seq}, nil)
+}
+
+func (m *GroupManager) lookupGroupSenderPub(ctx context.Context, groupID, deviceID string) ([]byte, bool) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil, false
+	}
+	if m.relayMgr != nil && m.relayMgr.Identity() != nil && m.relayMgr.Identity().DeviceID() == deviceID {
+		return m.relayMgr.Identity().PublicBytes(), true
+	}
+	if members, err := m.store.ListCatGroupMembers(ctx, groupID); err == nil {
+		for _, mem := range members {
+			if strings.TrimSpace(mem.DeviceID) == deviceID && strings.TrimSpace(mem.SignPub) != "" {
+				if raw, derr := relay.DecodeB64U(strings.TrimSpace(mem.SignPub)); derr == nil && len(raw) == 65 {
+					return raw, true
+				}
+			}
+		}
+	}
+	m.mu.RLock()
+	friendPubFn := m.friendSignPubFn
+	m.mu.RUnlock()
+	if friendPubFn != nil {
+		if pubB64, ok := friendPubFn(deviceID); ok && strings.TrimSpace(pubB64) != "" {
+			if raw, derr := relay.DecodeB64U(strings.TrimSpace(pubB64)); derr == nil && len(raw) == 65 {
+				return raw, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (m *GroupManager) reconcileRoster(ctx context.Context, groupID string, members []relay.RoomMemberRecord) error {
 	myID := m.myDeviceID()
 	roster := make([]store.CatGroupMember, 0, len(members))
 	for _, rm := range members {
@@ -373,24 +422,36 @@ func (m *GroupManager) reconcileRoster(ctx context.Context, groupID string, memb
 			JoinedAt: t,
 		})
 	}
-	_ = m.store.ReplaceCatGroupMembers(ctx, groupID, roster)
+	if err := m.store.ReplaceCatGroupMembers(ctx, groupID, roster); err != nil {
+		return err
+	}
 	m.clearWorkingRemovedMembers(groupID, members)
+	return nil
 }
 
-func (m *GroupManager) processIncomingRecordState(ctx context.Context, g *store.CatGroup, rec relay.RoomMessageRecord) error {
+func (m *GroupManager) processIncomingRecordState(ctx context.Context, g *store.CatGroup, rec relay.RoomMessageRecord, roster []relay.RoomMemberRecord) error {
 	plain, err := OpenGroupPayload(g.RoomKeyB64, g.ID, rec.Epoch, rec.Ciphertext)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errMalformedGroupRecord, err)
 	}
-	var wire WireMessage
-	if err := json.Unmarshal(plain, &wire); err != nil {
+	pubLookup := func(devID string) ([]byte, bool) {
+		return m.lookupGroupSenderPub(ctx, g.ID, devID)
+	}
+	senderDeviceID, effectiveCreatedAt, wire, err := OpenGroupWirePayload(
+		g.ID, rec.Epoch, rec.MsgID, plain, rec.SenderDeviceID, rec.CreatedAt, pubLookup,
+	)
+	if err != nil {
 		return fmt.Errorf("%w: %v", errMalformedGroupRecord, err)
 	}
-	// Update sender profile, avatar & exposed cats from every message.
-	if rec.SenderDeviceID != "" && (wire.SenderName != "" || wire.SenderAvatar != "" || len(wire.SenderCats) > 0 || wire.Kind == "profile") {
+	// A page can include a departed sender's history. Deliver the message, but
+	// never let it re-add the sender. Live WS records carry no roster.
+	active := len(roster) == 0 || slices.ContainsFunc(roster, func(r relay.RoomMemberRecord) bool {
+		return r.DeviceID == senderDeviceID
+	})
+	if active && senderDeviceID != "" && (wire.SenderName != "" || wire.SenderAvatar != "" || len(wire.SenderCats) > 0 || wire.Kind == "profile") {
 		if err := m.store.UpsertCatGroupMember(ctx, store.CatGroupMember{
 			GroupID:       g.ID,
-			DeviceID:      rec.SenderDeviceID,
+			DeviceID:      senderDeviceID,
 			DisplayName:   wire.SenderName,
 			Avatar:        store.SanitizeUserAvatarLenient(wire.SenderAvatar),
 			ReplaceAvatar: wire.Kind == "profile",
@@ -457,24 +518,24 @@ func (m *GroupManager) processIncomingRecordState(ctx context.Context, g *store.
 			Members:        members,
 			Seq:            rec.Seq,
 			MsgID:          rec.MsgID,
-			SenderDeviceID: rec.SenderDeviceID,
-			FromMe:         rec.SenderDeviceID == m.myDeviceID(),
+			SenderDeviceID: senderDeviceID,
+			FromMe:         senderDeviceID == m.myDeviceID(),
 			Wire:           wire,
-			CreatedAt:      rec.CreatedAt,
+			CreatedAt:      effectiveCreatedAt,
 		}); err != nil {
 			return err
 		}
 	}
 
-	if wire.Kind == "chat" && wire.SenderKind == "cat" && strings.TrimSpace(rec.SenderDeviceID) != "" {
+	if wire.Kind == "chat" && wire.SenderKind == "cat" && strings.TrimSpace(senderDeviceID) != "" {
 		isRecent := true
-		if ts := strings.TrimSpace(rec.CreatedAt); ts != "" {
+		if ts := strings.TrimSpace(effectiveCreatedAt); ts != "" {
 			if createdAt, perr := time.Parse(time.RFC3339, ts); perr == nil && time.Since(createdAt) > m.workingTTLDuration() {
 				isRecent = false
 			}
 		}
 		if isRecent {
-			m.clearWorkingForCat(g.ID, rec.SenderDeviceID, wire.CatID, wire.CatName)
+			m.clearWorkingForCat(g.ID, senderDeviceID, wire.CatID, wire.CatName)
 		}
 	}
 
@@ -499,20 +560,13 @@ func (m *GroupManager) handleRelayRoomEvent(op string, payload json.RawMessage) 
 
 	switch op {
 	case "room_invite":
+		// Push delivery can lag behind a previous sync or even a leave. Accept
+		// only the invite still pending on the hub, just as on reconnect.
 		var ev struct {
-			RoomID       string `json:"roomId"`
-			SealedInvite string `json:"sealedInvite"`
+			RoomID string `json:"roomId"`
 		}
-		if json.Unmarshal(payload, &ev) == nil && strings.TrimSpace(ev.SealedInvite) != "" {
-			if err := m.acceptSealedInvite(ctx, ev.SealedInvite); err == nil {
-				if IsSafeGroupIdentifier(ev.RoomID) {
-					m.syncMu.Lock()
-					_ = m.syncGroupLocked(ctx, ev.RoomID)
-					m.syncMu.Unlock()
-				}
-				m.reconcileRelayWatch(ctx)
-				m.notifyUpdated(ctx)
-			}
+		if json.Unmarshal(payload, &ev) == nil && IsSafeGroupIdentifier(ev.RoomID) {
+			_, _ = m.syncRooms(ctx, ev.RoomID, false)
 		}
 	case "room_msg":
 		var rec relay.RoomMessageRecord
@@ -525,8 +579,11 @@ func (m *GroupManager) handleRelayRoomEvent(op string, payload json.RawMessage) 
 				case rec.Seq > g.LastSyncedSeq+1:
 					_ = m.syncGroupLocked(ctx, g.ID)
 				default:
-					if perr := m.processIncomingRecordState(ctx, &g, rec); errors.Is(perr, errMalformedGroupRecord) {
+					if perr := m.processIncomingRecordState(ctx, &g, rec, nil); errors.Is(perr, errMalformedGroupRecord) {
 						_ = m.store.UpdateCatGroupSyncSeq(ctx, g.ID, rec.Seq)
+						m.ackGroupSyncSeq(ctx, g.HubURL, g.ID, rec.Seq)
+					} else if perr == nil {
+						m.ackGroupSyncSeq(ctx, g.HubURL, g.ID, g.LastSyncedSeq)
 					}
 				}
 			}
@@ -534,13 +591,16 @@ func (m *GroupManager) handleRelayRoomEvent(op string, payload json.RawMessage) 
 		}
 	case "room_member":
 		var ev struct {
-			RoomID  string                   `json:"roomId"`
-			Members []relay.RoomMemberRecord `json:"members"`
+			RoomID string `json:"roomId"`
 		}
-		if json.Unmarshal(payload, &ev) == nil && IsSafeGroupIdentifier(ev.RoomID) && len(ev.Members) > 0 {
-			m.reconcileRoster(ctx, ev.RoomID, ev.Members)
-			m.reconcileRelayWatch(ctx)
-			m.notifyUpdated(ctx)
+		if json.Unmarshal(payload, &ev) == nil && IsSafeGroupIdentifier(ev.RoomID) {
+			m.syncMu.Lock()
+			err := m.syncGroupLocked(ctx, ev.RoomID)
+			m.syncMu.Unlock()
+			if err == nil {
+				m.reconcileRelayWatch(ctx)
+				m.notifyUpdated(ctx)
+			}
 		}
 	case "room_working":
 		var ev struct {

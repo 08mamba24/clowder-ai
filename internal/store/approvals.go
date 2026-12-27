@@ -53,6 +53,15 @@ func validateApprovalFields(a Approval) error {
 	return nil
 }
 
+// ActionFeedbackDraft is the built-in approval action for proposing a redacted
+// feedback draft that opens the existing Settings → Feedback dialog for human review.
+const ActionFeedbackDraft = "feedback.draft"
+
+var (
+	ErrApprovalPendingDuplicate = errors.New("pending approval already exists for topic")
+	ErrApprovalTopicRejected    = errors.New("approval previously rejected for topic")
+)
+
 func (s *Store) CreateApproval(ctx context.Context, a Approval) (Approval, error) {
 	if err := validateApprovalFields(a); err != nil {
 		return Approval{}, err
@@ -89,7 +98,7 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval) (Approval, error
 	a.CreatedAt = now
 	a.UpdatedAt = now
 
-	_, err := s.db.ExecContext(ctx, `
+	const insertCols = `
 		INSERT INTO approvals (
 			id, topic_id, source_message_id, card_message_id,
 			agent_id, agent_name, kind, action_type, action_label,
@@ -97,7 +106,8 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval) (Approval, error
 			allow_note, status, chosen_option, decision_reason,
 			decided_by, decided_at, exec_status, exec_result_json,
 			exec_summary, exec_error, wake_policy, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		)`
+	args := []any{
 		a.ID, a.TopicID, a.SourceMessageID, a.CardMessageID,
 		a.AgentID, a.AgentName, string(a.Kind), a.ActionType, a.ActionLabel,
 		a.Title, a.Summary, a.PayloadJSON, marshalJSON(a.Preview, "[]"), marshalJSON(a.Options, "[]"),
@@ -105,9 +115,39 @@ func (s *Store) CreateApproval(ctx context.Context, a Approval) (Approval, error
 		a.DecidedBy, "", string(a.ExecStatus), a.ExecResultJSON,
 		a.ExecSummary, a.ExecError, string(a.WakePolicy),
 		formatSortableTimestamp(now), formatSortableTimestamp(now),
-	)
+	}
+	var query string
+	if a.ActionType == ActionFeedbackDraft {
+		query = insertCols + `
+			SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			WHERE NOT EXISTS (
+				SELECT 1 FROM approvals WHERE topic_id = ? AND action_type = ? AND status = 'pending'
+			) AND NOT EXISTS (
+				SELECT 1 FROM approvals WHERE topic_id = ? AND action_type = ? AND status = 'rejected'
+			)`
+		args = append(args, a.TopicID, ActionFeedbackDraft, a.TopicID, ActionFeedbackDraft)
+	} else {
+		query = insertCols + ` VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	}
+
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return Approval{}, err
+	}
+	if a.ActionType == ActionFeedbackDraft {
+		if n, _ := res.RowsAffected(); n == 0 {
+			var pendingCount int
+			if qErr := s.db.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM approvals WHERE topic_id = ? AND action_type = ? AND status = 'pending'`,
+				a.TopicID, ActionFeedbackDraft,
+			).Scan(&pendingCount); qErr != nil {
+				return Approval{}, qErr
+			}
+			if pendingCount > 0 {
+				return Approval{}, ErrApprovalPendingDuplicate
+			}
+			return Approval{}, ErrApprovalTopicRejected
+		}
 	}
 	return s.GetApproval(ctx, a.ID)
 }
@@ -123,6 +163,27 @@ func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
 		return Approval{}, ErrNotFound
 	}
 	return a, err
+}
+
+// LatestAutoEvolutionApproval returns the newest successful auto evolution record
+// for one target/field using the status/created index and bounded LIMIT 1.
+func (s *Store) LatestAutoEvolutionApproval(ctx context.Context, actor, targetType, targetID, field string) (Approval, bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT `+approvalSelectCols+`
+		FROM approvals a
+		LEFT JOIN topics t ON t.id = a.topic_id
+		WHERE a.status = 'approved' AND a.action_type = 'evolution.apply' AND a.decided_by = ?
+		  AND a.exec_status = 'succeeded'
+		  AND json_extract(a.payload_json, '$.targetType') = ?
+		  AND json_extract(a.payload_json, '$.targetId') = ?
+		  AND COALESCE(json_extract(a.payload_json, '$.field'), '') = ?
+		ORDER BY a.created_at DESC, a.id DESC
+		LIMIT 1`, actor, targetType, targetID, field)
+	a, err := scanApproval(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Approval{}, false, nil
+	}
+	return a, err == nil, err
 }
 
 func (s *Store) SetApprovalCardMessage(ctx context.Context, id, cardMessageID string) error {
@@ -199,7 +260,13 @@ func (s *Store) ListApprovals(ctx context.Context, f ApprovalFilter) ([]Approval
 	return out, rows.Err()
 }
 
-// ResolveApprovalCAS atomically transitions an approval from pending to approved/rejected.
+// IsSkippedDecision also recognizes skips recorded by older clients.
+func (a Approval) IsSkippedDecision() bool {
+	return a.Kind == ApprovalKindDecision && (a.Status == ApprovalSkipped ||
+		(a.Status == ApprovalRejected && strings.TrimSpace(a.DecisionReason) == ""))
+}
+
+// ResolveApprovalCAS atomically settles a pending approval.
 // Returns changed=false when another caller already settled it.
 func (s *Store) ResolveApprovalCAS(
 	ctx context.Context,
@@ -207,15 +274,15 @@ func (s *Store) ResolveApprovalCAS(
 	nextStatus ApprovalStatus,
 	chosenOption string,
 	reason string,
-	decidedBy string,
+	decidedBy, attention string,
 ) (Approval, bool, error) {
 	now := formatSortableTimestamp(s.nowUTC())
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE approvals
-		SET status = ?, chosen_option = ?, decision_reason = ?, decided_by = ?, decided_at = ?, updated_at = ?
+		SET status = ?, chosen_option = ?, decision_reason = ?, decided_by = ?, decided_at = ?, updated_at = ?, attention_json = ?
 		WHERE id = ? AND status = 'pending'`,
 		string(nextStatus), strings.TrimSpace(chosenOption), strings.TrimSpace(reason),
-		strings.TrimSpace(decidedBy), now, now, id,
+		strings.TrimSpace(decidedBy), now, now, attention, id,
 	)
 	if err != nil {
 		return Approval{}, false, err
@@ -434,4 +501,101 @@ func (s *Store) UpdateApprovalResultCAS(ctx context.Context, id, expectedResultJ
 	}
 	approval, err := s.GetApproval(ctx, id)
 	return approval, true, err
+}
+
+// CancelPendingEvolutionApprovals supersedes older pending evolution.apply
+// cards for the same target/field so repeated requests never pile stale cards.
+func (s *Store) CancelPendingEvolutionApprovals(ctx context.Context, targetType, targetID, field, reason string) ([]Approval, error) {
+	ts := formatSortableTimestamp(s.nowUTC())
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE approvals
+		SET status = 'canceled', decision_reason = ?, decided_by = 'system', decided_at = ?, updated_at = ?
+		WHERE status = 'pending' AND action_type = 'evolution.apply'
+		  AND json_extract(payload_json, '$.targetType') = ?
+		  AND json_extract(payload_json, '$.targetId') = ?
+		  AND COALESCE(json_extract(payload_json, '$.field'), '') = ?`,
+		reason, ts, ts, targetType, targetID, field,
+	)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+approvalSelectCols+`
+		FROM approvals a
+		LEFT JOIN topics t ON t.id = a.topic_id
+		WHERE a.status = 'canceled' AND a.action_type = 'evolution.apply' AND a.decided_at = ?
+		  AND json_extract(a.payload_json, '$.targetType') = ?
+		  AND json_extract(a.payload_json, '$.targetId') = ?
+		  AND COALESCE(json_extract(a.payload_json, '$.field'), '') = ?
+		ORDER BY a.created_at ASC`,
+		ts, targetType, targetID, field,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var canceled []Approval
+	for rows.Next() {
+		if apr, sErr := scanApproval(rows); sErr == nil {
+			canceled = append(canceled, apr)
+		}
+	}
+	return canceled, nil
+}
+
+type ApprovalAttention struct {
+	VisibleMS        *int64 `json:"visibleMs"`
+	WorkOpened       *bool  `json:"workOpened,omitempty"`
+	ActiveTopics     int    `json:"activeTopics"`
+	PendingApprovals int    `json:"pendingApprovals"`
+}
+
+func (s *Store) CountOtherPendingApprovals(ctx context.Context, id string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM approvals WHERE status='pending' AND id<>?`, id).Scan(&n)
+	return n, err
+}
+
+type ApprovalAttentionSummary struct {
+	Kind, Load                                                string
+	Total, Valid, Unknown, Short, Recommended, Hits, Unopened int
+}
+
+func (s *Store) SummarizeApprovalAttention(ctx context.Context, days, limit int) ([]ApprovalAttentionSummary, error) {
+	// A read-only CLI can be newer than the running server.
+	sample := "NULL"
+	if s.hasTableColumn(ctx, "approvals", "attention_json") {
+		sample = "nullif(attention_json,'')"
+	}
+	rows, err := s.db.QueryContext(ctx, `WITH recent AS (
+ SELECT kind, preview_json, options_json, chosen_option, `+sample+` AS sample FROM approvals
+ WHERE decided_at >= ? AND status NOT IN ('pending','canceled') AND decided_by <> 'system:evolution-auto'
+ ORDER BY decided_at DESC LIMIT ?
+ ), cards AS (
+ SELECT CASE WHEN kind='action' THEN 'action'
+ WHEN EXISTS (SELECT 1 FROM json_each(preview_json) WHERE value->>'tone'='risk') THEN 'risk' ELSE 'decision' END AS bucket,
+ sample->>'visibleMs' AS ms, sample->>'activeTopics' AS active, sample->>'workOpened' AS opened,
+ EXISTS (SELECT 1 FROM json_each(options_json) WHERE value->>'recommended'=1) AS rec,
+ EXISTS (SELECT 1 FROM json_each(options_json) WHERE value->>'recommended'=1 AND value->>'label'=chosen_option) AS hit
+ FROM recent)
+ SELECT bucket, CASE WHEN active IS NULL THEN '?' WHEN active>=4 THEN '4+' ELSE '0-3' END,
+ count(*),count(ms),count(*)-count(ms),count(*) FILTER(WHERE ms<3000),sum(rec),sum(hit),count(*) FILTER(WHERE opened=0)
+ FROM cards GROUP BY 1,2 ORDER BY 1,2`, formatSortableTimestamp(s.nowUTC().AddDate(0, 0, -days)), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []ApprovalAttentionSummary{}
+	for rows.Next() {
+		var r ApprovalAttentionSummary
+		if err := rows.Scan(&r.Kind, &r.Load, &r.Total, &r.Valid, &r.Unknown, &r.Short, &r.Recommended, &r.Hits, &r.Unopened); err != nil {
+			return nil, err
+		}
+		result = append(result, r)
+	}
+	return result, rows.Err()
 }

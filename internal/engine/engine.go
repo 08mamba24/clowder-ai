@@ -153,10 +153,12 @@ type enginePlannedRestartState struct {
 // engineEndlessState groups endless-mode tuning and cooldown timers guarded by Engine.mu
 // (shares atomic invariants with Engine.slots and Engine.handover.shuttingDown).
 type engineEndlessState struct {
-	tuning      endlessTuning
-	timers      map[string]endlessTimerEntry
-	cancelEpoch map[string]uint64
-	timerSeq    uint64
+	tuning          endlessTuning
+	timers          map[string]endlessTimerEntry
+	cancelEpoch     map[string]uint64
+	timerSeq        uint64
+	noToolStreak    map[string]int
+	goalRefreshOpen map[string]bool
 }
 
 type accountLaunchKey struct {
@@ -185,11 +187,12 @@ type Engine struct {
 	runners     *runtime.Registry
 	broker      *Broker
 
-	cliEnv     engineCLIEnv
-	approvals  engineApprovalRegistry
-	hooks      engineHooks
-	streams    engineStreamStore
-	topicDrain engineTopicDrainLocks
+	cliEnv         engineCLIEnv
+	approvals      engineApprovalRegistry
+	approvalPolicy ApprovalCreatePolicy
+	hooks          engineHooks
+	streams        engineStreamStore
+	topicDrain     engineTopicDrainLocks
 
 	mu                      sync.Mutex
 	slots                   map[slotKey]*agentSlot
@@ -202,6 +205,7 @@ type Engine struct {
 	rateLimitRetryDelays    []time.Duration
 	rateLimitRetryDelaysSet bool
 	retryCountdownTick      time.Duration
+	stallCfg                turnStallConfig
 
 	wg            sync.WaitGroup
 	autoArchiveMu sync.Mutex
@@ -331,10 +335,13 @@ func New(st *store.Store, runners *runtime.Registry) *Engine {
 		transientRetryDelays: append([]time.Duration(nil), defaultTransientRetryDelays...),
 		rateLimitRetryDelays: append([]time.Duration(nil), defaultRateLimitRetryDelays...),
 		retryCountdownTick:   defaultRetryCountdownTick,
+		stallCfg:             defaultTurnStallConfig(),
 		endless: engineEndlessState{
-			tuning:      defaultEndlessTuning(),
-			timers:      map[string]endlessTimerEntry{},
-			cancelEpoch: map[string]uint64{},
+			tuning:          defaultEndlessTuning(),
+			timers:          map[string]endlessTimerEntry{},
+			cancelEpoch:     map[string]uint64{},
+			noToolStreak:    map[string]int{},
+			goalRefreshOpen: map[string]bool{},
 		},
 		slotCoord: engineSlotCoord{
 			pendingParallelFinals: map[string]int{},
@@ -417,6 +424,27 @@ func (e *Engine) getRetryCountdownTick() time.Duration {
 	d := e.retryCountdownTick
 	e.mu.Unlock()
 	return d
+}
+
+// SetTurnStallConfigForTest overrides the silent-turn watchdog thresholds and clock for deterministic tests.
+func (e *Engine) SetTurnStallConfigForTest(modelTimeout, toolTimeout, wakeGrace, wakeJump, checkInterval time.Duration, nowFn func() time.Time) {
+	e.mu.Lock()
+	e.stallCfg = turnStallConfig{
+		modelTimeout:  modelTimeout,
+		toolTimeout:   toolTimeout,
+		wakeGrace:     wakeGrace,
+		wakeJump:      wakeJump,
+		checkInterval: checkInterval,
+		now:           nowFn,
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) getTurnStallConfig() turnStallConfig {
+	e.mu.Lock()
+	cfg := e.stallCfg
+	e.mu.Unlock()
+	return cfg
 }
 
 // reserveAccountLaunchSlot reserves the next staggered start time for (adapter, accountID)
@@ -571,17 +599,21 @@ func (e *Engine) cancelAllWithReason(planned bool, _ string) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) ActiveAgents(topicID string) []string {
+func (e *Engine) ActiveAgents(topicID string) []string { return e.activeAgents(topicID, false) }
+
+func (e *Engine) ActivePublicAgents(topicID string) []string { return e.activeAgents(topicID, true) }
+
+func (e *Engine) activeAgents(topicID string, publicOnly bool) []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	seen := map[string]struct{}{}
 	for k, s := range e.slots {
-		if k.topicID == topicID && s.busy {
+		if k.topicID == topicID && s.busy && (!publicOnly || normalizeChannel(s.activeChannel) == store.ChannelPublic) {
 			seen[k.agentID] = struct{}{}
 		}
 	}
 	for k, list := range e.remoteSlots {
-		if k.topicID == topicID && len(list) > 0 {
+		if k.topicID == topicID && len(list) > 0 && (!publicOnly || remoteSlotsPublic(list)) {
 			seen[k.agentID] = struct{}{}
 		}
 	}
@@ -593,8 +625,21 @@ func (e *Engine) ActiveAgents(topicID string) []string {
 	return out
 }
 
+func remoteSlotsPublic(list []*remoteSlot) bool {
+	for _, rs := range list {
+		if rs != nil && normalizeChannel(rs.channel) == store.ChannelPublic {
+			return true
+		}
+	}
+	return false
+}
+
 // ActiveAgentsByTopic returns a snapshot of currently busy agent IDs grouped by topic ID.
-func (e *Engine) ActiveAgentsByTopic() map[string][]string {
+func (e *Engine) ActiveAgentsByTopic() map[string][]string { return e.activeAgentsByTopic(false) }
+
+func (e *Engine) ActivePublicAgentsByTopic() map[string][]string { return e.activeAgentsByTopic(true) }
+
+func (e *Engine) activeAgentsByTopic(publicOnly bool) map[string][]string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	byTopic := map[string]map[string]struct{}{}
@@ -607,12 +652,12 @@ func (e *Engine) ActiveAgentsByTopic() map[string][]string {
 		set[agentID] = struct{}{}
 	}
 	for k, s := range e.slots {
-		if s.busy {
+		if s.busy && (!publicOnly || normalizeChannel(s.activeChannel) == store.ChannelPublic) {
 			add(k.topicID, k.agentID)
 		}
 	}
 	for k, list := range e.remoteSlots {
-		if len(list) > 0 {
+		if len(list) > 0 && (!publicOnly || remoteSlotsPublic(list)) {
 			add(k.topicID, k.agentID)
 		}
 	}
@@ -703,7 +748,7 @@ func (e *Engine) AddTopicUpdatedHook(fn func(store.Topic)) {
 }
 
 func (e *Engine) publishTopicUpdated(tp store.Topic) {
-	tp.ActiveAgentIDs = e.ActiveAgents(tp.ID)
+	tp.ActiveAgentIDs = e.ActivePublicAgents(tp.ID)
 	ev := SSEEvent{Type: "topic_updated", Data: tp}
 	e.broker.Publish(tp.ID, ev)
 	e.broker.Publish(GlobalTopicKey, ev)

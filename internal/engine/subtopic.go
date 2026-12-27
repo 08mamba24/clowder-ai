@@ -347,6 +347,7 @@ func (e *Engine) triggerSpawnedTopicPrompt(
 	loc := e.resolvedLocale(ctx)
 	senderName := i18n.Pick(loc, "你", "You")
 	if req.FromAgent && strings.TrimSpace(req.FromAgentID) != "" {
+		// 修改署名后缀时须同步更新 internal/store/search.go 的 appendMessageSearchFilters（SQL GLOB）与 web/src/lib/messagePresentation.ts 的 dispatchByline（正则）。
 		suffix := i18n.Pick(loc, "（派生任务）", " (Spawned)")
 		if isDaily {
 			suffix = i18n.Pick(loc, "（伙伴转派）", " (Companion handoff)")
@@ -359,10 +360,18 @@ func (e *Engine) triggerSpawnedTopicPrompt(
 			senderName = strings.TrimSpace(req.FromAgentID) + suffix
 		}
 	}
+	agentID := ""
+	if req.FromAgent {
+		agentID = strings.TrimSpace(req.FromAgentID)
+		if agentID == "" {
+			agentID = "system:agent-spawn"
+		}
+	}
 	msg, mErr := e.store.CreateMessage(ctx, store.Message{
 		TopicID:    created.ID,
 		SenderType: store.SenderUser,
 		SenderName: senderName,
+		AgentID:    agentID,
 		Content:    promptText,
 		Status:     store.StatusComplete,
 	})
@@ -386,7 +395,15 @@ func (e *Engine) triggerSpawnedTopicPrompt(
 	if len(resolvedTargets) > 1 {
 		mode = ModeIdeate
 	}
-	_ = e.dispatchTargets(created.ID, resolvedTargets, mode, msg, false, "", routingNote, 0, "")
+	triggerMsg := msg
+	if req.FromAgent {
+		if fromID := strings.TrimSpace(req.FromAgentID); fromID != "" {
+			triggerMsg.SenderType, triggerMsg.AgentID = store.SenderAgent, fromID
+		} else {
+			triggerMsg.SenderType = store.SenderSystem
+		}
+	}
+	_ = e.dispatchTargets(created.ID, resolvedTargets, mode, triggerMsg, false, "", routingNote, 0, "")
 	if refreshed, gErr := e.store.GetTopic(ctx, created.ID); gErr == nil {
 		created = refreshed
 		e.publishTopicUpdated(refreshed)

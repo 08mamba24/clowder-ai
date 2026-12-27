@@ -2,6 +2,7 @@ import {
   ChevronDown,
   PanelRight,
   Pin,
+  Search,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -35,6 +36,8 @@ export interface ChatGroupContext {
   group: CatGroupView;
   myDeviceId: string;
   onOpenInvite: () => void;
+  onOpenSafetySettings?: () => void;
+  onTightenWakePolicy?: (groupId: string) => Promise<void>;
 }
 
 interface ChatTopbarProps {
@@ -53,6 +56,8 @@ interface ChatTopbarProps {
   chatRightInset: number;
   openWorkbenchTabCount: number;
   onToggleScene: () => void;
+  finderOpen?: boolean;
+  onToggleFinder?: () => void;
   onOpenFilesPanel: (openAttachPicker?: boolean) => void;
   onAttachRefProject: (projectId: string) => Promise<void>;
   onAttachRefPath: (dirPath: string) => Promise<void>;
@@ -438,6 +443,8 @@ function NormalTopbarRight({
   sceneOpen,
   openWorkbenchTabCount,
   onToggleScene,
+  finderOpen = false,
+  onToggleFinder,
   onTogglePin,
   onSetLeadAgent,
   onToggleEndless,
@@ -466,6 +473,8 @@ function NormalTopbarRight({
   sceneOpen: boolean;
   openWorkbenchTabCount: number;
   onToggleScene: () => void;
+  finderOpen?: boolean;
+  onToggleFinder?: () => void;
   onTogglePin?: () => Promise<void>;
   onSetLeadAgent: (agentId: string) => Promise<void>;
   onToggleEndless?: (enabled: boolean) => Promise<void>;
@@ -541,6 +550,7 @@ function NormalTopbarRight({
       {onTogglePin && !topic.archived && (
         <ChatPinButton pinned={Boolean(topic.pinned)} onTogglePin={onTogglePin} L={L} />
       )}
+      {onToggleFinder && <FinderToggleButton open={finderOpen} onToggle={onToggleFinder} L={L} />}
       <WorktreePopover
         topic={topic}
         agents={agents}
@@ -573,6 +583,14 @@ function NormalTopbarRight({
   );
 }
 
+function FinderToggleButton({ open, onToggle, L }: { open: boolean; onToggle: () => void; L: LocalizeFn }) {
+  return (
+    <button type="button" className={`icon-btn${open ? " is-active" : ""}`} title={L("查找本话题消息", "Find messages in topic")} aria-label={L("查找本话题消息", "Find messages in topic")} aria-pressed={open} onClick={onToggle}>
+      <Search size={14} strokeWidth={1.8} />
+    </button>
+  );
+}
+
 export function ChatTopbar({
   topic,
   projects,
@@ -589,6 +607,8 @@ export function ChatTopbar({
   chatRightInset,
   openWorkbenchTabCount,
   onToggleScene,
+  finderOpen = false,
+  onToggleFinder,
   onOpenFilesPanel,
   onAttachRefProject,
   onAttachRefPath,
@@ -674,15 +694,18 @@ export function ChatTopbar({
 
       <div className="chat-topbar-right">
         {isCompanionTopic ? (
-          <button
-            type="button"
-            className={`icon-btn${sceneOpen ? " is-active" : ""}`}
-            title={companionToggleLabel}
-            aria-label={companionToggleLabel}
-            onClick={onToggleScene}
-          >
-            <PanelRight size={15} strokeWidth={1.7} />
-          </button>
+          <>
+            {onToggleFinder && <FinderToggleButton open={finderOpen} onToggle={onToggleFinder} L={L} />}
+            <button
+              type="button"
+              className={`icon-btn${sceneOpen ? " is-active" : ""}`}
+              title={companionToggleLabel}
+              aria-label={companionToggleLabel}
+              onClick={onToggleScene}
+            >
+              <PanelRight size={15} strokeWidth={1.7} />
+            </button>
+          </>
         ) : groupCtx ? (
           <>
             <TopbarAttentionTag
@@ -692,12 +715,14 @@ export function ChatTopbar({
               onDismissStatus={onDismissStatus}
               L={L}
             />
+            {onToggleFinder && <FinderToggleButton open={finderOpen} onToggle={onToggleFinder} L={L} />}
             <GroupTopbarRight
               group={groupCtx.group}
               myDeviceId={groupCtx.myDeviceId}
               sceneOpen={sceneOpen}
               onMentionCat={(text) => onMentionGroupCat?.(text)}
               onOpenInvite={groupCtx.onOpenInvite}
+              onOpenSafetySettings={groupCtx.onOpenSafetySettings}
               onToggleScene={onToggleScene}
             />
           </>
@@ -711,6 +736,8 @@ export function ChatTopbar({
             sceneOpen={sceneOpen}
             openWorkbenchTabCount={openWorkbenchTabCount}
             onToggleScene={onToggleScene}
+            finderOpen={finderOpen}
+            onToggleFinder={onToggleFinder}
             onTogglePin={onTogglePin}
             onSetLeadAgent={onSetLeadAgent}
             onToggleEndless={onToggleEndless}

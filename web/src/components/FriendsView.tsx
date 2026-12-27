@@ -27,6 +27,10 @@ import {
   subscribeCached,
   VIEW_CACHE_KEYS,
 } from "../lib/viewCache";
+export { FriendDetailPane } from "./friends/FriendDetailPane";
+export { MyProfilePane } from "./friends/MyProfilePane";
+export { SocialKnocksPane } from "./friends/SocialKnocksPane";
+export { formatFriendStatusLabel } from "./friends/friendsUtils";
 import { FriendsDetailContent, FriendsViewModals } from "./friends/FriendsViewSlots";
 import type { MemberPeekTarget } from "./friends/SocialPlazaPane";
 import { SocialRailPane } from "./friends/SocialRailPane";
@@ -511,7 +515,6 @@ export function FriendsView({
 
   const myDeviceId = socialState?.deviceId || snapshot?.deviceId || "";
   const defaultDisplayName = userProfile.name.trim() || snapshot?.profile.displayName || "";
-  const defaultAvatar = userProfile.avatar || snapshot?.profile.avatar || "";
 
   if (plazaMode === "loading") {
     return (
@@ -553,8 +556,6 @@ export function FriendsView({
             resolvedCircles={resolvedCircles}
             activeCircle={sel.activeCircle}
             myDeviceId={myDeviceId}
-            defaultDisplayName={defaultDisplayName}
-            defaultAvatar={defaultAvatar}
             remoteMode={remoteMode}
             agents={agents}
             snapshot={snapshot}

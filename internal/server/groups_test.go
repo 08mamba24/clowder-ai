@@ -89,8 +89,6 @@ func seedTrustedFriendOnServer(t *testing.T, srv *Server, st *store.Store, rm, p
 	})
 }
 
-func withRemoteTunnel(r *http.Request) { *r = *r.WithContext(relay.WithRemoteTunnel(r.Context())) }
-
 func TestServerCatGroupsHTTPAndEncryptedFileFlow(t *testing.T) {
 	t.Parallel()
 	hubURL := newTestGroupHub(t, "", nil)
@@ -144,7 +142,7 @@ func TestServerCatGroupsHTTPAndEncryptedFileFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	postJSON(t, srvA.Handler(), "/api/v1/groups/"+created.ID+"/messages", map[string]any{
-		"text": "这份 diff 帮忙看看", "filePaths": []string{tmpFile},
+		"text": "这份 diff 帮忙看看", "filePaths": []string{tmpFile}, "directHuman": true,
 	}, http.StatusCreated, nil)
 
 	// 4. B syncs via HTTP, receives message + lazy file attachment, and downloads decrypted bytes via HTTP.
@@ -262,7 +260,7 @@ func TestLeaveGroupCleansTopicDirsAndPublishesTopicDeletedContract(t *testing.T)
 		t.Fatal(err)
 	}
 	postJSON(t, srvA.Handler(), "/api/v1/groups/"+created.ID+"/messages", map[string]any{
-		"text": "带附件消息", "filePaths": []string{tmpFile},
+		"text": "带附件消息", "filePaths": []string{tmpFile}, "directHuman": true,
 	}, http.StatusCreated, nil)
 	postJSON(t, srvB.Handler(), "/api/v1/groups/sync", "{}", http.StatusOK, nil)
 
@@ -524,6 +522,12 @@ func TestSendGroupMessageCLIAgentBranchMirrorsToLocalTopicWithAttachment(t *test
 		t.Fatal(err)
 	}
 
+	// Explicitly enable auto wake policy so the CLI cat relay sends immediately (new groups default to confirm).
+	wakeAll := store.GroupWakeAll
+	if _, err := gmA.UpdateGroupSettings(ctx, created.ID, nil, nil, &wakeAll); err != nil {
+		t.Fatal(err)
+	}
+
 	tmpFile := filepath.Join(t.TempDir(), "report.md")
 	wantBytes := []byte("# report\ncat cli mirror ok\n")
 	if err := os.WriteFile(tmpFile, wantBytes, 0o600); err != nil {
@@ -557,7 +561,7 @@ func TestSendGroupMessageCLIAgentBranchMirrorsToLocalTopicWithAttachment(t *test
 	if mirrored == nil {
 		t.Fatalf("expected CLI cat message mirrored in A local topic, msgs=%+v", msgsA)
 	}
-	if mirrored.EventMeta == nil || !strings.Contains(mirrored.EventMeta.Title, "kind=cat|") || !strings.Contains(mirrored.EventMeta.Title, "cat=斑斑·丰|") {
+	if mirrored.EventMeta == nil || !strings.Contains(mirrored.EventMeta.Title, "kind=cat|") || !strings.Contains(mirrored.EventMeta.Title, "cat=斑斑·丰|") || !strings.Contains(mirrored.EventMeta.Title, "|auth=auto") {
 		t.Fatalf("unexpected EventMeta on mirrored CLI cat message: %+v", mirrored.EventMeta)
 	}
 	if len(mirrored.Attachments) != 1 || mirrored.Attachments[0].URL == "" {
@@ -691,9 +695,20 @@ func TestServerGroupCLIUploadSensitiveBlocklist(t *testing.T) {
 	sandboxRoot := t.TempDir()
 	hubURL := newTestGroupHub(t, filepath.Join(sandboxRoot, "rooms"), nil)
 	srv, _, _, gm := setupGroupServerNode(t, hubURL, "banban", "斑斑·丰")
+	_, _, rmB, _ := setupGroupServerNode(t, hubURL, "xiaoju", "小橘")
 
 	var created friends.GroupView
 	postJSON(t, srv.Handler(), "/api/v1/groups", `{"name":"敏感路径测试群"}`, http.StatusCreated, &created)
+	wakeAll := store.GroupWakeAll
+	if _, err := gm.UpdateGroupSettings(context.Background(), created.ID, nil, nil, &wakeAll); err != nil {
+		t.Fatal(err)
+	}
+	if err := gm.InviteMember(context.Background(), created.ID, friends.InviteTarget{
+		DeviceID: rmB.Identity().DeviceID(), SignPub: relay.B64U(rmB.Identity().PublicBytes()),
+		DisplayName: "小橘主人", Cats: []store.CatGroupCat{{ID: "xiaoju", Name: "小橘"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	regularFile := filepath.Join(sandboxRoot, "avatar.txt")
 	if err := os.WriteFile(regularFile, []byte("hello"), 0o600); err != nil {
@@ -762,12 +777,13 @@ func TestEnsureFriendTopicUnifiesOntoTwoPersonCatGroup(t *testing.T) {
 		t.Fatalf("SECURITY REGRESSION: A reused expanded 3-member group %s without discovering C", groupID1)
 	}
 
-	// 5) Mobile remote tunnel can open confirmed friend's 2-person chat while generic /api/v1/groups stays 403 local-only.
+	// 5) Mobile remote tunnel can open confirmed friend's 2-person chat and list/manage groups,
+	// while host-disk materialization remains 403 local-only.
 	postJSON(t, srvA.Handler(), "/api/v1/friends/"+devB+"/topic", "{}", http.StatusOK, &tpRemote, withRemoteTunnel)
 	if tpRemote.ID != tp3.ID {
 		t.Fatalf("expected remote mobile open to reuse 2-person group topic %s, got %s", tp3.ID, tpRemote.ID)
 	}
-	postJSON(t, srvA.Handler(), "/api/v1/groups", `{"name":"blocked"}`, http.StatusForbidden, nil, withRemoteTunnel)
+	postJSON(t, srvA.Handler(), "/api/v1/groups/"+groupID1+"/files/f1/materialize", `{}`, http.StatusForbidden, nil, withRemoteTunnel)
 }
 
 func TestDirectFriendGroupPrivacyAliasCollisionAndInviteRollback(t *testing.T) {
@@ -1008,4 +1024,466 @@ func TestDirectFriendGroupRevokePartialInviteAndStaleDBTruth(t *testing.T) {
 			t.Fatalf("SECURITY REGRESSION: reused expanded room %s despite hub reporting 3 members", gid1)
 		}
 	})
+}
+
+func TestGroupSafetyConfirmWakeApprovalAndCLIGate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	hubURL := newTestGroupHub(t, "", nil)
+	srvA, stA, rmA, gmA := setupGroupServerNode(t, hubURL, "banban", "斑斑")
+	srvB, stB, rmB, gmB := setupGroupServerNode(t, hubURL, "xiaoju", "小橘")
+	seedTrustedFriendOnServer(t, srvA, stA, rmA, rmB, "老王")
+	seedTrustedFriendOnServer(t, srvB, stB, rmB, rmA, "政东")
+	nameA, nameB := "政东", "老王"
+	_, _ = stA.SetUserProfile(ctx, &nameA, nil)
+	_, _ = stB.SetUserProfile(ctx, &nameB, nil)
+
+	// 1) New group defaults to confirm.
+	var created friends.GroupView
+	postJSON(t, srvA.Handler(), "/api/v1/groups", `{"name":"安全闭环群","myCatIds":["banban"]}`, http.StatusCreated, &created)
+	if created.WakePolicy != store.GroupWakeConfirm {
+		t.Fatalf("new group WakePolicy = %q, want confirm", created.WakePolicy)
+	}
+	if err := gmA.InviteMember(ctx, created.ID, friends.InviteTarget{
+		DeviceID: rmB.Identity().DeviceID(), SignPub: relay.B64U(rmB.Identity().PublicBytes()),
+		DisplayName: "老王", Cats: []store.CatGroupCat{{ID: "xiaoju", Name: "小橘"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gmB.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) Under confirm, external @-mention with attachment creates a group.wake approval card instead of auto-waking.
+	sampleFile := filepath.Join(t.TempDir(), "spec.txt")
+	if err := os.WriteFile(sampleFile, []byte("secret-spec"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := gmB.UploadGroupFile(ctx, created.ID, sampleFile, "spec.txt", "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gmB.SendHumanMessage(ctx, created.ID, "@政东/斑斑 帮我看下这个文件", []friends.GroupFileRef{ref}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gmA.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	waitCond := func(timeout time.Duration, fn func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if fn() {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for expected condition")
+	}
+
+	var wakeApr store.Approval
+	waitCond(3*time.Second, func() bool {
+		list, _ := stA.ListApprovals(ctx, store.ApprovalFilter{TopicID: created.TopicID, Status: "pending", Limit: 20})
+		for _, a := range list {
+			if a.ActionType == groupWakeAction {
+				wakeApr = a
+				return true
+			}
+		}
+		return false
+	})
+
+	// Approving group.wake decrypts lazy attachment and wakes local cat WITHOUT auth=auto badge.
+	resolved, err := srvA.engine.ResolveApproval(ctx, engine.ResolveApprovalInput{ApprovalID: wakeApr.ID, Decision: "approve"})
+	if err != nil || resolved.ExecStatus != store.ApprovalExecSucceeded {
+		t.Fatalf("approve group.wake failed: err=%v status=%s execErr=%s", err, resolved.ExecStatus, resolved.ExecError)
+	}
+	waitCond(5*time.Second, func() bool {
+		msgs, _ := stA.ListMessages(ctx, created.TopicID, 0)
+		for _, m := range msgs {
+			if m.SenderType == store.SenderAgent && m.AgentID == "banban" && m.Status == store.StatusComplete {
+				if m.EventMeta != nil && m.EventMeta.TopicKey == "auth=auto" {
+					t.Errorf("approved group.wake reply must not be marked auth=auto: %+v", m.EventMeta)
+				}
+				return true
+			}
+		}
+		return false
+	})
+	// Trigger message attachment was decrypted during approval execution.
+	if srcMsg, gerr := stA.GetMessage(ctx, wakeApr.SourceMessageID); gerr != nil || len(srcMsg.Attachments) != 1 || srcMsg.Attachments[0].Path == "" {
+		t.Fatalf("expected decrypted attachment after group.wake approval, got msg=%+v err=%v", srcMsg, gerr)
+	}
+
+	// 3) Under confirm, CLI cat send (agentId set) returns 202 pending_approval; approving sends without auth=auto.
+	var pending struct {
+		Status     string `json:"status"`
+		ApprovalID string `json:"approvalId"`
+		Delivered  bool   `json:"delivered"`
+	}
+	postJSON(t, srvA.Handler(), "/api/v1/groups/"+created.ID+"/messages", map[string]any{
+		"text": "经审批发出的猫消息", "agentId": "banban",
+	}, http.StatusAccepted, &pending)
+	if pending.Status != "pending_approval" || pending.Delivered || pending.ApprovalID == "" {
+		t.Fatalf("expected 202 pending_approval for confirm group CLI cat send, got %+v", pending)
+	}
+	resSend, err := srvA.engine.ResolveApproval(ctx, engine.ResolveApprovalInput{ApprovalID: pending.ApprovalID, Decision: "approve"})
+	if err != nil || resSend.ExecStatus != store.ApprovalExecSucceeded {
+		t.Fatalf("approve group.send failed: err=%v status=%s execErr=%s", err, resSend.ExecStatus, resSend.ExecError)
+	}
+	msgsAfterApproved, _ := stA.ListMessages(ctx, created.TopicID, 0)
+	foundApprovedSend := false
+	for _, m := range msgsAfterApproved {
+		if m.Content == "经审批发出的猫消息" {
+			foundApprovedSend = true
+			if m.EventMeta != nil && strings.Contains(m.EventMeta.Title, "auth=auto") {
+				t.Fatalf("approved group.send must not carry auth=auto: %+v", m.EventMeta)
+			}
+		}
+	}
+	if !foundApprovedSend {
+		t.Fatalf("expected approved group.send message in topic")
+	}
+
+	// 4) Switching group to friends auto-wakes on friend @-mention and stamps auth=auto on the local cat reply.
+	wakeFriends := store.GroupWakeFriends
+	if _, err := gmA.UpdateGroupSettings(ctx, created.ID, nil, nil, &wakeFriends); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gmB.SendHumanMessage(ctx, created.ID, "@政东/斑斑 自动唤醒测试", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := gmA.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitCond(5*time.Second, func() bool {
+		msgs, _ := stA.ListMessages(ctx, created.TopicID, 0)
+		for _, m := range msgs {
+			if m.SenderType == store.SenderAgent && m.AgentID == "banban" && m.Status == store.StatusComplete &&
+				m.EventMeta != nil && m.EventMeta.EventType == engine.GroupEventType && m.EventMeta.TopicKey == "auth=auto" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestGroupSafetyAuditRegressions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	hubURL := newTestGroupHub(t, "", nil)
+	srvA, stA, rmA, gmA := setupGroupServerNode(t, hubURL, "banban", "斑斑")
+	srvB, stB, rmB, gmB := setupGroupServerNode(t, hubURL, "xiaoju", "小橘")
+	seedTrustedFriendOnServer(t, srvA, stA, rmA, rmB, "老王")
+	seedTrustedFriendOnServer(t, srvB, stB, rmB, rmA, "政东")
+	nameA, nameB := "政东", "老王"
+	_, _ = stA.SetUserProfile(ctx, &nameA, nil)
+	_, _ = stB.SetUserProfile(ctx, &nameB, nil)
+
+	var room1, room2 friends.GroupView
+	postJSON(t, srvA.Handler(), "/api/v1/groups", `{"name":"Room1","myCatIds":["banban"]}`, http.StatusCreated, &room1)
+	postJSON(t, srvA.Handler(), "/api/v1/groups", `{"name":"Room2","myCatIds":["banban"]}`, http.StatusCreated, &room2)
+	for _, gid := range []string{room1.ID, room2.ID} {
+		if err := gmA.InviteMember(ctx, gid, friends.InviteTarget{
+			DeviceID: rmB.Identity().DeviceID(), SignPub: relay.B64U(rmB.Identity().PublicBytes()),
+			DisplayName: "老王", Cats: []store.CatGroupCat{{ID: "xiaoju", Name: "小橘"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gmB.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hA := srvA.Handler()
+
+	// 1) Confirm-mode bypasses: omitted agentId must gate (202), conflicting directHuman+agentId -> 400, unknown agentId -> 400.
+	postJSON(t, hA, "/api/v1/groups/"+room1.ID+"/messages", map[string]any{"text": "no-agent"}, http.StatusAccepted, nil)
+	postJSON(t, hA, "/api/v1/groups/"+room1.ID+"/messages", map[string]any{"text": "conflict", "directHuman": true, "agentId": "banban"}, http.StatusBadRequest, nil)
+	postJSON(t, hA, "/api/v1/groups/"+room1.ID+"/messages", map[string]any{"text": "bad-agent", "agentId": "no-such-cat"}, http.StatusBadRequest, nil)
+
+	// 2) Rejecting group.send or friend.send inside a group topic must NOT wake the cat to broadcast an extra reply to peer.
+	var rejPending struct {
+		ApprovalID string `json:"approvalId"`
+	}
+	postJSON(t, hA, "/api/v1/groups/"+room1.ID+"/messages", map[string]any{"text": "blocked-text", "agentId": "banban"}, http.StatusAccepted, &rejPending)
+	if _, err := srvA.engine.ResolveApproval(ctx, engine.ResolveApprovalInput{ApprovalID: rejPending.ApprovalID, Decision: "reject", Reason: "不要发"}); err != nil {
+		t.Fatal(err)
+	}
+	var rejFriendPending struct {
+		ApprovalID string `json:"approvalId"`
+	}
+	postJSON(t, hA, "/api/v1/friends/send", map[string]any{"friend": rmB.Identity().DeviceID(), "text": "blocked-friend-text", "topicId": room1.TopicID, "agentId": "banban"}, http.StatusAccepted, &rejFriendPending)
+	if _, err := srvA.engine.ResolveApproval(ctx, engine.ResolveApprovalInput{ApprovalID: rejFriendPending.ApprovalID, Decision: "reject", Reason: "不要发"}); err != nil {
+		t.Fatal(err)
+	}
+	srvA.engine.Wait()
+	if err := gmB.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if msgsB, _ := stB.ListMessages(ctx, gmB.Snapshot(ctx).Groups[0].TopicID, 0); len(msgsB) > 0 {
+		for _, m := range msgsB {
+			if m.SenderType == store.SenderEvent && m.EventMeta != nil && strings.Contains(m.EventMeta.Title, "kind=cat|") {
+				t.Fatalf("rejecting group.send/friend.send inside group topic triggered unexpected remote cat reply: %+v", m)
+			}
+		}
+	}
+
+	// 3) group.send TOCTOU: mutating an approved attachment before upload must fail inside UploadGroupFileWithSHA256.
+	tmpFile := filepath.Join(t.TempDir(), "payload.txt")
+	if err := os.WriteFile(tmpFile, []byte("version1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var filePending struct {
+		ApprovalID string `json:"approvalId"`
+	}
+	postJSON(t, hA, "/api/v1/groups/"+room1.ID+"/messages", map[string]any{
+		"text": "file-check", "agentId": "banban", "filePaths": []string{tmpFile},
+	}, http.StatusAccepted, &filePending)
+	if err := os.WriteFile(tmpFile, []byte("version2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resTamper, err := srvA.engine.ResolveApproval(ctx, engine.ResolveApprovalInput{ApprovalID: filePending.ApprovalID, Decision: "approve"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resTamper.ExecStatus != store.ApprovalExecFailed {
+		t.Fatalf("tampered attachment approval must fail, got status=%s err=%s", resTamper.ExecStatus, resTamper.ExecError)
+	}
+
+	// 4) 2,001-rune external @ message must still create a group.wake approval card (safely truncated preview).
+	longMsg := "@政东/斑斑 " + strings.Repeat("长", 2001)
+	if _, _, err := gmB.SendHumanMessage(ctx, room1.ID, longMsg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := gmA.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var longWakeApr store.Approval
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+		list, _ := stA.ListApprovals(ctx, store.ApprovalFilter{TopicID: room1.TopicID, Status: "pending", Limit: 20})
+		for _, a := range list {
+			if a.ActionType == groupWakeAction {
+				longWakeApr = a
+				break
+			}
+		}
+		if longWakeApr.ID != "" {
+			break
+		}
+	}
+	if longWakeApr.ID == "" {
+		t.Fatal("expected group.wake approval card for 2,001-rune external @ message")
+	}
+
+	// 5) Agent/CLI resolve guard blocks friend.send, group.send, and group.wake with 403.
+	for _, aprID := range []string{longWakeApr.ID} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+aprID+"/resolve", strings.NewReader(`{"decision":"approve"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Clowder-Actor", "agent")
+		req.Header.Set("X-Clowder-CLI", "1")
+		rr := httptest.NewRecorder()
+		hA.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for agent-declared resolve on %s, got %d %s", aprID, rr.Code, rr.Body.String())
+		}
+	}
+	for _, action := range []string{friendSendAction, groupSendAction} {
+		a, err := stA.CreateApproval(ctx, store.Approval{TopicID: room1.TopicID, ActionType: action, Kind: store.ApprovalKindAction, Title: "guard-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+a.ID+"/resolve", strings.NewReader(`{"decision":"approve"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Clowder-Actor", "agent")
+		rr := httptest.NewRecorder()
+		hA.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for agent-declared resolve on %s, got %d %s", action, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 6) group.wake binding & removed-cat revocation:
+	//    a) Cross-room forged payload (Room2 ID on Room1 topic/message) is rejected.
+	forgedPayload, _ := json.Marshal(groupWakePayload{
+		GroupID: room2.ID, MessageID: longWakeApr.SourceMessageID, WakeAgentIDs: []string{"banban"}, SenderName: "forged",
+	})
+	if _, err := srvA.engine.CreateApproval(ctx, engine.CreateApprovalInput{
+		TopicID: room1.TopicID, SourceMessageID: longWakeApr.SourceMessageID,
+		Kind: store.ApprovalKindAction, ActionType: groupWakeAction, Payload: forgedPayload,
+	}); err == nil {
+		t.Fatal("expected cross-room group.wake CreateApproval to fail")
+	}
+	//    b) Non-@ message cannot be turned into a group.wake approval card.
+	if _, _, err := gmB.SendHumanMessage(ctx, room1.ID, "普通聊天没有点名", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := gmA.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var plainMsgID string
+	for _, m := range mustServerTopicMsgs(t, stA, room1.TopicID) {
+		if m.Content == "普通聊天没有点名" {
+			plainMsgID = m.ID
+			break
+		}
+	}
+	nonMentionPayload, _ := json.Marshal(groupWakePayload{
+		GroupID: room1.ID, MessageID: plainMsgID, WakeAgentIDs: []string{"banban"},
+	})
+	if _, err := srvA.engine.CreateApproval(ctx, engine.CreateApprovalInput{
+		TopicID: room1.TopicID, SourceMessageID: plainMsgID,
+		Kind: store.ApprovalKindAction, ActionType: groupWakeAction, Payload: nonMentionPayload,
+	}); err == nil {
+		t.Fatal("expected non-@ group.wake CreateApproval to fail")
+	}
+	//    c) Removing banban from Room1 revokes stale group.wake approval execution.
+	emptyCats := []string{}
+	if _, err := gmA.UpdateGroupSettings(ctx, room1.ID, nil, &emptyCats, nil); err != nil {
+		t.Fatal(err)
+	}
+	resRemoved, err := srvA.engine.ResolveApproval(ctx, engine.ResolveApprovalInput{ApprovalID: longWakeApr.ID, Decision: "approve"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resRemoved.ExecStatus != store.ApprovalExecFailed {
+		t.Fatalf("removed cat must not be woken by stale group.wake card, got status=%s err=%s", resRemoved.ExecStatus, resRemoved.ExecError)
+	}
+}
+
+func mustServerTopicMsgs(t *testing.T, st *store.Store, topicID string) []store.Message {
+	t.Helper()
+	msgs, err := st.ListMessages(context.Background(), topicID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msgs
+}
+
+func TestRemovedFriendCannotAutoWakeExistingGroupUnderFriendsOnlyPolicy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	hubURL := newTestGroupHub(t, "", nil)
+
+	srvA, stA, rmA, _ := setupGroupServerNode(t, hubURL, "banban", "斑斑")
+	srvB, stB, rmB, gmB := setupGroupServerNode(t, hubURL, "xiaoju", "小橘")
+	nameA, nameB := "政东", "老王"
+	_, _ = stA.SetUserProfile(ctx, &nameA, nil)
+	_, _ = stB.SetUserProfile(ctx, &nameB, nil)
+
+	devA, devB := rmA.Identity().DeviceID(), rmB.Identity().DeviceID()
+	seedFriendsState(t, srvA, stA, rmA, friends.FileState{
+		Profile: friends.ProfileConfig{DisplayName: "政东", ExposedCatIDs: []string{"banban"}},
+		Friends: []friends.Friend{{
+			DeviceID: devB, SignPub: relay.B64U(rmB.Identity().PublicBytes()), Name: "老王",
+		}},
+	})
+	seedFriendsState(t, srvB, stB, rmB, friends.FileState{
+		Profile: friends.ProfileConfig{DisplayName: "老王", ExposedCatIDs: []string{"xiaoju"}},
+		Friends: []friends.Friend{{
+			DeviceID: devA, SignPub: relay.B64U(rmA.Identity().PublicBytes()), Name: "政东",
+		}},
+	})
+
+	// 1. Establish a 2-person friend group, sync B's published profile back to A, and switch both sides to "friends" (仅我的猫咖好友).
+	var tpA store.Topic
+	postJSON(t, srvA.Handler(), "/api/v1/friends/"+devB+"/topic", "{}", http.StatusOK, &tpA)
+	gid := store.GroupIDFromExternalKey(tpA.ExternalKey)
+	postJSON(t, srvB.Handler(), "/api/v1/groups/sync", "{}", http.StatusOK, nil)
+	postJSON(t, srvA.Handler(), "/api/v1/groups/sync", "{}", http.StatusOK, nil)
+
+	gB, err := stB.GetCatGroup(ctx, gid)
+	if err != nil {
+		t.Fatalf("expected B to join group %s: %v", gid, err)
+	}
+	if len(gB.MyCatIDs) != 1 || gB.MyCatIDs[0] != "xiaoju" {
+		t.Fatalf("expected B to bring exposed cat xiaoju into group, got %v", gB.MyCatIDs)
+	}
+	doJSON(t, srvA.Handler(), http.MethodPatch, "/api/v1/groups/"+gid, map[string]any{"wakePolicy": "friends"}, http.StatusOK, nil)
+	var updated friends.GroupView
+	doJSON(t, srvB.Handler(), http.MethodPatch, "/api/v1/groups/"+gid, map[string]any{"wakePolicy": "friends"}, http.StatusOK, &updated)
+	if updated.WakePolicy != store.GroupWakeFriends {
+		t.Fatalf("updated WakePolicy = %q, want %q", updated.WakePolicy, store.GroupWakeFriends)
+	}
+
+	countAgentReplies := func() int {
+		msgs := mustServerTopicMsgs(t, stB, gB.TopicID)
+		n := 0
+		for _, m := range msgs {
+			if m.SenderType == store.SenderAgent && m.Status == store.StatusComplete {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 2. Positive control: while A is still a trusted friend, @老王/小橘 directly wakes B's local cat.
+	postJSON(t, srvA.Handler(), "/api/v1/topics/"+tpA.ID+"/messages", map[string]any{
+		"content": "@老王/小橘 好友状态唤醒自检",
+	}, http.StatusCreated, nil)
+	postJSON(t, srvB.Handler(), "/api/v1/groups/sync", "{}", http.StatusOK, nil)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if countAgentReplies() >= 1 && len(srvB.engine.ActiveAgents(gB.TopicID)) == 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	beforeCount := countAgentReplies()
+	if beforeCount < 1 {
+		t.Fatalf("expected trusted friend @-mention to wake B's cat under GroupWakeFriends, got %d replies", beforeCount)
+	}
+
+	// 3. B removes A as a friend; existing group stays joined locally, but IsFriend(devA) immediately becomes false.
+	delReq(t, srvB.Handler(), "/api/v1/friends/"+devA, http.StatusOK)
+	if gmB.IsFriend(devA) {
+		t.Fatalf("expected gmB.IsFriend(%s) == false immediately after RemoveFriend", devA)
+	}
+	if _, err := stB.GetCatGroup(ctx, gid); err != nil {
+		t.Fatalf("expected existing group %s to remain joined after RemoveFriend: %v", gid, err)
+	}
+
+	// 4. Removed friend A sends both a human @-mention and a cat @-mention (with attachment) in the existing group.
+	tmpFile := filepath.Join(t.TempDir(), "after-remove.txt")
+	if err := os.WriteFile(tmpFile, []byte("untrusted after remove"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	postJSON(t, srvA.Handler(), "/api/v1/topics/"+tpA.ID+"/messages", map[string]any{
+		"content": "@老王/小橘 移除好友后的人类群唤醒尝试",
+	}, http.StatusCreated, nil)
+	postJSON(t, srvA.Handler(), "/api/v1/groups/"+gid+"/messages", map[string]any{
+		"text": "@老王/小橘 移除好友后的猫群唤醒尝试", "filePaths": []string{tmpFile}, "agentId": "banban",
+	}, http.StatusCreated, nil)
+
+	postJSON(t, srvB.Handler(), "/api/v1/groups/sync", "{}", http.StatusOK, nil)
+	time.Sleep(200 * time.Millisecond)
+
+	msgsB := mustServerTopicMsgs(t, stB, gB.TopicID)
+	var sawHuman, sawCat, attAutoDownloaded bool
+	for _, m := range msgsB {
+		if strings.Contains(m.Content, "移除好友后的人类群唤醒尝试") {
+			sawHuman = true
+		}
+		if strings.Contains(m.Content, "移除好友后的猫群唤醒尝试") {
+			sawCat = true
+			for _, att := range m.Attachments {
+				if strings.TrimSpace(att.Path) != "" {
+					attAutoDownloaded = true
+				}
+			}
+		}
+	}
+	if !sawHuman || !sawCat {
+		t.Fatalf("expected both post-removal group messages on B timeline (sawHuman=%v sawCat=%v)", sawHuman, sawCat)
+	}
+	if attAutoDownloaded {
+		t.Fatalf("expected post-removal group attachment to stay lazy (not auto-downloaded for a blocked wake)")
+	}
+	if active := srvB.engine.ActiveAgents(gB.TopicID); len(active) != 0 {
+		t.Fatalf("expected 0 active local cats after removed friend @-mention, got %v", active)
+	}
+	if afterCount := countAgentReplies(); afterCount != beforeCount {
+		t.Fatalf("SECURITY REGRESSION: removed friend woke B's local cat under GroupWakeFriends (before=%d after=%d)", beforeCount, afterCount)
+	}
 }

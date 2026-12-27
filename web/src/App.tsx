@@ -1,3 +1,4 @@
+import { clearHiddenQuotaTarget, openUsageViewFlow } from "./lib/quotaDisplay";
 import type React from "react";
 import {
   useCallback,
@@ -37,7 +38,6 @@ import {
   supportsEmbeddedBrowser,
 } from "./lib/desktopBridge";
 import { I18nContext } from "./lib/i18n";
-import { topicNeedsReadSync } from "./lib/inbox";
 import type { FocusContext } from "./lib/notifications";
 import { openQuickBrowserLink } from "./lib/openRouter";
 import { SCENE_OVERLAY_BREAKPOINT_PX } from "./lib/paneWidth";
@@ -275,6 +275,7 @@ function useAppTopicCoordination(params: {
     activeTopic, activeTopicId: nav.activeTopicId, activeTopicIdRef: nav.activeTopicIdRef,
     creatingNewTopicRef: nav.creatingNewTopicRef, topicsRef: workspace.topicsRef,
     externalTopicRef: workspace.externalTopicRef, activeViewedTopicId: windowState.activeViewedTopicId,
+    manuallyUnreadTopicId: workspace.manuallyUnreadTopicId,
     topics: workspace.topics,
     setActiveTopicId: nav.setActiveTopicId, setLoginRequest: modals.setLoginRequest,
     markReadIfVisible: workspace.markReadIfVisible, refreshTopics: workspace.refreshTopics,
@@ -283,7 +284,7 @@ function useAppTopicCoordination(params: {
   });
 
   const worktrees = useTopicWorktrees({
-    activeTopic, activeTopicId: nav.activeTopicId,
+    viewingActiveChat, activeTopic, activeTopicId: nav.activeTopicId,
     creatingNewTopic: nav.creatingNewTopic, fsReconnectTick: stream.fsReconnectTick,
   });
   streamCallbacksRef.current.scheduleWorktreeRefresh = worktrees.scheduleWorktreeRefresh;
@@ -300,7 +301,7 @@ function useAppTopicCoordination(params: {
     activeTopic, activeTopicId: nav.activeTopicId, works: workspace.works, approvalsById,
     companion: extras.companion, viewportWidth: prefs.viewportWidth, sceneMaxWidth: prefs.sceneMaxWidth,
     comfortableReaderWidth: prefs.comfortableReaderWidth, defaultSceneWidthPref: prefs.defaultSceneWidthPref,
-    onOpenSearch: () => modals.openSearch(""),
+    onOpenSearch: () => modals.openSearch(),
   });
   nav.closeRefPickerRef.current = () => workbench.setRefPickerOpen(false);
 
@@ -367,11 +368,8 @@ function useAppRuntimeState(nav: ReturnType<typeof useAppNavigationState>) {
 
   const {
     clearManualUnread,
-    externalTopicRef,
-    handleMarkTopicRead,
     refreshSchedules,
     refreshInbox,
-    topicsRef,
   } = workspace;
   const { resetSecondaryViews, openSimpleView, setInboxOpen, setCreatingNewTopic, setActiveTopicId } = nav;
 
@@ -382,22 +380,13 @@ function useAppRuntimeState(nav: ReturnType<typeof useAppNavigationState>) {
       resetSecondaryViews();
       setCreatingNewTopic(false);
       setActiveTopicId(id);
-      const target =
-        topicsRef.current.find((t) => t.id === id) ??
-        (externalTopicRef.current?.id === id ? externalTopicRef.current : undefined);
-      if (target && topicNeedsReadSync(target)) {
-        void handleMarkTopicRead(target);
-      }
     },
     [
       clearManualUnread,
-      externalTopicRef,
-      handleMarkTopicRead,
       resetSecondaryViews,
       setInboxOpen,
       setCreatingNewTopic,
       setActiveTopicId,
-      topicsRef,
     ],
   );
 
@@ -449,6 +438,11 @@ function useAppRuntimeState(nav: ReturnType<typeof useAppNavigationState>) {
   });
   nav.windowFocusedRef.current = windowState.windowFocused;
 
+  const { clearQuotaTarget } = modals;
+  useEffect(() => {
+    clearHiddenQuotaTarget(nav.usageOpen, clearQuotaTarget);
+  }, [nav.usageOpen, clearQuotaTarget]);
+
   useEffect(() => {
     if (modals.searchOpen || modals.settingsOpen) setInboxOpen(false);
   }, [modals.searchOpen, modals.settingsOpen, setInboxOpen]);
@@ -495,7 +489,7 @@ function buildAppShellNavProp(params: {
     newTopicPresetProject: nav.newTopicPresetProject, resolvingTopic, showDraftCanvas,
     cliUpdatableCount, customDesktopTitlebar, openTopicById: rt.openTopicById,
     openWorkLibrary: nav.openWorkLibrary, openLibraryView: nav.openLibraryView,
-    openUsageView: nav.openUsageView, openDataView: nav.openDataView,
+    openUsageView: () => openUsageViewFlow(rt.modals.clearQuotaTarget, nav.openUsageView), openDataView: nav.openDataView,
     openLibraryMemory: rt.openLibraryMemory, openSchedulesView: rt.openSchedulesView,
     openFriendsView: rt.openFriendsView, openPluginSlot: nav.openPluginSlot,
     returnToChatView: nav.returnToChatView, toggleInboxDrawer: rt.toggleInboxDrawer,
@@ -607,7 +601,7 @@ export function App() {
                 onToggleMute={() =>
                   rt.prefs.setNotificationPrefs((prev) => ({ ...prev, muted: !prev.muted }))
                 }
-                onOpenSearch={() => rt.modals.openSearch("")}
+                onOpenSearch={() => rt.modals.openSearch()}
                 onOpenQuickBrowser={
                   supportsEmbeddedBrowser() && rt.activeTopic
                     ? () => void openQuickBrowserLink()
