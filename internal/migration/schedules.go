@@ -32,7 +32,6 @@ import (
 // diverging defs are reported as conflicts with the v2 values kept, so a
 // re-run can neither clobber v2-side edits nor force-re-enable a schedule
 // an operator has disabled. Import is idempotent per def ID.
-const v1SchedulesRODSN = "?mode=ro&_pragma=busy_timeout(1000)&_pragma=query_only(ON)"
 
 // SchedulesImportResult reports what one ImportSchedules run did.
 type SchedulesImportResult struct {
@@ -113,7 +112,7 @@ func ImportSchedules(ctx context.Context, st *store.Store, schedulerDBPath strin
 	if !exists(schedulerDBPath, false) {
 		return res, fmt.Errorf("scheduler database not found: %s", schedulerDBPath)
 	}
-	db, err := sql.Open("sqlite", sqliteutil.FileURI(schedulerDBPath)+v1SchedulesRODSN)
+	db, err := sqliteutil.OpenReadOnly(sqliteutil.FileURI(schedulerDBPath), 1000)
 	if err != nil {
 		return res, fmt.Errorf("open v1 scheduler db: %w", err)
 	}

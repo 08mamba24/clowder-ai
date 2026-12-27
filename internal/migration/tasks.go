@@ -273,7 +273,7 @@ func loadOpenReminders(ctx context.Context, path string) ([]OpenReminder, error)
 	if !exists(path, false) {
 		return nil, fmt.Errorf("scheduler database not found: %s", path)
 	}
-	db, err := sql.Open("sqlite", sqliteutil.FileURI(path)+v1SchedulesRODSN)
+	db, err := sqliteutil.OpenReadOnly(sqliteutil.FileURI(path), 1000)
 	if err != nil {
 		return nil, fmt.Errorf("open v1 scheduler db: %w", err)
 	}
