@@ -230,6 +230,10 @@ func accountEligibleForUsageQuota(acc accounts.AccountView, caps map[string]acco
 	if !ok || !capInfo.SupportsQuota {
 		return false
 	}
+	// mcode only probes its current local login, never saved accounts independently.
+	if acc.Adapter == "mcode" {
+		return acc.Active
+	}
 	// Pi BYOK profiles (e.g. openai-codex / zai-coding-cn) are not subscription quota cards
 	// unless backed by Google AI Ultra OAuth.
 	if acc.Adapter == accounts.AdapterPi {

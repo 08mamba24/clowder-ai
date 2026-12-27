@@ -29,6 +29,9 @@ func setupMCodeQuotaServer(t *testing.T, vault accounts.VaultFile, quotas map[st
 	runtime.RegisterPluginSpecs([]runtime.AdapterSpec{{ID: "mcode", Binary: "mcode"}})
 	accounts.RegisterPluginDrivers([]accounts.AccountDriver{accounts.NewPluginDriver(accounts.PluginDriverConfig{
 		ID: "mcode", AccountKind: "account", SupportsQuota: true,
+		ReadLiveHook: func(_ context.Context, _ string) ([]accounts.Account, string, bool) {
+			return []accounts.Account{{ID: "mini", Adapter: "mcode", InPool: true}}, "mini", true
+		},
 	})})
 	t.Cleanup(func() {
 		runtime.RegisterPluginSpecs(nil)
@@ -82,6 +85,7 @@ func setupMCodeQuotaServer(t *testing.T, vault accounts.VaultFile, quotas map[st
 		if err := os.WriteFile(vaultPath, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		mgr.List(context.Background()) // Discover the live login; a saved row alone is not authoritative.
 		srv.ReconcileQuotaObserverUpdates(context.Background(), views)
 	}
 	return srv, st, mgr, eng, vaultPath
@@ -205,6 +209,9 @@ func TestMCodeExternalRouteAllowsHandoffAndAutoReturnWhileMiniMaxExhausted(t *te
 	runtime.RegisterPluginSpecs([]runtime.AdapterSpec{{ID: "mcode", Binary: "mcode"}})
 	accounts.RegisterPluginDrivers([]accounts.AccountDriver{accounts.NewPluginDriver(accounts.PluginDriverConfig{
 		ID: "mcode", AccountKind: "account", SupportsQuota: true,
+		ReadLiveHook: func(_ context.Context, _ string) ([]accounts.Account, string, bool) {
+			return []accounts.Account{{ID: "mini", Adapter: "mcode", InPool: true}}, "mini", true
+		},
 	})})
 	t.Cleanup(func() {
 		runtime.RegisterPluginSpecs(nil)
@@ -267,6 +274,7 @@ func TestMCodeExternalRouteAllowsHandoffAndAutoReturnWhileMiniMaxExhausted(t *te
 	srv.SetAccountsManager(mgr)
 
 	ctx := context.Background()
+	mgr.List(ctx)
 	for _, ag := range []store.Agent{
 		{ID: "worker", Name: "worker", DisplayName: "阳砚", Adapter: "mcode", Model: "custom_provider:openai/gpt-6.2-sol", Available: true},
 		{ID: "glm54", Name: "glm54", DisplayName: "素狸", Adapter: "mcode", Model: "custom_provider:zhipu-ai-coding-plan/glm-5.4", Available: true},

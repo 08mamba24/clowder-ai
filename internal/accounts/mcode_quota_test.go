@@ -38,7 +38,10 @@ func TestMCodeQuotaStaysWithTheBillingRoute(t *testing.T) {
 	mgr.mu.Lock()
 	err := mgr.writeVaultLocked(VaultFile{
 		AutoSwitch: map[string]bool{"mcode": true},
-		Accounts:   []Account{{ID: "mini", Adapter: "mcode", InPool: true}},
+		Accounts: []Account{
+			{ID: "mini", Adapter: "mcode", InPool: true},
+			{ID: "saved", Adapter: "mcode", InPool: true},
+		},
 	})
 	mgr.cachedLiveIDs = map[string]string{"mcode": "mini"}
 	mgr.quotas = map[string]AccountQuota{"mini": {
@@ -47,6 +50,9 @@ func TestMCodeQuotaStaysWithTheBillingRoute(t *testing.T) {
 	mgr.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if st := mgr.CheckAgentQuotaStatus("mcode", "saved", "minimax/MiniMax-M4", now); st.ReadAt != nil || st.Exhausted {
+		t.Fatalf("saved login quota must be unknown: %+v", st)
 	}
 	for _, tc := range []struct {
 		model  string

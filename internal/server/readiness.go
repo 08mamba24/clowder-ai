@@ -144,6 +144,24 @@ func (s *Server) evaluateSingleAgentQuota(
 	a.QuotaExhaustedReason = ""
 
 	adapter := strings.ToLower(strings.TrimSpace(a.Adapter))
+
+	// mcode custom_provider routes to the Zhipu GLM Coding Plan are billed outside the
+	// MiniMax login probe. Reflect the standalone "zai" quota card on those members so
+	// the roster agrees with the usage dashboard. This is independent of builtin adapter
+	// registration because mcode is supplied by a plugin harness.
+	if route := accounts.MCodeExternalQuotaRoute(adapter, a.Model); strings.Contains(route, "zhipu-ai-coding-plan") {
+		if s.quotas != nil {
+			if exhausted, resetAt, ok := s.quotas.DirectCardExhaustion("zai", now); ok {
+				if exhausted {
+					a.QuotaExhausted = true
+					a.QuotaResetAt = resetAt
+					a.QuotaExhaustedReason = formatQuotaExhaustedReason(loc, resetAt, now)
+				}
+				return a
+			}
+		}
+	}
+
 	if !isBuiltinAdapter(adapter) {
 		return a
 	}

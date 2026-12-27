@@ -806,6 +806,39 @@ func (qs *QuotaService) cachedQuotaCard(prov string) (QuotaCard, bool) {
 	return card, ok
 }
 
+// DirectCardExhaustion reports whether a cached standalone direct quota card (e.g. the
+// "zai" GLM Coding Plan) currently has an exhausted timed window, and the latest reset
+// time among those windows. Elapsed windows are zeroed first so a reset window no longer
+// reads as exhausted even before the next probe. ok=false means no usable card is cached.
+func (qs *QuotaService) DirectCardExhaustion(provider string, now time.Time) (exhausted bool, resetAt *time.Time, ok bool) {
+	if qs == nil {
+		return false, nil, false
+	}
+	card, cached := qs.cachedQuotaCard(provider)
+	if !cached || card.Error != "" || len(card.Windows) == 0 {
+		return false, nil, false
+	}
+	card = adjustElapsedWindows(card, now)
+	exhausted = card.Held
+	var latest *time.Time
+	for _, w := range card.Windows {
+		if w.Display != "" && w.UsedPercent == 0 {
+			continue
+		}
+		if w.ResetsAt != nil && !w.ResetsAt.After(now) {
+			continue
+		}
+		if w.UsedPercent >= 99.5 {
+			exhausted = true
+			if w.ResetsAt != nil && (latest == nil || w.ResetsAt.After(*latest)) {
+				cp := w.ResetsAt.UTC()
+				latest = &cp
+			}
+		}
+	}
+	return exhausted, latest, true
+}
+
 func (qs *QuotaService) acquireQuotaProbeSlot(prov string) (owned *quotaProbeCall, existing *quotaProbeCall) {
 	qs.mu.Lock()
 	defer qs.mu.Unlock()

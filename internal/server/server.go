@@ -270,6 +270,14 @@ func New(st *store.Store, eng *engine.Engine, runners *runtime.Registry) *Server
 				Type: "usage_quotas_updated",
 				Data: enriched,
 			})
+			// Standalone plan cards (e.g. zai GLM Coding Plan) drive member exhaustion
+			// outside the accounts vault; keep the roster in sync when they refresh.
+			for _, card := range resp.Cards {
+				if card.Provider == "zai" {
+					s.publishAgentsChanged(context.Background(), nil)
+					break
+				}
+			}
 		})
 	}
 	s.harnessState.loginMgr = runtime.NewLoginManager(func(adapter string) {

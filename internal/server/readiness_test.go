@@ -15,6 +15,7 @@ import (
 	"github.com/meow-club/clowder-ai-air/internal/engine"
 	"github.com/meow-club/clowder-ai-air/internal/runtime"
 	"github.com/meow-club/clowder-ai-air/internal/store"
+	"github.com/meow-club/clowder-ai-air/internal/usage"
 )
 
 func TestEvaluateAgentsReadinessAndRoutingIsolation(t *testing.T) {
@@ -519,5 +520,59 @@ func TestReconcileQuotaObserverRecoversUnavailableMember(t *testing.T) {
 		}
 	default:
 		t.Fatal("missing agents_changed broadcast on readiness recovery")
+	}
+}
+
+func TestZaiCodingPlanMembersReflectZaiCardExhaustion(t *testing.T) {
+	isolateAccountsTestEnv(t)
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "zai-quota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := &Server{store: st}
+	qs := usage.NewQuotaService(st)
+	defer qs.Close()
+	srv.quotas = qs
+
+	glm := store.Agent{ID: "67281a3d", Name: "suli", DisplayName: "素狸", Adapter: "mcode", Model: "custom_provider:zhipu-ai-coding-plan/glm-5.4", Available: true}
+	minimax := store.Agent{ID: "3fe97169", Name: "moju", DisplayName: "墨橘", Adapter: "mcode", Model: "minimax/MiniMax-M4", Available: true}
+
+	now := time.Now().UTC()
+	reset := now.Add(15 * time.Minute)
+	qs.SeedDirectCard(usage.QuotaCard{
+		Provider: "zai", Name: "GLM Coding Plan",
+		Windows: []usage.QuotaWindow{
+			{Name: "5 小时", UsedPercent: 100, SpanSeconds: 18000, ResetsAt: &reset},
+			{Name: "MCP · 月度", UsedPercent: 31.5},
+		},
+	}, now)
+
+	evaluated := srv.EvaluateAgentsReadiness(ctx, []store.Agent{glm, minimax})
+	if !evaluated[0].QuotaExhausted {
+		t.Fatalf("expected GLM coding-plan member to be exhausted from zai card, got %+v", evaluated[0])
+	}
+	if evaluated[0].QuotaResetAt == nil || !evaluated[0].QuotaResetAt.Equal(reset) {
+		t.Fatalf("expected resetAt=%v, got %v", reset, evaluated[0].QuotaResetAt)
+	}
+	if !strings.Contains(evaluated[0].QuotaExhaustedReason, "恢复") {
+		t.Fatalf("expected reset hint in reason, got %q", evaluated[0].QuotaExhaustedReason)
+	}
+	if evaluated[1].QuotaExhausted {
+		t.Fatalf("MiniMax member must not inherit zai exhaustion: %+v", evaluated[1])
+	}
+
+	// An elapsed 5h window no longer reads as exhausted even before the next probe.
+	past := now.Add(-time.Minute)
+	qs.SeedDirectCard(usage.QuotaCard{
+		Provider: "zai", Name: "GLM Coding Plan",
+		Windows: []usage.QuotaWindow{
+			{Name: "5 小时", UsedPercent: 100, SpanSeconds: 18000, ResetsAt: &past},
+		},
+	}, now)
+	if srv.EvaluateAgentsReadiness(ctx, []store.Agent{glm})[0].QuotaExhausted {
+		t.Fatal("expected GLM member not exhausted after zai window elapsed")
 	}
 }

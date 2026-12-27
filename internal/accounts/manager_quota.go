@@ -283,7 +283,8 @@ func (m *Manager) ProbeAll(ctx context.Context) ListSnapshot {
 // (force=true) to bypass the 2-minute quota cache TTL.
 func (m *Manager) MaybeAutoSwitchForModel(ctx context.Context, adapter, modelHint string, force bool) (switchedTo *AccountView, switched bool) {
 	adp := strings.ToLower(strings.TrimSpace(adapter))
-	if MCodeExternalQuotaRoute(adp, modelHint) != "" {
+	// mcode probes the current login only and cannot verify a saved backup.
+	if adp == "mcode" {
 		return nil, false
 	}
 	if _, ok := m.Driver(adp); !ok {
@@ -390,6 +391,10 @@ func (m *Manager) CheckAgentQuotaStatus(adapter, accountID, model string, now ti
 	v := m.readVaultLocked()
 	autoSwitch := v.AutoSwitch[adp]
 	liveID := m.cachedLiveIDs[adp]
+	if adp == "mcode" && (liveID == "" || (accID != "" && accID != liveID)) {
+		m.mu.Unlock()
+		return AgentQuotaStatus{}
+	}
 	var matching []Account
 	for _, acc := range v.Accounts {
 		if acc.Adapter != adp || isStaleDSHYAMLAccount(acc) {
@@ -445,7 +450,7 @@ func (m *Manager) CheckAgentQuotaStatus(adapter, accountID, model string, now ti
 	}
 	// If auto-switch is enabled and another healthy in-pool account has headroom (or unknown quota),
 	// the agent will automatically rotate before running and should not be flagged exhausted.
-	if autoSwitch {
+	if autoSwitch && adp != "mcode" {
 		for _, cand := range matching {
 			if cand.ID == activeID || !cand.InPool || strings.TrimSpace(cand.Lapsed) != "" {
 				continue
