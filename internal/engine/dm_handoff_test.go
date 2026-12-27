@@ -526,6 +526,112 @@ func TestSameTopicDMHandoffQueuedSourceIsPublicRow(t *testing.T) {
 	}
 }
 
+func TestSameTopicDMMultiGoalHandoffSourceListsPerTargetGoals(t *testing.T) {
+	t.Parallel()
+	const dmBody = "私聊正文：已分好工"
+	var mu sync.Mutex
+	prompts := map[string]string{}
+	codexTurns := 0
+
+	eng, st := setupEngineWithSelf(t, func(eng *Engine, runCtx context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		mu.Lock()
+		prompts[req.AgentID] = req.Prompt
+		mu.Unlock()
+		switch req.AgentID {
+		case "codex":
+			mu.Lock()
+			codexTurns++
+			first := codexTurns == 1
+			mu.Unlock()
+			if first {
+				// Two handoffs with different goals merge into one parallel dispatch whose
+				// top-level goal is empty and whose per-target goals live in Dispatches.
+				for _, in := range []QueueHandoffInput{
+					{TopicID: req.Env["CLOWDER_TOPIC_ID"], FromAgentID: "codex", Targets: []string{"claude"}, Goal: "汇总后端", ThenNotify: "human"},
+					{TopicID: req.Env["CLOWDER_TOPIC_ID"], FromAgentID: "codex", Targets: []string{"gemini"}, Goal: "验证前端"},
+				} {
+					if _, err := eng.QueueHandoff(runCtx, in); err != nil {
+						t.Errorf("QueueHandoff in same-topic DM: %v", err)
+					}
+				}
+			}
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: dmBody})
+		case "gemini":
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "gemini：前端已验证"})
+		default:
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "claude：后端已汇总"})
+		}
+	})
+	eng.SetCLIEnv("http://127.0.0.1:3030", "/bin/clowder", "")
+
+	tp := mustTopicTitle(t, st, "私聊多目标交接正文逐目标列出")
+	if _, err := eng.SendPeerDM(context.Background(), PeerDMInput{
+		TopicID: tp.ID, FromAgentID: "claude", ToAgentID: "codex", Content: "帮我分头推进",
+	}); err != nil {
+		t.Fatalf("SendPeerDM: %v", err)
+	}
+	eng.Wait()
+
+	mu.Lock()
+	gotCodexTurns := codexTurns
+	mu.Unlock()
+	if gotCodexTurns != 1 {
+		t.Fatalf("expected codex to run exactly one DM turn, got %d", gotCodexTurns)
+	}
+	msgs := mustMessages(t, st, tp.ID)
+	var src *store.Message
+	for i := range msgs {
+		if m := &msgs[i]; m.Channel == store.ChannelPublic && m.AgentID == "codex" && m.Action != nil {
+			if src != nil {
+				t.Fatalf("expected a single public source row from codex, got %+v and %+v", src, m)
+			}
+			src = m
+		}
+	}
+	if src == nil || src.Action.Action != "parallel" || src.Action.Goal != "" || len(src.Action.Dispatches) != 2 {
+		t.Fatalf("expected a parallel source row with per-target dispatches and no top-level goal, got %+v", src)
+	}
+	const wantContent = "Claude：汇总后端\nGemini：验证前端"
+	if src.Content != wantContent {
+		t.Fatalf("source row must list the per-target goals, want %q got %q", wantContent, src.Content)
+	}
+	for _, target := range []string{"claude", "gemini"} {
+		var reply *store.Message
+		for i := range msgs {
+			if m := &msgs[i]; m.AgentID == target && m.Channel == store.ChannelPublic && m.TriggerMessageID == src.ID {
+				reply = m
+			}
+		}
+		if reply == nil || reply.Status != store.StatusComplete {
+			t.Fatalf("expected %s public reply triggered by the source row %s, got %+v", target, src.ID, reply)
+		}
+	}
+
+	mu.Lock()
+	claudePrompt, geminiPrompt := prompts["claude"], prompts["gemini"]
+	mu.Unlock()
+	const wantTrigger = "（交接）]\n" + wantContent
+	for name, got := range map[string]string{"claude": claudePrompt, "gemini": geminiPrompt} {
+		if !strings.Contains(got, wantTrigger) || strings.Contains(got, "（私聊交接）") {
+			t.Fatalf("unexpected %s prompt:\n%s", name, got)
+		}
+	}
+	// The third-party target never sees the private DM exchange.
+	if strings.Contains(geminiPrompt, dmBody) || strings.Contains(geminiPrompt, "帮我分头推进") {
+		t.Fatalf("third-party target must not receive the private DM exchange:\n%s", geminiPrompt)
+	}
+	// Each target still receives its own goal, not the other one.
+	if !strings.Contains(claudePrompt, "[明确交接目标] 汇总后端") || strings.Contains(claudePrompt, "[明确交接目标] 验证前端") ||
+		!strings.Contains(geminiPrompt, "[明确交接目标] 验证前端") || strings.Contains(geminiPrompt, "[明确交接目标] 汇总后端") {
+		t.Fatalf("per-target goals were not kept apart:\nclaude:\n%s\ngemini:\n%s", claudePrompt, geminiPrompt)
+	}
+	for _, m := range msgs {
+		if m.Channel == store.ChannelPublic && strings.Contains(m.Content, dmBody) {
+			t.Fatalf("DM reply body must stay out of the public timeline: %+v", m)
+		}
+	}
+}
+
 func TestIsSameTopicDMExplicitHandoffGuard(t *testing.T) {
 	t.Parallel()
 	handoff := &store.ActionIntent{Action: "handoff", Targets: []string{"claude"}}

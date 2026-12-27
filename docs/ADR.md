@@ -147,7 +147,7 @@
 
 ### 025：同话题私聊回合显式交接的触发源物化为公屏 agent 行（零新表 + `handlePostCompletionWithReturn` 入口单点）
 
-- **结论**：同话题私聊回合里发起的显式 `handoff` / `parallel`（targets 非空）在派发或入队之前，由引擎写入一条公屏 agent 行作为触发源（`channel=public`、`senderType=agent`、`agentId=发起者`、`status=complete`、`hopDepth` 同原回复、`content` 只放交接 goal、`action` 为原 intent 的副本）并经 broker 发布 `message_created`；目标回合的 `triggerMessageId` 与队列条目的 `sourceMessageId` 都指向它，私聊回复本身仍留在私聊频道并保留 action。外部成员（如 gpt-pro）通过 `GET /api/v1/topics/{id}/messages?compact=1` 回读触发源的 fail-closed 校验由此成立。
+- **结论**：同话题私聊回合里发起的显式 `handoff` / `parallel`（targets 非空）在派发或入队之前，由引擎写入一条公屏 agent 行作为触发源（`channel=public`、`senderType=agent`、`agentId=发起者`、`status=complete`、`hopDepth` 同原回复、`content` 只放交接 goal、`action` 为原 intent 的副本）并经 broker 发布 `message_created`；目标回合的 `triggerMessageId` 与队列条目的 `sourceMessageId` 都指向它，私聊回复本身仍留在私聊频道并保留 action。同回合多次 `handoff` 合并后顶层 goal 为空时，物化行正文按目标逐行列出各自 goal（仍只含 goal，不含私聊正文）。外部成员（如 gpt-pro）通过 `GET /api/v1/topics/{id}/messages?compact=1` 回读触发源的 fail-closed 校验由此成立。
 - **曾考虑的方案**：放宽插件校验以接受私聊来源（Air 无读取私聊消息的 HTTP 接口，且 DM 正文会经触发段泄露给第三方目标）；只改 `queue.go` 在物化时换源（直接派发路径不经过队列，覆盖不全）；把私聊正文整体搬上公屏（违背私聊边界）。因覆盖不全或破坏私聊边界而否决。
 - **影响与约束**：目标提示词的触发段由「`（私聊交接）` + 私聊正文」变为「`（交接）` + goal」；发起方目标仍在历史区看到自己的私聊线程，第三方目标只拿到 goal（此前经触发段泄露私聊正文的行为一并收口）。非显式 action、空 targets、跨话题私聊、公屏回合的行为不变；挂钩位于 `isDraining()` 判断之前，热交接委托出去的已是公屏行 ID，不重复物化；物化失败走 `reportDeliveryFailure`。
 
