@@ -87,6 +87,32 @@ type acpConfigOption struct {
 	Options      []acpConfigOptionItem `json:"options"`
 }
 
+// UnmarshalJSON keeps unsupported boolean controls from invalidating the whole
+// session (including the model and effort choices). This client negotiates and
+// sets string selectors only, so leave a boolean option invisible to lookup.
+func (o *acpConfigOption) UnmarshalJSON(data []byte) error {
+	type plain acpConfigOption
+	var decoded struct {
+		plain
+		Value json.RawMessage `json:"currentValue"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	switch string(decoded.Value) {
+	case "true", "false":
+		*o = acpConfigOption{}
+		return nil
+	}
+	if len(decoded.Value) != 0 {
+		if err := json.Unmarshal(decoded.Value, &decoded.plain.CurrentValue); err != nil {
+			return err
+		}
+	}
+	*o = acpConfigOption(decoded.plain)
+	return nil
+}
+
 type acpSessionMeta struct {
 	SessionID     string            `json:"sessionId"`
 	ConfigOptions []acpConfigOption `json:"configOptions"`
