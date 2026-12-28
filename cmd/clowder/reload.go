@@ -69,7 +69,7 @@ func runReloadCLI(args []string, defaultDB string, out io.Writer) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	res, err := localserver.RequestHandover(ctx, addr, server.HandoverRequest{ExePath: targetBin, Reason: "clowder reload"})
+	res, err := localserver.RequestHandover(ctx, addr, server.HandoverRequest{ExePath: targetBin, Reason: cutoverAuditReason("clowder reload")})
 	if err != nil {
 		if errors.Is(err, localserver.ErrHandoverNotSupported) {
 			fmt.Fprintln(out, "提示：当前运行中的旧实例暂不支持无中断热交接，尝试按常规方式重启…")

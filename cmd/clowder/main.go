@@ -75,6 +75,15 @@ func dispatchMainCommand(sub string, argv []string, defaultDB string) error {
 }
 
 func dispatchHostCommand(sub string, args []string, defaultDB string) (error, bool) {
+	// 切流门禁：stop / restart / reload / update 仅 hotfix 常驻话题可调
+	// （策略 ~/.clowder-l/cutover.json）。在进入各 case（含 flag 解析）前判定，
+	// --force 只绕忙闲检查、不绕身份门；start / serve 不拦。
+	if isCutoverGatedCommand(sub) {
+		if rej := cutoverGateRejection(sub); rej != nil {
+			fmt.Fprint(os.Stderr, rej.message)
+			return cliExitCodeError{code: 1}, true
+		}
+	}
 	switch sub {
 	case "serve":
 		return runServer(args, defaultDB), true

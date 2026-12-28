@@ -548,7 +548,7 @@ func detectUpdateTargetServer(absData string, explicitData bool) (running, svcMa
 
 func tryHotHandoverAfterUpdate(newBinPath, addr, absData string, desktopInst *updater.DesktopInstall, restartDesktop bool, backupBin string, out io.Writer) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	res, hoErr := localserver.RequestHandover(ctx, addr, server.HandoverRequest{ExePath: newBinPath, Reason: "clowder update"})
+	res, hoErr := localserver.RequestHandover(ctx, addr, server.HandoverRequest{ExePath: newBinPath, Reason: cutoverAuditReason("clowder update")})
 	cancel()
 	if hoErr != nil {
 		if !errors.Is(hoErr, localserver.ErrHandoverNotSupported) {

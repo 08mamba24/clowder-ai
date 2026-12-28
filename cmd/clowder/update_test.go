@@ -162,7 +162,7 @@ func TestMaybeRestartAfterUpdateUsesCLOWDERAPIURLForHotHandover(t *testing.T) {
 	if !handoverCalled {
 		t.Fatalf("expected hot handover via CLOWDER_API_URL, output=%q", out.String())
 	}
-	if gotReq.ExePath != "/tmp/clowder-new" || gotReq.Reason != "clowder update" {
+	if gotReq.ExePath != "/tmp/clowder-new" || !strings.HasPrefix(gotReq.Reason, "clowder update") {
 		t.Fatalf("unexpected handover request: %+v", gotReq)
 	}
 	if !strings.Contains(out.String(), "热重启完成") || !strings.Contains(out.String(), "后台静默排空 1 个活跃话题") {
@@ -310,7 +310,7 @@ func TestMaybeRestartAfterUpdateRollsBackOnHealthProbeFailure(t *testing.T) {
 	if len(handovers) != 2 {
 		t.Fatalf("expected 2 handover requests (update + rollback), got %d: %+v", len(handovers), handovers)
 	}
-	if handovers[0].Reason != "clowder update" || handovers[1].Reason != "clowder update rollback" {
+	if !strings.HasPrefix(handovers[0].Reason, "clowder update") || handovers[1].Reason != "clowder update rollback" {
 		t.Fatalf("unexpected handover reasons: %+v", handovers)
 	}
 }

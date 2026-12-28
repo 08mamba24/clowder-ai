@@ -496,7 +496,7 @@ func tryRestartHotHandover(absData, wantAddr string, explicitData bool, out io.W
 	}
 	exe, _ := resolveExecutablePath()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	res, hoErr := localserver.RequestHandover(ctx, handoverAddr, server.HandoverRequest{ExePath: exe, Reason: "clowder restart"})
+	res, hoErr := localserver.RequestHandover(ctx, handoverAddr, server.HandoverRequest{ExePath: exe, Reason: cutoverAuditReason("clowder restart")})
 	cancel()
 	if hoErr == nil {
 		printHandoverSummary(out, res)
