@@ -23,6 +23,11 @@ func TestClassifyChineseQuotaExhaustionYieldsToThrottling(t *testing.T) {
 			want: ErrorKindQuotaExhausted,
 		},
 		{
+			name: "qianwen token-plan quota exhausted",
+			text: "429 Your token-plan 1-month quota has been exhausted. The quota will reset at 01-18 16:00:00 UTC.",
+			want: ErrorKindQuotaExhausted,
+		},
+		{
 			name: "chinese concurrency throttle overrides generic quota words",
 			text: "并发请求过多，额度上限提示：too many active sessions",
 			want: ErrorKindRateLimit,
@@ -54,6 +59,28 @@ func TestParseQuotaResetAtAbsoluteRelativeAndTimezone(t *testing.T) {
 			t.Fatal("expected parse success")
 		}
 		want := time.Date(2026, 12, 28, 12, 30, 0, 0, time.UTC)
+		if !got.Equal(want) {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	})
+
+	t.Run("month-day without year with UTC timezone", func(t *testing.T) {
+		got, ok := ParseQuotaResetAt("429 Your token-plan 1-month quota has been exhausted. The quota will reset at 01-18 16:00:00 UTC.", now)
+		if !ok {
+			t.Fatal("expected parse success")
+		}
+		want := time.Date(2027, 1, 18, 16, 0, 0, 0, time.UTC)
+		if !got.Equal(want) {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	})
+
+	t.Run("month-day without year offset timezone", func(t *testing.T) {
+		got, ok := ParseQuotaResetAt("quota exhausted; resets at 01-18 16:00:00 +08:00", now)
+		if !ok {
+			t.Fatal("expected parse success")
+		}
+		want := time.Date(2027, 1, 18, 16, 0, 0, 0, time.FixedZone("+08:00", 8*3600))
 		if !got.Equal(want) {
 			t.Fatalf("got %v want %v", got, want)
 		}

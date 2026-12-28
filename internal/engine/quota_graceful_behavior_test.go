@@ -20,6 +20,7 @@ func TestQuotaParkThresholdsAndNearResetRetry(t *testing.T) {
 	for _, raw := range []string{
 		"Individual quota reached. Resets in 1h.",
 		"额度已耗尽，3小时后重置",
+		"429 Your token-plan 1-month quota has been exhausted. The quota will reset at 01-18 16:00:00 UTC.",
 	} {
 		if got, ok := quotaNearResetRetryClass(cls, raw, now); ok {
 			t.Fatalf("expected long reset window not to short-retry for %q, got %+v", raw, got)

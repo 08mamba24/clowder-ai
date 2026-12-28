@@ -14,6 +14,9 @@ var (
 	quotaResetMonthDayRe = regexp.MustCompile(
 		`(\d{1,2})月(\d{1,2})日?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?`,
 	)
+	quotaResetMonthDayTimeRe = regexp.MustCompile(
+		`(?i)(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(UTC|GMT|Z|[+-]\d{2}:?\d{2}))?`,
+	)
 	quotaResetClockRe = regexp.MustCompile(
 		`(?i)(?:resets?\s+(?:at|on)?\s*|available\s+at\s*|将在\s*|将于\s*|限额将在\s*|限额将于\s*|重置(?:时间)?(?:为|是|：|:)?\s*|恢复(?:时间)?(?:为|是|：|:)?\s*)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?`,
 	)
@@ -52,6 +55,25 @@ func ParseQuotaResetAt(raw string, now time.Time) (time.Time, bool) {
 	if m := quotaResetDateTimeRe.FindStringSubmatch(text); len(m) > 1 {
 		if t, ok := parseQuotaResetDateTime(m[1], loc); ok {
 			return t, true
+		}
+	}
+	if m := quotaResetMonthDayTimeRe.FindStringSubmatch(text); len(m) > 6 {
+		month, _ := strconv.Atoi(m[1])
+		day, _ := strconv.Atoi(m[2])
+		hour, _ := strconv.Atoi(m[3])
+		minute, _ := strconv.Atoi(m[4])
+		second := 0
+		if m[5] != "" {
+			second, _ = strconv.Atoi(m[5])
+		}
+		if zone, zoneOK := quotaResetZone(m[6], loc); zoneOK {
+			year := now.In(zone).Year()
+			if t, ok := buildQuotaResetLocalTime(year, month, day, hour, minute, second, zone); ok {
+				if t.Before(now.Add(-12 * time.Hour)) {
+					t = time.Date(year+1, time.Month(month), day, hour, minute, second, 0, zone)
+				}
+				return t, true
+			}
 		}
 	}
 	if m := quotaResetMonthDayRe.FindStringSubmatch(text); len(m) > 3 {
@@ -138,6 +160,33 @@ func parseQuotaResetDateTime(raw string, loc *time.Location) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+func quotaResetZone(raw string, fallback *time.Location) (*time.Location, bool) {
+	tz := strings.ToUpper(strings.TrimSpace(raw))
+	switch tz {
+	case "":
+		return fallback, true
+	case "UTC", "GMT", "Z":
+		return time.UTC, true
+	}
+	sign := 1
+	if strings.HasPrefix(tz, "-") {
+		sign = -1
+	}
+	digits := strings.NewReplacer("+", "", "-", "", ":", "").Replace(tz)
+	if len(digits) != 4 {
+		return nil, false
+	}
+	hours, err := strconv.Atoi(digits[:2])
+	if err != nil {
+		return nil, false
+	}
+	minutes, err := strconv.Atoi(digits[2:])
+	if err != nil || hours > 23 || minutes > 59 {
+		return nil, false
+	}
+	return time.FixedZone(tz, sign*(hours*3600+minutes*60)), true
 }
 
 func buildQuotaResetLocalTime(year, month, day, hour, minute, second int, loc *time.Location) (time.Time, bool) {
