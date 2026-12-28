@@ -418,7 +418,6 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 			}
 			if len(available) > 0 {
 				routedTopics := make(map[string]string, len(available))
-				guestTargets := make(map[string]bool, len(available))
 				allSameTopic := true
 				dispatchByTarget := make(map[string]store.ActionDispatch, len(reply.Action.Dispatches))
 				for _, dispatch := range reply.Action.Dispatches {
@@ -432,7 +431,6 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 						continue
 					}
 					routedTopics[target] = routed
-					guestTargets[target] = handoffGuest
 					if routed != topicID || handoffGuest {
 						allSameTopic = false
 					}
@@ -465,12 +463,13 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 						dispatch = specific
 					}
 					targetThen := ""
-					if !returnAssigned && routedTopics[target] == topicID && !guestTargets[target] {
+					if !returnAssigned && routedTopics[target] == topicID {
 						targetThen = then
-						returnAssigned = true
 					}
 					if err := e.dispatchHandoffToTarget(topicID, target, reply, dispatch.Goal, dispatch.Effort, ModeIdeate, targetThen, &dispatch, "", reply.HopDepth+1); err != nil {
 						e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", target), err, speaker.ID)
+					} else if targetThen != "" {
+						returnAssigned = true
 					}
 				}
 			}

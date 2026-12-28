@@ -560,3 +560,51 @@ func TestMixedParallelHandoffThenNotifyOnlySameTopicTarget(t *testing.T) {
 		t.Fatalf("cross-topic target must not carry coordinator return: %+v", homeQueue.Items[0])
 	}
 }
+
+func TestParallelGuestHandoffRetainsSingleThenNotify(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	eng, st := setupTestEngine(t, func(_ context.Context, _ runtime.RunRequest, emit func(runtime.Event)) {
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "guest queued"})
+	})
+	eng.SetMainTopicResolver(func(string) string { return "" })
+	source := mustTopic(t, st, store.Topic{Title: "guest 并行来源", LeadAgentID: "claude"})
+	if _, err := st.SetTopicQueuePaused(ctx, source.ID, true, "test guest pause"); err != nil {
+		t.Fatal(err)
+	}
+	eng.SetAgentReadinessResolver(func(_ context.Context, agents []store.Agent) []store.Agent {
+		out := append([]store.Agent(nil), agents...)
+		for i := range out {
+			if out[i].ID == "gemini" {
+				out[i].QuotaExhausted = true
+				out[i].QuotaExhaustedReason = "额度已耗尽"
+			}
+		}
+		return out
+	})
+	speaker, err := st.GetAgent(ctx, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := st.ListAgents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := store.Message{
+		TopicID: source.ID, SenderType: store.SenderAgent, AgentID: speaker.ID,
+		Content: "guest 并行交接", Status: store.StatusComplete,
+		Action: &store.ActionIntent{Action: "parallel", Targets: []string{"codex", "gemini"}, ThenNotify: "claude"},
+	}
+	eng.handlePostCompletionWithReturn(source.ID, speaker, reply, agents, "", false)
+	queue, err := st.GetTopicQueueState(ctx, source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.Items) != 1 || queue.Items[0].PendingTargets[0] != "codex" || queue.Items[0].ThenNotify != "claude" || !queue.Items[0].HandoffGuest {
+		t.Fatalf("guest target must retain the sole then return: %+v", queue.Items)
+	}
+	entries := eng.ListDeferredOutbox(ctx)
+	if len(entries) != 1 || entries[0].TargetAgentID != "gemini" || entries[0].ThenNotify != "" {
+		t.Fatalf("exhausted sibling must remain deferred without duplicate then: %+v", entries)
+	}
+}
