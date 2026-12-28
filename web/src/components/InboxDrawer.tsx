@@ -375,8 +375,8 @@ function InboxPendingRow({
           title={
             entry.kind === "quota"
               ? L(
-                  "本额度窗口内不再显示此提醒（所有活跃额度池一并忽略），出现新的顺延、耗尽成员或重置后会再次出现",
-                  "Hide all active quota reminders for the current window; they return on a new deferral, exhausted member, or reset",
+                  "本额度窗口内不再显示此提醒，出现新的顺延或重置后会再次出现",
+                  "Hide this quota reminder for the current window; it returns on a new deferral or reset",
                 )
               : entry.kind === "error"
                 ? L("忽略此报错并移出收件箱", "Dismiss error from Inbox")

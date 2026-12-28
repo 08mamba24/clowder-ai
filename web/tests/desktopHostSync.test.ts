@@ -148,7 +148,7 @@ test("mergeCrossHostPendingEntries keeps pure quota cards visible without counti
     ["ping:remote-t1", "quota:remote-zai", "quota:summary"],
   );
   const localQuota = merged.entries.find((e) => e.key === "quota:summary");
-  assert.equal(localQuota?.title, "额度提醒 · 2 个池耗尽");
+  assert.equal(localQuota?.title, "额度提醒 · 2 个池");
   assert.deepEqual(localQuota?.quotaPools?.map((p) => p.pool), ["zai", "um-qianwen"]);
   assert.equal(merged.totalCount, 2);
   assert.equal(merged.otherHostsCount, 1);

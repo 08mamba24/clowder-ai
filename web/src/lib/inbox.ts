@@ -44,17 +44,17 @@ export function countActionableInboxEntries(
 export function formatInboxQuotaSummaryTitle(exhaustedPoolCount: number): string {
   if (exhaustedPoolCount <= 0) return tr("额度提醒", "Quota alert");
   if (exhaustedPoolCount === 1) {
-    return tr("额度提醒 · 1 个池耗尽", "Quota alert · 1 pool exhausted");
+    return tr("额度提醒 · 1 个池", "Quota alert · 1 pool");
   }
   return tr(
-    `额度提醒 · ${exhaustedPoolCount} 个池耗尽`,
-    `Quota alert · ${exhaustedPoolCount} pools exhausted`,
+    `额度提醒 · ${exhaustedPoolCount} 个池`,
+    `Quota alert · ${exhaustedPoolCount} pools`,
   );
 }
 
 /**
- * Adaptive countdown to the reset time (same tiers as usage-monitor):
- * >= 1 day → days, < 1 day → hours (decimal under 6h), < 1 hour → minutes.
+ * Compact countdown to the reset time (same tiers as usage-monitor):
+ * >= 1 day → days, < 1 day → hours (decimal under 6h, capped at 23h), < 1 hour → minutes.
  */
 export function formatInboxQuotaResetCountdown(
   iso: string | undefined,
@@ -67,24 +67,24 @@ export function formatInboxQuotaResetCountdown(
   if (remainingMs <= 0) return "";
   if (remainingMs < 3600000) {
     const minutes = Math.max(1, Math.floor(remainingMs / 60000));
-    return tr(`${minutes} 分钟后`, `in ${minutes}m`);
+    return `${minutes}m`;
   }
   if (remainingMs < 86400000) {
     const exactHours = remainingMs / 3600000;
     if (exactHours < 6) {
       const hours = Math.round(exactHours * 10) / 10;
-      return tr(`${hours} 小时后`, `in ${hours}h`);
+      return `${hours}h`;
     }
     const hours = Math.min(23, Math.round(exactHours));
-    return tr(`${hours} 小时后`, `in ${hours}h`);
+    return `${hours}h`;
   }
   const days = Math.round(remainingMs / 86400000);
-  return tr(`${days} 天后`, `in ${days}d`);
+  return `${days}d`;
 }
 
 /**
  * One line describing an exhausted pool inside the aggregated quota card:
- * pool label, exhausted member count/names, deferred work, and reset clock.
+ * pool label, exhausted member names, deferred work, and reset countdown.
  */
 export function formatInboxQuotaPoolDetail(
   pool: InboxQuotaPool,
@@ -96,32 +96,23 @@ export function formatInboxQuotaPoolDetail(
       .filter((m) => m.exhausted)
       .map((m) => m.agentName.trim())
       .filter(Boolean);
-    if (pool.exhaustedCount === 1 && names.length === 1) {
-      parts.push(names[0]);
-    } else if (names.length > 0) {
-      parts.push(
-        tr(
-          `${pool.exhaustedCount}/${pool.memberCount} 耗尽（${names.join("/")}）`,
-          `${pool.exhaustedCount}/${pool.memberCount} exhausted (${names.join("/")})`,
-        ),
-      );
+    if (names.length > 0) {
+      parts.push(names.join("/"));
     } else {
-      parts.push(
-        tr(
-          `${pool.exhaustedCount}/${pool.memberCount} 耗尽`,
-          `${pool.exhaustedCount}/${pool.memberCount} exhausted`,
-        ),
-      );
+      parts.push(`${pool.exhaustedCount}/${pool.memberCount}`);
+    }
+    if (pool.deferredCount > 0) {
+      parts.push(tr(`${pool.deferredCount} 项顺延`, `${pool.deferredCount} deferred`));
+    }
+    const resetCountdown = formatInboxQuotaResetCountdown(pool.resetAt, now);
+    if (resetCountdown) {
+      parts.push(resetCountdown);
     }
   } else {
-    parts.push(tr("额度已恢复", "quota recovered"));
-  }
-  if (pool.deferredCount > 0) {
-    parts.push(tr(`${pool.deferredCount} 项顺延`, `${pool.deferredCount} deferred`));
-  }
-  const resetCountdown = formatInboxQuotaResetCountdown(pool.resetAt, now);
-  if (resetCountdown) {
-    parts.push(tr(`预计 ${resetCountdown}恢复`, `resets ${resetCountdown}`));
+    parts.push(tr("已恢复", "recovered"));
+    if (pool.deferredCount > 0) {
+      parts.push(tr(`${pool.deferredCount} 项顺延`, `${pool.deferredCount} deferred`));
+    }
   }
   const body = parts.join(" · ");
   return tr(`${pool.label}：${body}`, `${pool.label}: ${body}`);

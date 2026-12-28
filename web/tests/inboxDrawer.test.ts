@@ -100,7 +100,7 @@ test("buildInboxPendingEntries aggregates all quota pools into one summary card"
   assert.deepEqual(entries.map((e) => e.key), ["quota:summary", "ping:t-1"]);
   const quota = entries[0];
   assert.equal(quota.kind, "quota");
-  assert.equal(quota.title, "额度提醒 · 3 个池耗尽");
+  assert.equal(quota.title, "额度提醒 · 3 个池");
   assert.equal(quota.topicId, "t-quota");
   assert.equal(quota.topicTitle, "千问 QTP");
   assert.equal(quota.badgeLabel, "额度");
@@ -123,7 +123,7 @@ test("buildInboxPendingEntries handles single-pool and zero-pool quota cases", (
   const single = buildInboxPendingEntries([], [], [pool]);
   assert.equal(single.length, 1);
   assert.equal(single[0].key, "quota:summary");
-  assert.equal(single[0].title, "额度提醒 · 1 个池耗尽");
+  assert.equal(single[0].title, "额度提醒 · 1 个池");
   assert.deepEqual(single[0].quotaPools, [pool]);
 
   const empty = buildInboxPendingEntries([], [], []);
@@ -162,17 +162,17 @@ test("multi-pool quota summary counts as one badge item and resurfaces per pool 
   // A resurfaced pool (e.g. changed resetAt) returns on its own; two resurfaced pools share one card.
   const oneBack = buildInboxPendingEntries([], [], [purePools[1]]);
   assert.equal(oneBack.length, 1);
-  assert.equal(oneBack[0].title, "额度提醒 · 1 个池耗尽");
+  assert.equal(oneBack[0].title, "额度提醒 · 1 个池");
   assert.deepEqual(oneBack[0].quotaPools?.map((p) => p.pool), ["mcode:minimax"]);
   const twoBack = buildInboxPendingEntries([], [], [purePools[0], purePools[2]]);
   assert.equal(twoBack.length, 1);
-  assert.equal(twoBack[0].title, "额度提醒 · 2 个池耗尽");
+  assert.equal(twoBack[0].title, "额度提醒 · 2 个池");
   assert.deepEqual(twoBack[0].quotaPools?.map((p) => p.pool), ["zai", "um-qianwen"]);
 });
 
 test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and reset countdown", () => {
-  assert.equal(formatInboxQuotaSummaryTitle(3), "额度提醒 · 3 个池耗尽");
-  assert.equal(formatInboxQuotaSummaryTitle(1), "额度提醒 · 1 个池耗尽");
+  assert.equal(formatInboxQuotaSummaryTitle(3), "额度提醒 · 3 个池");
+  assert.equal(formatInboxQuotaSummaryTitle(1), "额度提醒 · 1 个池");
   assert.equal(formatInboxQuotaSummaryTitle(0), "额度提醒");
 
   const now = new Date(2026, 11, 28, 18, 0, 0);
@@ -226,27 +226,41 @@ test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and 
     updatedAt: "2026-12-28T10:00:00Z",
   };
 
-  assert.equal(formatInboxQuotaPoolDetail(zai, now), "智谱 GLM：素狸 · 预计 45 分钟后恢复");
+  const unnamed = {
+    pool: "unnamed",
+    label: "无名单池",
+    memberCount: 2,
+    exhaustedCount: 2,
+    deferredCount: 0,
+    members: [],
+    resetAt: after(45),
+    summary: "",
+    updatedAt: "2026-12-28T09:00:00Z",
+  };
+
+  assert.equal(formatInboxQuotaPoolDetail(zai, now), "智谱 GLM：素狸 · 45m");
   assert.equal(
     formatInboxQuotaPoolDetail(minimax, now),
-    "MiniMax 5h 窗口：4/4 耗尽（墨橘/蜜橘/青橘/浅墨） · 预计 2.5 小时后恢复",
+    "MiniMax 5h 窗口：墨橘/蜜橘/青橘/浅墨 · 2.5h",
   );
   assert.equal(
     formatInboxQuotaPoolDetail(qianwen, now),
-    "千问 QTP：云墨 · 2 项顺延 · 预计 21 天后恢复",
+    "千问 QTP：云墨 · 2 项顺延 · 21d",
   );
-  assert.equal(formatInboxQuotaPoolDetail(recovered, now), "其他池：额度已恢复 · 1 项顺延");
+  assert.equal(formatInboxQuotaPoolDetail(unnamed, now), "无名单池：2/2 · 45m");
+  assert.equal(formatInboxQuotaPoolDetail(recovered, now), "其他池：已恢复 · 1 项顺延");
 
-  assert.equal(formatInboxQuotaResetCountdown(after(0.5), now), "1 分钟后");
-  assert.equal(formatInboxQuotaResetCountdown(after(59), now), "59 分钟后");
-  assert.equal(formatInboxQuotaResetCountdown(after(61), now), "1 小时后");
-  assert.equal(formatInboxQuotaResetCountdown(after(90), now), "1.5 小时后");
-  assert.equal(formatInboxQuotaResetCountdown(after(6 * 60), now), "6 小时后");
-  assert.equal(formatInboxQuotaResetCountdown(after(23 * 60 + 59), now), "23 小时后");
-  assert.equal(formatInboxQuotaResetCountdown(after(24 * 60), now), "1 天后");
-  assert.equal(formatInboxQuotaResetCountdown(after(72 * 60), now), "3 天后");
+  assert.equal(formatInboxQuotaResetCountdown(after(0.5), now), "1m");
+  assert.equal(formatInboxQuotaResetCountdown(after(59), now), "59m");
+  assert.equal(formatInboxQuotaResetCountdown(after(61), now), "1h");
+  assert.equal(formatInboxQuotaResetCountdown(after(90), now), "1.5h");
+  assert.equal(formatInboxQuotaResetCountdown(after(6 * 60), now), "6h");
+  assert.equal(formatInboxQuotaResetCountdown(after(23 * 60 + 59), now), "23h");
+  assert.equal(formatInboxQuotaResetCountdown(after(24 * 60), now), "1d");
+  assert.equal(formatInboxQuotaResetCountdown(after(72 * 60), now), "3d");
   assert.equal(formatInboxQuotaResetCountdown(after(-1), now), "");
   assert.equal(formatInboxQuotaResetCountdown(undefined, now), "");
+  assert.equal(formatInboxQuotaResetCountdown("not-a-date", now), "");
 });
 
 test("pure quota status cards stay listed but do not keep unread badges lit", () => {
