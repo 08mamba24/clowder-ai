@@ -904,6 +904,7 @@ func TestIsAllowedRemoteRequestAllowlist(t *testing.T) {
 		{http.MethodGet, "/api/v1/harnesses?refresh=0"},
 		{http.MethodGet, "/api/v1/projects"},
 		{http.MethodGet, "/api/v1/inbox"},
+		{http.MethodPost, "/api/v1/inbox/quota-pools/dismiss"},
 		{http.MethodGet, "/api/v1/search?q=hello"},
 		{http.MethodGet, "/api/v1/approvals?topicId=t1"},
 		{http.MethodGet, "/api/v1/approvals/a1/evolution"},

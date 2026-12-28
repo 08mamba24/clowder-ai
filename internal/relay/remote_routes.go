@@ -84,8 +84,13 @@ func parseRemoteTunnelPathSegments(rawPath string) ([]string, bool) {
 
 func matchRemoteAPIV1Route(method string, rest []string) bool {
 	switch rest[0] {
-	case "health", "events", "harnesses", "projects", "inbox", "search":
+	case "health", "events", "harnesses", "projects", "search":
 		return method == http.MethodGet && len(rest) == 1
+	case "inbox":
+		if len(rest) == 1 {
+			return method == http.MethodGet
+		}
+		return len(rest) == 3 && rest[1] == "quota-pools" && rest[2] == "dismiss" && method == http.MethodPost
 	case "ui-style", "user-profile":
 		return (method == http.MethodGet || method == http.MethodPut) && len(rest) == 1
 	case "relay":

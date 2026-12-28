@@ -204,6 +204,7 @@ type Server struct {
 	fsWatcher     *fsWatcher
 	ingestLimiter *ingestRateLimiter
 	stickersMu    sync.Mutex
+	inboxQuotaMu  sync.Mutex
 
 	libraryState serverLibraryState
 	remoteState  serverRemoteState

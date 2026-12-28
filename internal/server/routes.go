@@ -224,6 +224,7 @@ func (s *Server) registerTopicInteractionRoutes() {
 	s.mux.HandleFunc("POST /api/v1/topics/{id}/dismiss", s.handleDismissNeedsReply)
 	// Unified Inbox & Structured Approvals
 	s.mux.HandleFunc("GET /api/v1/inbox", s.handleGetInbox)
+	s.mux.HandleFunc("POST /api/v1/inbox/quota-pools/dismiss", s.handleDismissInboxQuotaPool)
 	s.mux.HandleFunc("GET /api/v1/approvals", s.handleListApprovals)
 	s.mux.HandleFunc("POST /api/v1/approvals", s.handleCreateApproval)
 	s.mux.HandleFunc("GET /api/v1/approvals/{id}/evolution", s.handleGetApprovalEvolution)

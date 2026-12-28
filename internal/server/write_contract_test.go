@@ -252,6 +252,8 @@ func TestWriteContractMalformedJSONMatrix(t *testing.T) {
 		{"memory config", http.MethodPut, "/api/v1/memory/config"},
 		{"memory create item", http.MethodPost, "/api/v1/memory/items"},
 		{"memory update item", http.MethodPut, "/api/v1/memory/items/" + env.memItemID},
+		// Inbox
+		{"dismiss quota pool", http.MethodPost, "/api/v1/inbox/quota-pools/dismiss"},
 		// CLI updates
 		{"cli check", http.MethodPost, "/api/v1/cli-updates/check"},
 		{"cli auto-check", http.MethodPut, "/api/v1/cli-updates/auto-check"},

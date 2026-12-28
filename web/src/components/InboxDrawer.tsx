@@ -74,6 +74,7 @@ interface Props {
     hostName?: string;
   }) => void;
   onDismissTopicAttention: (topicId: string, hostId?: string) => Promise<void>;
+  onDismissQuotaPool: (pool: string, hostId?: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -275,6 +276,7 @@ function InboxPendingRow({
   activeHostId,
   onSelectEntry,
   onDismissTopicAttention,
+  onDismissQuotaPool,
 }: {
   entry: CrossHostInboxEntry;
   agent?: Agent;
@@ -283,6 +285,7 @@ function InboxPendingRow({
   activeHostId: string;
   onSelectEntry: Props["onSelectEntry"];
   onDismissTopicAttention: Props["onDismissTopicAttention"];
+  onDismissQuotaPool: Props["onDismissQuotaPool"];
 }) {
   const { L, resolvedLocale } = useI18n();
   const isOtherHost = entry.hostId !== activeHostId;
@@ -348,21 +351,34 @@ function InboxPendingRow({
       ) : (
         <div className="inbox-item-jump is-static">{content}</div>
       )}
-      {(entry.kind === "ping" || entry.kind === "error") && (
+      {(entry.kind === "ping" || entry.kind === "error" || entry.kind === "quota") && (
         <button
           type="button"
           className="inbox-item-dismiss"
           title={
-            entry.kind === "error"
-              ? L("忽略此报错并移出收件箱", "Dismiss error from Inbox")
-              : L("标为已知晓", "Mark as acknowledged")
+            entry.kind === "quota"
+              ? L(
+                  "本额度窗口内不再显示此提醒，出现新的顺延或重置后会再次出现",
+                  "Hide this quota reminder for the current window; it returns on a new deferral or reset",
+                )
+              : entry.kind === "error"
+                ? L("忽略此报错并移出收件箱", "Dismiss error from Inbox")
+                : L("标为已知晓", "Mark as acknowledged")
           }
           onClick={(e) => {
             e.stopPropagation();
+            if (entry.kind === "quota") {
+              void onDismissQuotaPool(entry.quotaPool?.pool ?? "", entry.hostId);
+              return;
+            }
             void onDismissTopicAttention(entry.topicId, entry.hostId);
           }}
         >
-          {entry.kind === "error" ? L("忽略", "Dismiss") : L("知晓", "Dismiss")}
+          {entry.kind === "quota"
+            ? L("忽略", "Dismiss")
+            : entry.kind === "error"
+              ? L("忽略", "Dismiss")
+              : L("知晓", "Dismiss")}
         </button>
       )}
     </div>
@@ -539,6 +555,7 @@ function InboxDrawerList({
   showHostBadge,
   onSelectEntry,
   onDismissTopicAttention,
+  onDismissQuotaPool,
 }: {
   tab: "pending" | "handled";
   visiblePending: CrossHostInboxEntry[];
@@ -550,6 +567,7 @@ function InboxDrawerList({
   showHostBadge: boolean;
   onSelectEntry: Props["onSelectEntry"];
   onDismissTopicAttention: Props["onDismissTopicAttention"];
+  onDismissQuotaPool: Props["onDismissQuotaPool"];
 }) {
   const { L } = useI18n();
   if (tab === "pending") {
@@ -582,6 +600,7 @@ function InboxDrawerList({
             activeHostId={activeHostId}
             onSelectEntry={onSelectEntry}
             onDismissTopicAttention={onDismissTopicAttention}
+            onDismissQuotaPool={onDismissQuotaPool}
           />
         ))}
       </>
@@ -631,6 +650,7 @@ export function InboxDrawer({
   anchorRef,
   onSelectEntry,
   onDismissTopicAttention,
+  onDismissQuotaPool,
   onClose,
 }: Props) {
   const { L } = useI18n();
@@ -702,6 +722,7 @@ export function InboxDrawer({
           showHostBadge={hostOptions.length > 1}
           onSelectEntry={onSelectEntry}
           onDismissTopicAttention={onDismissTopicAttention}
+          onDismissQuotaPool={onDismissQuotaPool}
         />
       </div>
     </div>

@@ -16,7 +16,7 @@ import type { useDesktopWindowAndBadges } from "../../hooks/useDesktopWindowAndB
 import type { useTopicActions } from "../../hooks/useTopicActions";
 import type { useTopicWorkbench } from "../../hooks/useTopicWorkbench";
 import type { DesktopMultiHostState } from "../../hooks/useDesktopMultiHost";
-import { dismissTopicAttentionOnHost, LOCAL_HOST_ID } from "../../lib/desktopHostSync";
+import { dismissInboxQuotaPoolOnHost, dismissTopicAttentionOnHost, LOCAL_HOST_ID } from "../../lib/desktopHostSync";
 import type { InboxHostOption } from "../InboxDrawer";
 import type { useWorkspaceData } from "../../hooks/useWorkspaceData";
 import { api, type Topic } from "../../lib/api";
@@ -212,6 +212,15 @@ export function AppModals(props: AppModalsProps) {
             }
             const updated = await api.dismissNeedsReply(topicId);
             workspace.updateKnownTopic(updated);
+          }}
+          onDismissQuotaPool={async (pool, hostId) => {
+            if (hostId !== undefined && hostId !== multiHost.activeHostId) {
+              await dismissInboxQuotaPoolOnHost(hostId, pool);
+              await multiHost.refreshOtherHostsInbox();
+              return;
+            }
+            await api.dismissInboxQuotaPool(pool);
+            await workspace.refreshInbox();
           }}
           onClose={onCloseInbox}
         />

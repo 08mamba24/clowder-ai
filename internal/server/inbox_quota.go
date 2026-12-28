@@ -2,7 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -12,6 +16,22 @@ import (
 	"github.com/meow-club/clowder-ai-air/internal/i18n"
 	"github.com/meow-club/clowder-ai-air/internal/store"
 )
+
+const (
+	inboxQuotaDismissedSettingKey = "inbox.quota_pool.dismissed"
+	inboxQuotaMiniMaxPoolKey      = "mcode:minimax"
+	inboxQuotaMiniMaxPoolLabel    = "MiniMax"
+)
+
+// inboxQuotaPoolDismissed records the pool state the user acknowledged. The
+// pool stays hidden while resetAt is unchanged and no new exhaustion or
+// deferred delivery has appeared since the dismissal.
+type inboxQuotaPoolDismissed struct {
+	ResetAt         string    `json:"resetAt,omitempty"`
+	ExhaustedAgents []string  `json:"exhaustedAgents,omitempty"`
+	DeferredCount   int       `json:"deferredCount,omitempty"`
+	DismissedAt     time.Time `json:"dismissedAt"`
+}
 
 // InboxQuotaPoolMember describes one roster member inside a quota pool card.
 type InboxQuotaPoolMember struct {
@@ -45,6 +65,12 @@ func inboxQuotaPoolIdentity(a store.Agent) (key, label string) {
 	if adapter == "" {
 		return "unknown", "未知配额池"
 	}
+	// Native mcode models (no custom_provider billing route) all draw from the
+	// single MiniMax login window. Group them by pool instead of by model name;
+	// zai/um-qianwen routes are already split off by UsageCardProviderForAgent.
+	if adapter == "mcode" && accounts.MCodeExternalQuotaRoute(adapter, a.Model) == "" {
+		return inboxQuotaMiniMaxPoolKey, inboxQuotaMiniMaxPoolLabel
+	}
 	if id := strings.TrimSpace(a.AccountID); id != "" {
 		return adapter + ":" + id, adapter + " · " + id
 	}
@@ -72,6 +98,14 @@ func inboxQuotaCardLabel(card string) string {
 }
 
 func (s *Server) buildInboxQuotaPools(ctx context.Context) ([]InboxQuotaPool, error) {
+	pools, err := s.buildInboxQuotaPoolsRaw(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.filterDismissedInboxQuotaPools(ctx, pools), nil
+}
+
+func (s *Server) buildInboxQuotaPoolsRaw(ctx context.Context) ([]InboxQuotaPool, error) {
 	agents, err := s.store.ListAgents(ctx)
 	if err != nil {
 		return nil, err
@@ -173,6 +207,167 @@ func (s *Server) buildInboxQuotaPools(ctx context.Context) ([]InboxQuotaPool, er
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
 	return out, nil
+}
+
+func inboxQuotaResetAtKey(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func inboxQuotaExhaustedAgents(p InboxQuotaPool) []string {
+	ids := make([]string, 0, p.ExhaustedCount)
+	for _, m := range p.Members {
+		if m.Exhausted {
+			ids = append(ids, m.AgentID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// quotaPoolStateMaskedByDismissal reports whether the pool still matches the
+// state the user dismissed. A changed resetAt, a newly exhausted member, or a
+// larger deferred queue resurfaces the pool.
+func quotaPoolStateMaskedByDismissal(rec inboxQuotaPoolDismissed, p InboxQuotaPool) bool {
+	if rec.ResetAt != inboxQuotaResetAtKey(p.ResetAt) {
+		return false
+	}
+	if p.DeferredCount > rec.DeferredCount {
+		return false
+	}
+	acknowledged := make(map[string]struct{}, len(rec.ExhaustedAgents))
+	for _, id := range rec.ExhaustedAgents {
+		acknowledged[id] = struct{}{}
+	}
+	for _, id := range inboxQuotaExhaustedAgents(p) {
+		if _, ok := acknowledged[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) loadInboxQuotaPoolDismissedLocked(ctx context.Context) map[string]inboxQuotaPoolDismissed {
+	if s.store == nil {
+		return nil
+	}
+	raw, err := s.store.GetSetting(ctx, inboxQuotaDismissedSettingKey)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("warn: inbox quota dismiss setting read failed: %v", err)
+		}
+		return nil
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var records map[string]inboxQuotaPoolDismissed
+	if err := json.Unmarshal([]byte(raw), &records); err != nil {
+		if ctx.Err() == nil {
+			log.Printf("warn: inbox quota dismiss setting decode failed: %v", err)
+		}
+		return nil
+	}
+	return records
+}
+
+func (s *Server) saveInboxQuotaPoolDismissedLocked(ctx context.Context, records map[string]inboxQuotaPoolDismissed) error {
+	if s.store == nil {
+		return nil
+	}
+	if len(records) == 0 {
+		return s.store.SetSetting(ctx, inboxQuotaDismissedSettingKey, "")
+	}
+	b, err := json.Marshal(records)
+	if err != nil {
+		return err
+	}
+	return s.store.SetSetting(ctx, inboxQuotaDismissedSettingKey, string(b))
+}
+
+func (s *Server) filterDismissedInboxQuotaPools(ctx context.Context, pools []InboxQuotaPool) []InboxQuotaPool {
+	s.inboxQuotaMu.Lock()
+	defer s.inboxQuotaMu.Unlock()
+	records := s.loadInboxQuotaPoolDismissedLocked(ctx)
+	if len(records) == 0 {
+		return pools
+	}
+	active := make(map[string]struct{}, len(pools))
+	for _, p := range pools {
+		active[p.Pool] = struct{}{}
+	}
+	pruned := false
+	for key := range records {
+		if _, ok := active[key]; !ok {
+			delete(records, key)
+			pruned = true
+		}
+	}
+	if pruned {
+		if err := s.saveInboxQuotaPoolDismissedLocked(ctx, records); err != nil && ctx.Err() == nil {
+			log.Printf("warn: inbox quota dismiss prune failed: %v", err)
+		}
+	}
+	out := make([]InboxQuotaPool, 0, len(pools))
+	for _, p := range pools {
+		if rec, ok := records[p.Pool]; ok && quotaPoolStateMaskedByDismissal(rec, p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (s *Server) handleDismissInboxQuotaPool(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Pool string `json:"pool"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	pool := strings.TrimSpace(body.Pool)
+	if pool == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("pool is required"))
+		return
+	}
+	pools, err := s.buildInboxQuotaPoolsRaw(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	var target *InboxQuotaPool
+	for i := range pools {
+		if pools[i].Pool == pool {
+			target = &pools[i]
+			break
+		}
+	}
+	if target == nil {
+		writeErr(w, http.StatusNotFound, errors.New("quota pool has no active status"))
+		return
+	}
+	record := inboxQuotaPoolDismissed{
+		ResetAt:         inboxQuotaResetAtKey(target.ResetAt),
+		ExhaustedAgents: inboxQuotaExhaustedAgents(*target),
+		DeferredCount:   target.DeferredCount,
+		DismissedAt:     time.Now().UTC(),
+	}
+	s.inboxQuotaMu.Lock()
+	defer s.inboxQuotaMu.Unlock()
+	records := s.loadInboxQuotaPoolDismissedLocked(r.Context())
+	if records == nil {
+		records = map[string]inboxQuotaPoolDismissed{}
+	}
+	records[pool] = record
+	if err := s.saveInboxQuotaPoolDismissedLocked(r.Context(), records); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dismissed": true, "pool": pool})
 }
 
 func formatInboxQuotaPoolSummary(loc i18n.Locale, p *InboxQuotaPool, now time.Time) string {

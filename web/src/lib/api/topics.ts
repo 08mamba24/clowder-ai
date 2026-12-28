@@ -274,6 +274,11 @@ export const topicsApi = {
     req<Topic>(`/api/v1/topics/${encodeURIComponent(id)}/dismiss`, {
       method: "POST",
     }),
+  dismissInboxQuotaPool: (pool: string) =>
+    req<{ dismissed: boolean; pool: string }>("/api/v1/inbox/quota-pools/dismiss", {
+      method: "POST",
+      body: JSON.stringify({ pool }),
+    }),
 
   // Messages, Decisions & Routing
   listMessages: (

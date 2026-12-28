@@ -112,6 +112,20 @@ export async function dismissTopicAttentionOnHost(hostId: string, topicId: strin
   await relayClient.request(path, { method: "POST" }, hostId);
 }
 
+export async function dismissInboxQuotaPoolOnHost(hostId: string, pool: string): Promise<void> {
+  const path = "/api/v1/inbox/quota-pools/dismiss";
+  const init: RequestInit = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pool }),
+  };
+  if (!hostId) {
+    await fetch(path, init);
+    return;
+  }
+  await relayClient.request(path, init, hostId);
+}
+
 export interface MergedCrossHostInbox {
   entries: CrossHostInboxEntry[];
   countByHost: Record<string, number>;
