@@ -9,6 +9,7 @@ import {
 } from "../lib/desktopHostSync";
 import {
   computeInboxPopoverPosition,
+  formatInboxQuotaPoolDetail,
   isPureQuotaStatusEntry,
   type InboxPendingEntry,
   type InboxPopoverPosition,
@@ -74,7 +75,7 @@ interface Props {
     hostName?: string;
   }) => void;
   onDismissTopicAttention: (topicId: string, hostId?: string) => Promise<void>;
-  onDismissQuotaPool: (pool: string, hostId?: string) => Promise<void>;
+  onDismissQuotaPools: (pools: string[], hostId?: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -276,7 +277,7 @@ function InboxPendingRow({
   activeHostId,
   onSelectEntry,
   onDismissTopicAttention,
-  onDismissQuotaPool,
+  onDismissQuotaPools,
 }: {
   entry: CrossHostInboxEntry;
   agent?: Agent;
@@ -285,11 +286,18 @@ function InboxPendingRow({
   activeHostId: string;
   onSelectEntry: Props["onSelectEntry"];
   onDismissTopicAttention: Props["onDismissTopicAttention"];
-  onDismissQuotaPool: Props["onDismissQuotaPool"];
+  onDismissQuotaPools: Props["onDismissQuotaPools"];
 }) {
   const { L, resolvedLocale } = useI18n();
   const isOtherHost = entry.hostId !== activeHostId;
   const jumpable = Boolean(entry.topicId);
+  const quotaPoolDetails =
+    entry.kind === "quota"
+      ? (entry.quotaPools ?? []).map((pool) => ({
+          key: pool.pool || pool.label,
+          text: formatInboxQuotaPoolDetail(pool),
+        }))
+      : [];
   const content = (
     <>
       <div className="inbox-item-top">
@@ -328,6 +336,15 @@ function InboxPendingRow({
         </span>
         <span className="inbox-item-topic">{entry.topicTitle}</span>
       </div>
+      {quotaPoolDetails.length > 0 && (
+        <div className="inbox-quota-details">
+          {quotaPoolDetails.map((detail) => (
+            <div key={detail.key} className="inbox-quota-detail">
+              {detail.text}
+            </div>
+          ))}
+        </div>
+      )}
     </>
   );
   return (
@@ -358,8 +375,8 @@ function InboxPendingRow({
           title={
             entry.kind === "quota"
               ? L(
-                  "本额度窗口内不再显示此提醒，出现新的顺延或重置后会再次出现",
-                  "Hide this quota reminder for the current window; it returns on a new deferral or reset",
+                  "本额度窗口内不再显示此提醒（所有活跃额度池一并忽略），出现新的顺延、耗尽成员或重置后会再次出现",
+                  "Hide all active quota reminders for the current window; they return on a new deferral, exhausted member, or reset",
                 )
               : entry.kind === "error"
                 ? L("忽略此报错并移出收件箱", "Dismiss error from Inbox")
@@ -368,7 +385,8 @@ function InboxPendingRow({
           onClick={(e) => {
             e.stopPropagation();
             if (entry.kind === "quota") {
-              void onDismissQuotaPool(entry.quotaPool?.pool ?? "", entry.hostId);
+              const poolKeys = (entry.quotaPools ?? []).map((pool) => pool.pool).filter(Boolean);
+              if (poolKeys.length > 0) void onDismissQuotaPools(poolKeys, entry.hostId);
               return;
             }
             void onDismissTopicAttention(entry.topicId, entry.hostId);
@@ -555,7 +573,7 @@ function InboxDrawerList({
   showHostBadge,
   onSelectEntry,
   onDismissTopicAttention,
-  onDismissQuotaPool,
+  onDismissQuotaPools,
 }: {
   tab: "pending" | "handled";
   visiblePending: CrossHostInboxEntry[];
@@ -567,7 +585,7 @@ function InboxDrawerList({
   showHostBadge: boolean;
   onSelectEntry: Props["onSelectEntry"];
   onDismissTopicAttention: Props["onDismissTopicAttention"];
-  onDismissQuotaPool: Props["onDismissQuotaPool"];
+  onDismissQuotaPools: Props["onDismissQuotaPools"];
 }) {
   const { L } = useI18n();
   if (tab === "pending") {
@@ -600,7 +618,7 @@ function InboxDrawerList({
             activeHostId={activeHostId}
             onSelectEntry={onSelectEntry}
             onDismissTopicAttention={onDismissTopicAttention}
-            onDismissQuotaPool={onDismissQuotaPool}
+            onDismissQuotaPools={onDismissQuotaPools}
           />
         ))}
       </>
@@ -650,7 +668,7 @@ export function InboxDrawer({
   anchorRef,
   onSelectEntry,
   onDismissTopicAttention,
-  onDismissQuotaPool,
+  onDismissQuotaPools,
   onClose,
 }: Props) {
   const { L } = useI18n();
@@ -722,7 +740,7 @@ export function InboxDrawer({
           showHostBadge={hostOptions.length > 1}
           onSelectEntry={onSelectEntry}
           onDismissTopicAttention={onDismissTopicAttention}
-          onDismissQuotaPool={onDismissQuotaPool}
+          onDismissQuotaPools={onDismissQuotaPools}
         />
       </div>
     </div>

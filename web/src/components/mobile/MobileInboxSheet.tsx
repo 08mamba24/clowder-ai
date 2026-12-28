@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { api, type Agent, type Approval, type ApprovalResolveBody } from "../../lib/api";
 import { EVOLUTION_APPLY_ACTION, classifyApprovalState } from "../../lib/approvalCard";
+import { formatInboxQuotaPoolDetail } from "../../lib/inbox";
 import { relayClient, type RelayHostState } from "../../lib/relayClient";
 import { ApprovalHistoryWorks } from "../ApprovalWorks";
 import { type EvolutionDetailOpenOptions } from "../EvolutionDetailModal";
@@ -160,6 +161,15 @@ function MobileInboxPendingList({
               </button>
             ) : (
               <div className="m-inbox-card-title is-static">{entry.title}</div>
+            )}
+            {entry.kind === "quota" && (entry.quotaPools?.length ?? 0) > 0 && (
+              <div className="m-inbox-quota-details">
+                {(entry.quotaPools ?? []).map((pool) => (
+                  <div key={pool.pool || pool.label} className="m-inbox-quota-detail">
+                    {formatInboxQuotaPoolDetail(pool)}
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         );

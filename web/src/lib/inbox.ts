@@ -16,28 +16,101 @@ export interface InboxPendingEntry {
   timestamp: string;
   approval?: Approval;
   topic?: Topic;
-  quotaPool?: InboxQuotaPool;
+  quotaPools?: InboxQuotaPool[];
 }
 
 /**
- * Quota pool cards with no deferred/actionable work are informational status
+ * Quota summary cards with no deferred/actionable work are informational status
  * only: they should remain visible in the inbox list but never keep unread or
- * dock badges lit until the pool recovers.
+ * dock badges lit until the pools recover.
  */
 export function isPureQuotaStatusEntry(
-  entry: Pick<InboxPendingEntry, "kind" | "quotaPool">,
+  entry: Pick<InboxPendingEntry, "kind" | "quotaPools">,
 ): boolean {
-  return entry.kind === "quota" && (entry.quotaPool?.deferredCount ?? 0) <= 0;
+  if (entry.kind !== "quota") return false;
+  return (entry.quotaPools ?? []).every((pool) => (pool.deferredCount ?? 0) <= 0);
 }
 
 export function countActionableInboxEntries(
-  entries: readonly Pick<InboxPendingEntry, "kind" | "quotaPool">[],
+  entries: readonly Pick<InboxPendingEntry, "kind" | "quotaPools">[],
 ): number {
   let count = 0;
   for (const entry of entries) {
     if (!isPureQuotaStatusEntry(entry)) count += 1;
   }
   return count;
+}
+
+export function formatInboxQuotaSummaryTitle(exhaustedPoolCount: number): string {
+  if (exhaustedPoolCount <= 0) return tr("额度提醒", "Quota alert");
+  if (exhaustedPoolCount === 1) {
+    return tr("额度提醒 · 1 个池耗尽", "Quota alert · 1 pool exhausted");
+  }
+  return tr(
+    `额度提醒 · ${exhaustedPoolCount} 个池耗尽`,
+    `Quota alert · ${exhaustedPoolCount} pools exhausted`,
+  );
+}
+
+function formatInboxQuotaResetClock(iso: string | undefined, now: Date): string {
+  if (!iso) return "";
+  const reset = new Date(iso);
+  if (Number.isNaN(reset.getTime()) || reset.getTime() <= now.getTime()) return "";
+  const hh = String(reset.getHours()).padStart(2, "0");
+  const mm = String(reset.getMinutes()).padStart(2, "0");
+  const sameDay =
+    reset.getFullYear() === now.getFullYear() &&
+    reset.getMonth() === now.getMonth() &&
+    reset.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const month = String(reset.getMonth() + 1).padStart(2, "0");
+  const day = String(reset.getDate()).padStart(2, "0");
+  return `${month}-${day} ${hh}:${mm}`;
+}
+
+/**
+ * One line describing an exhausted pool inside the aggregated quota card:
+ * pool label, exhausted member count/names, deferred work, and reset clock.
+ */
+export function formatInboxQuotaPoolDetail(
+  pool: InboxQuotaPool,
+  now: Date = new Date(),
+): string {
+  const parts: string[] = [];
+  if (pool.exhaustedCount > 0) {
+    const names = pool.members
+      .filter((m) => m.exhausted)
+      .map((m) => m.agentName.trim())
+      .filter(Boolean);
+    if (pool.exhaustedCount === 1 && names.length === 1) {
+      parts.push(names[0]);
+    } else if (names.length > 0) {
+      parts.push(
+        tr(
+          `${pool.exhaustedCount}/${pool.memberCount} 耗尽（${names.join("/")}）`,
+          `${pool.exhaustedCount}/${pool.memberCount} exhausted (${names.join("/")})`,
+        ),
+      );
+    } else {
+      parts.push(
+        tr(
+          `${pool.exhaustedCount}/${pool.memberCount} 耗尽`,
+          `${pool.exhaustedCount}/${pool.memberCount} exhausted`,
+        ),
+      );
+    }
+  } else {
+    parts.push(tr("额度已恢复", "quota recovered"));
+  }
+  if (pool.deferredCount > 0) {
+    parts.push(tr(`${pool.deferredCount} 项顺延`, `${pool.deferredCount} deferred`));
+  }
+  const resetClock = formatInboxQuotaResetClock(pool.resetAt, now);
+  if (resetClock) {
+    parts.push(tr(`预计 ${resetClock} 恢复`, `resets ${resetClock}`));
+  }
+  const body = parts.join(" · ");
+  return tr(`${pool.label}：${body}`, `${pool.label}: ${body}`);
 }
 
 /**
@@ -56,16 +129,23 @@ export function buildInboxPendingEntries(
   const entries: InboxPendingEntry[] = [];
   const topicsWithPendingApprovals = new Set<string>();
 
-  for (const pool of quotaPools) {
+  if (quotaPools.length > 0) {
+    const pools = quotaPools.slice();
+    const exhaustedPoolCount = pools.filter((p) => p.exhaustedCount > 0).length;
+    const timestamp =
+      pools
+        .map((p) => p.updatedAt || p.resetAt || "")
+        .sort((a, b) => Date.parse(b || "") - Date.parse(a || ""))[0] ?? "";
+    const jumpPool = pools.find((p) => Boolean(p.topicId?.trim()));
     entries.push({
-      key: `quota:${pool.pool}`,
+      key: "quota:summary",
       kind: "quota",
-      topicId: pool.topicId || "",
-      topicTitle: pool.label,
-      title: pool.summary,
+      topicId: jumpPool?.topicId || "",
+      topicTitle: jumpPool?.label || "",
+      title: formatInboxQuotaSummaryTitle(exhaustedPoolCount),
       badgeLabel: tr("额度", "Quota"),
-      timestamp: pool.updatedAt || pool.resetAt || "",
-      quotaPool: pool,
+      timestamp,
+      quotaPools: pools,
     });
   }
 

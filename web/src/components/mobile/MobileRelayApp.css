@@ -806,6 +806,19 @@
   line-height: 1.42;
 }
 
+.m-inbox-quota-details {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.82143rem;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.m-inbox-quota-detail {
+  overflow-wrap: anywhere;
+}
+
 .m-inbox-card > .inline-apr-card {
   padding: 11px;
 }

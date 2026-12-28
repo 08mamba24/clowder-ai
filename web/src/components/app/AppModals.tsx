@@ -213,14 +213,25 @@ export function AppModals(props: AppModalsProps) {
             const updated = await api.dismissNeedsReply(topicId);
             workspace.updateKnownTopic(updated);
           }}
-          onDismissQuotaPool={async (pool, hostId) => {
+          onDismissQuotaPools={async (pools, hostId) => {
+            if (pools.length === 0) return;
             if (hostId !== undefined && hostId !== multiHost.activeHostId) {
-              await dismissInboxQuotaPoolOnHost(hostId, pool);
-              await multiHost.refreshOtherHostsInbox();
+              try {
+                for (const pool of pools) {
+                  await dismissInboxQuotaPoolOnHost(hostId, pool).catch(() => {});
+                }
+              } finally {
+                await multiHost.refreshOtherHostsInbox();
+              }
               return;
             }
-            await api.dismissInboxQuotaPool(pool);
-            await workspace.refreshInbox();
+            try {
+              for (const pool of pools) {
+                await api.dismissInboxQuotaPool(pool).catch(() => {});
+              }
+            } finally {
+              await workspace.refreshInbox();
+            }
           }}
           onClose={onCloseInbox}
         />

@@ -166,6 +166,24 @@
   padding-right: 6em;
 }
 
+.inbox-quota-details {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 25px;
+  font-size: 0.82143rem;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.inbox-quota-detail {
+  overflow-wrap: anywhere;
+}
+
+.inbox-item:has(.inbox-item-dismiss) .inbox-quota-details {
+  padding-right: 4.2em;
+}
+
 .inbox-item-dismiss {
   position: absolute;
   right: 10px;

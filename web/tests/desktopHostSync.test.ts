@@ -115,10 +115,10 @@ test("mergeCrossHostPendingEntries keeps pure quota cards visible without counti
     kind: "quota",
     topicId: "",
     topicTitle: "智谱 GLM",
-    title: "1/1 位成员额度耗尽",
+    title: "Quota alert · 1 pool exhausted",
     badgeLabel: "Quota",
     timestamp: "2026-12-28T08:00:00Z",
-    quotaPool: purePool,
+    quotaPools: [purePool],
     hostId: "win-dev-1",
     hostName: "fnos-win11",
   };
@@ -145,8 +145,11 @@ test("mergeCrossHostPendingEntries keeps pure quota cards visible without counti
 
   assert.deepEqual(
     merged.entries.map((e) => e.key).sort(),
-    ["ping:remote-t1", "quota:remote-zai", "quota:um-qianwen", "quota:zai"],
+    ["ping:remote-t1", "quota:remote-zai", "quota:summary"],
   );
+  const localQuota = merged.entries.find((e) => e.key === "quota:summary");
+  assert.equal(localQuota?.title, "额度提醒 · 2 个池耗尽");
+  assert.deepEqual(localQuota?.quotaPools?.map((p) => p.pool), ["zai", "um-qianwen"]);
   assert.equal(merged.totalCount, 2);
   assert.equal(merged.otherHostsCount, 1);
   assert.deepEqual(merged.countByHost, { [LOCAL_HOST_ID]: 1, "win-dev-1": 1 });

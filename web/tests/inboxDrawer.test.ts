@@ -12,6 +12,8 @@ import {
   countActionableInboxEntries,
   countUnreadBadgeTopics,
   formatDocumentTitleWithBadge,
+  formatInboxQuotaPoolDetail,
+  formatInboxQuotaSummaryTitle,
   isPureQuotaStatusEntry,
   resolveTopicAttentionTargets,
   resolveTopicPrimaryAttentionMessageId,
@@ -50,47 +52,190 @@ test("buildInboxPendingEntries deduplicates approvals, propagates attention IDs,
   assert.equal(entries[4].timestamp, "2026-12-17T06:11:00Z");
 });
 
-test("buildInboxPendingEntries aggregates quota pools into one quota card per pool", () => {
+test("buildInboxPendingEntries aggregates all quota pools into one summary card", () => {
   const topics = [makeTopic({ id: "t-1", status: "needs_reply", updatedAt: "2026-12-17T06:10:00Z" })];
-  const entries = buildInboxPendingEntries([], topics, [
-    {
-      pool: "um-qianwen",
-      label: "千问 QTP",
-      memberCount: 2,
-      exhaustedCount: 2,
-      deferredCount: 1,
-      members: [
-        { agentId: "a", agentName: "云墨", exhausted: true, resetAt: "2027-01-19T09:00:00Z" },
-        { agentId: "b", agentName: "银珀", exhausted: true, resetAt: "2027-01-19T09:00:00Z" },
-      ],
-      resetAt: "2027-01-19T09:00:00Z",
-      summary: "2/2 位成员额度耗尽 · 1 项任务已顺延自动送达 · 预计 01-19 17:00 恢复",
-      topicId: "t-quota",
-      updatedAt: "2026-12-28T10:00:00Z",
-    },
-    {
-      pool: "zai",
-      label: "智谱 GLM",
-      memberCount: 1,
-      exhaustedCount: 1,
-      deferredCount: 0,
-      members: [{ agentId: "c", agentName: "素狸", exhausted: true }],
-      summary: "1/1 位成员额度耗尽",
-      updatedAt: "2026-12-28T09:00:00Z",
-    },
-  ]);
+  const qianwenPool = {
+    pool: "um-qianwen",
+    label: "千问 QTP",
+    memberCount: 2,
+    exhaustedCount: 2,
+    deferredCount: 1,
+    members: [
+      { agentId: "a", agentName: "云墨", exhausted: true, resetAt: "2027-01-19T09:00:00Z" },
+      { agentId: "b", agentName: "银珀", exhausted: true, resetAt: "2027-01-19T09:00:00Z" },
+    ],
+    resetAt: "2027-01-19T09:00:00Z",
+    summary: "2/2 位成员额度耗尽 · 1 项任务已顺延自动送达 · 预计 01-19 17:00 恢复",
+    topicId: "t-quota",
+    updatedAt: "2026-12-28T10:00:00Z",
+  };
+  const zaiPool = {
+    pool: "zai",
+    label: "智谱 GLM",
+    memberCount: 1,
+    exhaustedCount: 1,
+    deferredCount: 0,
+    members: [{ agentId: "c", agentName: "素狸", exhausted: true }],
+    summary: "1/1 位成员额度耗尽",
+    updatedAt: "2026-12-28T09:00:00Z",
+  };
+  const miniPool = {
+    pool: "mcode:minimax",
+    label: "MiniMax 5h 窗口",
+    memberCount: 4,
+    exhaustedCount: 4,
+    deferredCount: 0,
+    members: [
+      { agentId: "m1", agentName: "墨橘", exhausted: true },
+      { agentId: "m2", agentName: "蜜橘", exhausted: true },
+      { agentId: "m3", agentName: "青橘", exhausted: true },
+      { agentId: "m4", agentName: "浅墨", exhausted: true },
+    ],
+    summary: "4/4 位成员额度耗尽",
+    updatedAt: "2026-12-28T08:00:00Z",
+  };
+  const entries = buildInboxPendingEntries([], topics, [qianwenPool, zaiPool, miniPool]);
 
-  assert.deepEqual(entries.map((e) => e.key), ["quota:um-qianwen", "quota:zai", "ping:t-1"]);
-  assert.equal(entries[0].kind, "quota");
-  assert.equal(entries[0].topicId, "t-quota");
-  assert.equal(entries[0].topicTitle, "千问 QTP");
-  assert.equal(entries[0].quotaPool?.exhaustedCount, 2);
-  assert.equal(entries[0].badgeLabel, "额度");
-  assert.equal(entries[1].topicId, "");
-  assert.equal(entries[1].quotaPool?.label, "智谱 GLM");
-  assert.equal(isPureQuotaStatusEntry(entries[0]), false);
-  assert.equal(isPureQuotaStatusEntry(entries[1]), true);
+  assert.deepEqual(entries.map((e) => e.key), ["quota:summary", "ping:t-1"]);
+  const quota = entries[0];
+  assert.equal(quota.kind, "quota");
+  assert.equal(quota.title, "额度提醒 · 3 个池耗尽");
+  assert.equal(quota.topicId, "t-quota");
+  assert.equal(quota.topicTitle, "千问 QTP");
+  assert.equal(quota.badgeLabel, "额度");
+  assert.deepEqual(quota.quotaPools?.map((p) => p.pool), ["um-qianwen", "zai", "mcode:minimax"]);
+  assert.equal(isPureQuotaStatusEntry(quota), false);
   assert.equal(countActionableInboxEntries(entries), 2);
+});
+
+test("buildInboxPendingEntries handles single-pool and zero-pool quota cases", () => {
+  const pool = {
+    pool: "zai",
+    label: "智谱 GLM",
+    memberCount: 1,
+    exhaustedCount: 1,
+    deferredCount: 0,
+    members: [{ agentId: "c", agentName: "素狸", exhausted: true }],
+    summary: "1/1 位成员额度耗尽",
+    updatedAt: "2026-12-28T09:00:00Z",
+  };
+  const single = buildInboxPendingEntries([], [], [pool]);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].key, "quota:summary");
+  assert.equal(single[0].title, "额度提醒 · 1 个池耗尽");
+  assert.deepEqual(single[0].quotaPools, [pool]);
+
+  const empty = buildInboxPendingEntries([], [], []);
+  assert.deepEqual(empty, []);
+});
+
+test("multi-pool quota summary counts as one badge item and resurfaces per pool after dismiss", () => {
+  const makePool = (pool: string, label: string, deferredCount = 0) => ({
+    pool,
+    label,
+    memberCount: 1,
+    exhaustedCount: 1,
+    deferredCount,
+    members: [{ agentId: `${pool}-a`, agentName: label, exhausted: true }],
+    summary: "1/1 位成员额度耗尽",
+    updatedAt: "2026-12-28T10:00:00Z",
+  });
+  const purePools = [
+    makePool("zai", "智谱 GLM"),
+    makePool("mcode:minimax", "MiniMax"),
+    makePool("um-qianwen", "千问 QTP"),
+  ];
+  const pureEntries = buildInboxPendingEntries([], [], purePools);
+  assert.equal(pureEntries.length, 1);
+  assert.equal(countActionableInboxEntries(pureEntries), 0);
+  assert.equal(countUnreadBadgeTopics([], [], { quotaPools: purePools }), 0);
+
+  const mixedPools = [...purePools.slice(0, 2), makePool("um-qianwen", "千问 QTP", 2)];
+  const mixedEntries = buildInboxPendingEntries([], [], mixedPools);
+  assert.equal(mixedEntries.length, 1);
+  assert.equal(countActionableInboxEntries(mixedEntries), 1);
+  assert.equal(countUnreadBadgeTopics([], [], { quotaPools: mixedPools }), 1);
+
+  // One click dismisses every active pool -> server returns none until state changes.
+  assert.deepEqual(buildInboxPendingEntries([], [], []), []);
+  // A resurfaced pool (e.g. changed resetAt) returns on its own; two resurfaced pools share one card.
+  const oneBack = buildInboxPendingEntries([], [], [purePools[1]]);
+  assert.equal(oneBack.length, 1);
+  assert.equal(oneBack[0].title, "额度提醒 · 1 个池耗尽");
+  assert.deepEqual(oneBack[0].quotaPools?.map((p) => p.pool), ["mcode:minimax"]);
+  const twoBack = buildInboxPendingEntries([], [], [purePools[0], purePools[2]]);
+  assert.equal(twoBack.length, 1);
+  assert.equal(twoBack[0].title, "额度提醒 · 2 个池耗尽");
+  assert.deepEqual(twoBack[0].quotaPools?.map((p) => p.pool), ["zai", "um-qianwen"]);
+});
+
+test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and reset clock", () => {
+  assert.equal(formatInboxQuotaSummaryTitle(3), "额度提醒 · 3 个池耗尽");
+  assert.equal(formatInboxQuotaSummaryTitle(1), "额度提醒 · 1 个池耗尽");
+  assert.equal(formatInboxQuotaSummaryTitle(0), "额度提醒");
+
+  const now = new Date(2026, 11, 28, 18, 0, 0);
+  const todayReset = new Date(2026, 11, 28, 19, 22, 0).toISOString();
+  const laterReset = new Date(2027, 0, 18, 23, 59, 0).toISOString();
+  const zai = {
+    pool: "zai",
+    label: "智谱 GLM",
+    memberCount: 1,
+    exhaustedCount: 1,
+    deferredCount: 0,
+    members: [{ agentId: "c", agentName: "素狸", exhausted: true }],
+    resetAt: todayReset,
+    summary: "",
+    updatedAt: "2026-12-28T09:00:00Z",
+  };
+  const minimax = {
+    pool: "mcode:minimax",
+    label: "MiniMax 5h 窗口",
+    memberCount: 4,
+    exhaustedCount: 4,
+    deferredCount: 0,
+    members: [
+      { agentId: "m1", agentName: "墨橘", exhausted: true },
+      { agentId: "m2", agentName: "蜜橘", exhausted: true },
+      { agentId: "m3", agentName: "青橘", exhausted: true },
+      { agentId: "m4", agentName: "浅墨", exhausted: true },
+    ],
+    resetAt: new Date(2026, 11, 28, 20, 4, 0).toISOString(),
+    summary: "",
+    updatedAt: "2026-12-28T09:00:00Z",
+  };
+  const qianwen = {
+    pool: "um-qianwen",
+    label: "千问 QTP",
+    memberCount: 1,
+    exhaustedCount: 1,
+    deferredCount: 2,
+    members: [{ agentId: "a", agentName: "云墨", exhausted: true }],
+    resetAt: laterReset,
+    summary: "",
+    updatedAt: "2026-12-28T10:00:00Z",
+  };
+  const recovered = {
+    pool: "other",
+    label: "其他池",
+    memberCount: 2,
+    exhaustedCount: 0,
+    deferredCount: 1,
+    members: [],
+    summary: "",
+    updatedAt: "2026-12-28T10:00:00Z",
+  };
+
+  assert.equal(formatInboxQuotaPoolDetail(zai, now), "智谱 GLM：素狸 · 预计 19:22 恢复");
+  assert.equal(
+    formatInboxQuotaPoolDetail(minimax, now),
+    "MiniMax 5h 窗口：4/4 耗尽（墨橘/蜜橘/青橘/浅墨） · 预计 20:04 恢复",
+  );
+  assert.equal(
+    formatInboxQuotaPoolDetail(qianwen, now),
+    "千问 QTP：云墨 · 2 项顺延 · 预计 01-18 23:59 恢复",
+  );
+  assert.equal(formatInboxQuotaPoolDetail(recovered, now), "其他池：额度已恢复 · 1 项顺延");
 });
 
 test("pure quota status cards stay listed but do not keep unread badges lit", () => {
@@ -120,7 +265,7 @@ test("pure quota status cards stay listed but do not keep unread badges lit", ()
   };
 
   const entries = buildInboxPendingEntries([], [], [purePool, deferredPool]);
-  assert.deepEqual(entries.map((e) => e.key), ["quota:um-qianwen", "quota:zai"]);
+  assert.deepEqual(entries.map((e) => e.key), ["quota:summary"]);
   assert.equal(countUnreadBadgeTopics([], [], { quotaPools: [purePool] }), 0);
   assert.equal(countUnreadBadgeTopics([], [], { quotaPools: [deferredPool] }), 1);
   assert.equal(countUnreadBadgeTopics([], [], { quotaPools: [purePool, deferredPool] }), 1);
