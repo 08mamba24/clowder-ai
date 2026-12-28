@@ -26,13 +26,24 @@ type usageCardMapping struct {
 // usageCardMappings is the single source of truth for member→usage-card bridges.
 //
 //   - mcode custom_provider routes to the Zhipu GLM Coding Plan bill outside the
-//     MiniMax login probe; the standalone "zai" card mirrors that plan.
+//     MiniMax login probe; the standalone "zai" card mirrors that plan. The
+//     provider-bf746e alias resolves to the Qianwen Token Plan endpoint
+//     (https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1 in the mcode
+//     config), so every model served under that alias — qwen4-max,
+//     deepseek-v4.1-flash-1214, ... — bills the um-qianwen card. The route
+//     fragment, not the model name, is the billing boundary: one alias may
+//     serve several products off the same plan.
 //   - qoder-cn / codebuddy members bill the vendor credit pools mirrored by the
 //     local usage-monitor snapshot cards (um-*). Both pools are single credit
 //     buckets (one "cr" window per snapshot row), so adapter-level entries —
 //     not per-model ones — are the faithful granularity.
+//
+// Bare "qoder" (the international edition) is intentionally unmapped: its
+// credit pool is separate from the CN pool mirrored by um-qoder, so bridging
+// the bare adapter would let a drained CN pool falsely block intl members.
 var usageCardMappings = []usageCardMapping{
 	{adapter: "mcode", route: "zhipu-ai-coding-plan", card: "zai"},
+	{adapter: "mcode", route: "provider-bf746e", card: "um-qianwen"},
 	{adapter: "qoder-cn", card: "um-qoder"},
 	{adapter: "codebuddy", card: "um-codebuddy"},
 }
