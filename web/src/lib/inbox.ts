@@ -52,20 +52,34 @@ export function formatInboxQuotaSummaryTitle(exhaustedPoolCount: number): string
   );
 }
 
-function formatInboxQuotaResetClock(iso: string | undefined, now: Date): string {
+/**
+ * Adaptive countdown to the reset time (same tiers as usage-monitor):
+ * >= 1 day → days, < 1 day → hours (decimal under 6h), < 1 hour → minutes.
+ */
+export function formatInboxQuotaResetCountdown(
+  iso: string | undefined,
+  now: Date = new Date(),
+): string {
   if (!iso) return "";
   const reset = new Date(iso);
-  if (Number.isNaN(reset.getTime()) || reset.getTime() <= now.getTime()) return "";
-  const hh = String(reset.getHours()).padStart(2, "0");
-  const mm = String(reset.getMinutes()).padStart(2, "0");
-  const sameDay =
-    reset.getFullYear() === now.getFullYear() &&
-    reset.getMonth() === now.getMonth() &&
-    reset.getDate() === now.getDate();
-  if (sameDay) return `${hh}:${mm}`;
-  const month = String(reset.getMonth() + 1).padStart(2, "0");
-  const day = String(reset.getDate()).padStart(2, "0");
-  return `${month}-${day} ${hh}:${mm}`;
+  if (Number.isNaN(reset.getTime())) return "";
+  const remainingMs = reset.getTime() - now.getTime();
+  if (remainingMs <= 0) return "";
+  if (remainingMs < 3600000) {
+    const minutes = Math.max(1, Math.floor(remainingMs / 60000));
+    return tr(`${minutes} 分钟后`, `in ${minutes}m`);
+  }
+  if (remainingMs < 86400000) {
+    const exactHours = remainingMs / 3600000;
+    if (exactHours < 6) {
+      const hours = Math.round(exactHours * 10) / 10;
+      return tr(`${hours} 小时后`, `in ${hours}h`);
+    }
+    const hours = Math.min(23, Math.round(exactHours));
+    return tr(`${hours} 小时后`, `in ${hours}h`);
+  }
+  const days = Math.round(remainingMs / 86400000);
+  return tr(`${days} 天后`, `in ${days}d`);
 }
 
 /**
@@ -105,9 +119,9 @@ export function formatInboxQuotaPoolDetail(
   if (pool.deferredCount > 0) {
     parts.push(tr(`${pool.deferredCount} 项顺延`, `${pool.deferredCount} deferred`));
   }
-  const resetClock = formatInboxQuotaResetClock(pool.resetAt, now);
-  if (resetClock) {
-    parts.push(tr(`预计 ${resetClock} 恢复`, `resets ${resetClock}`));
+  const resetCountdown = formatInboxQuotaResetCountdown(pool.resetAt, now);
+  if (resetCountdown) {
+    parts.push(tr(`预计 ${resetCountdown}恢复`, `resets ${resetCountdown}`));
   }
   const body = parts.join(" · ");
   return tr(`${pool.label}：${body}`, `${pool.label}: ${body}`);

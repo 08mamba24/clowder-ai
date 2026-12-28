@@ -13,6 +13,7 @@ import {
   countUnreadBadgeTopics,
   formatDocumentTitleWithBadge,
   formatInboxQuotaPoolDetail,
+  formatInboxQuotaResetCountdown,
   formatInboxQuotaSummaryTitle,
   isPureQuotaStatusEntry,
   resolveTopicAttentionTargets,
@@ -169,14 +170,13 @@ test("multi-pool quota summary counts as one badge item and resurfaces per pool 
   assert.deepEqual(twoBack[0].quotaPools?.map((p) => p.pool), ["zai", "um-qianwen"]);
 });
 
-test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and reset clock", () => {
+test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and reset countdown", () => {
   assert.equal(formatInboxQuotaSummaryTitle(3), "额度提醒 · 3 个池耗尽");
   assert.equal(formatInboxQuotaSummaryTitle(1), "额度提醒 · 1 个池耗尽");
   assert.equal(formatInboxQuotaSummaryTitle(0), "额度提醒");
 
   const now = new Date(2026, 11, 28, 18, 0, 0);
-  const todayReset = new Date(2026, 11, 28, 19, 22, 0).toISOString();
-  const laterReset = new Date(2027, 0, 18, 23, 59, 0).toISOString();
+  const after = (minutes: number) => new Date(now.getTime() + minutes * 60000).toISOString();
   const zai = {
     pool: "zai",
     label: "智谱 GLM",
@@ -184,7 +184,7 @@ test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and 
     exhaustedCount: 1,
     deferredCount: 0,
     members: [{ agentId: "c", agentName: "素狸", exhausted: true }],
-    resetAt: todayReset,
+    resetAt: after(45),
     summary: "",
     updatedAt: "2026-12-28T09:00:00Z",
   };
@@ -200,7 +200,7 @@ test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and 
       { agentId: "m3", agentName: "青橘", exhausted: true },
       { agentId: "m4", agentName: "浅墨", exhausted: true },
     ],
-    resetAt: new Date(2026, 11, 28, 20, 4, 0).toISOString(),
+    resetAt: after(150),
     summary: "",
     updatedAt: "2026-12-28T09:00:00Z",
   };
@@ -211,7 +211,7 @@ test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and 
     exhaustedCount: 1,
     deferredCount: 2,
     members: [{ agentId: "a", agentName: "云墨", exhausted: true }],
-    resetAt: laterReset,
+    resetAt: new Date(2027, 0, 18, 23, 59, 0).toISOString(),
     summary: "",
     updatedAt: "2026-12-28T10:00:00Z",
   };
@@ -226,16 +226,27 @@ test("formatInboxQuotaPoolDetail lists pool label, members, deferred count, and 
     updatedAt: "2026-12-28T10:00:00Z",
   };
 
-  assert.equal(formatInboxQuotaPoolDetail(zai, now), "智谱 GLM：素狸 · 预计 19:22 恢复");
+  assert.equal(formatInboxQuotaPoolDetail(zai, now), "智谱 GLM：素狸 · 预计 45 分钟后恢复");
   assert.equal(
     formatInboxQuotaPoolDetail(minimax, now),
-    "MiniMax 5h 窗口：4/4 耗尽（墨橘/蜜橘/青橘/浅墨） · 预计 20:04 恢复",
+    "MiniMax 5h 窗口：4/4 耗尽（墨橘/蜜橘/青橘/浅墨） · 预计 2.5 小时后恢复",
   );
   assert.equal(
     formatInboxQuotaPoolDetail(qianwen, now),
-    "千问 QTP：云墨 · 2 项顺延 · 预计 01-18 23:59 恢复",
+    "千问 QTP：云墨 · 2 项顺延 · 预计 21 天后恢复",
   );
   assert.equal(formatInboxQuotaPoolDetail(recovered, now), "其他池：额度已恢复 · 1 项顺延");
+
+  assert.equal(formatInboxQuotaResetCountdown(after(0.5), now), "1 分钟后");
+  assert.equal(formatInboxQuotaResetCountdown(after(59), now), "59 分钟后");
+  assert.equal(formatInboxQuotaResetCountdown(after(61), now), "1 小时后");
+  assert.equal(formatInboxQuotaResetCountdown(after(90), now), "1.5 小时后");
+  assert.equal(formatInboxQuotaResetCountdown(after(6 * 60), now), "6 小时后");
+  assert.equal(formatInboxQuotaResetCountdown(after(23 * 60 + 59), now), "23 小时后");
+  assert.equal(formatInboxQuotaResetCountdown(after(24 * 60), now), "1 天后");
+  assert.equal(formatInboxQuotaResetCountdown(after(72 * 60), now), "3 天后");
+  assert.equal(formatInboxQuotaResetCountdown(after(-1), now), "");
+  assert.equal(formatInboxQuotaResetCountdown(undefined, now), "");
 });
 
 test("pure quota status cards stay listed but do not keep unread badges lit", () => {
