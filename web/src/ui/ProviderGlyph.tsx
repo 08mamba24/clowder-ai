@@ -1,4 +1,5 @@
 import { Server } from "lucide-react";
+import zaiIcon from "../assets/agent-icons/zai-color.svg";
 import { HarnessGlyph } from "./AgentAvatar";
 
 /** Official brand SVG glyphs for shared upstream API providers. */
@@ -28,15 +29,15 @@ export function ProviderGlyph({ preset, size = 15 }: { preset: string; size?: nu
       );
     case "zai":
       return (
-        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M5 6h14l-14 12h14"
-            stroke="#2D68FF"
-            strokeWidth="2.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <img
+          src={zaiIcon}
+          width={size}
+          height={size}
+          alt=""
+          draggable={false}
+          aria-hidden="true"
+          style={{ display: "block", objectFit: "contain", flexShrink: 0 }}
+        />
       );
     default:
       return <Server size={size} strokeWidth={1.9} color="var(--ink-2)" aria-hidden="true" />;

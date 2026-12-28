@@ -6,11 +6,11 @@ import {
   type AvatarCornerBrand,
 } from "../lib/modelBrand";
 import codebuddyIcon from "../assets/agent-icons/codebuddy-color.svg";
-import glmIcon from "../assets/agent-icons/glm-color.svg";
 import hunyuanIcon from "../assets/agent-icons/hunyuan-color.svg";
 import minimaxIcon from "../assets/agent-icons/minimax-color.svg";
 import qianwenIcon from "../assets/agent-icons/qianwen.svg";
 import qoderIcon from "../assets/agent-icons/qoder-color.svg";
+import zaiIcon from "../assets/agent-icons/zai-color.svg";
 import {
   formatAgentRuntimeParts,
   resolveAgentRuntimeDisplay,
@@ -23,7 +23,7 @@ import { isRasterAvatarDataURL } from "../lib/humanAvatar";
 import { AVATAR_GLYPH_SENTINEL, findCatCafePreset, useUIStyle } from "../lib/uiStyle";
 
 const CORNER_BRAND_ICONS: Partial<Record<AvatarCornerBrand, string>> = {
-  glm: glmIcon,
+  glm: zaiIcon,
   hunyuan: hunyuanIcon,
   minimax: minimaxIcon,
   qwen: qianwenIcon,
