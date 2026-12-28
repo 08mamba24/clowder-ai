@@ -269,10 +269,28 @@ func TestReleaseAssetNameAndZipExtraction(t *testing.T) {
 	}
 }
 
+// envWithIsolatedHome 复制 base 并把 HOME/USERPROFILE 指向隔离目录：门禁策略锚定 HOME，
+// 真机部署 cutover.json 后，e2e 子进程若读真实 HOME 会被门禁拦截（review 非阻塞 5）。
+func envWithIsolatedHome(base []string, home string) []string {
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "USERPROFILE=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "HOME="+home, "USERPROFILE="+home)
+}
+
 func TestDaemonStartStatusRestartStopEndToEnd(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
 	binPath := buildVersionedTestBinary(t, tmp, "v2.9.9-test")
+	runCLI := func(args ...string) ([]byte, error) {
+		cmd := exec.Command(binPath, args...)
+		cmd.Env = envWithIsolatedHome(os.Environ(), tmp)
+		return cmd.CombinedOutput()
+	}
 
 	// Pick an unused loopback port.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -285,22 +303,22 @@ func TestDaemonStartStatusRestartStopEndToEnd(t *testing.T) {
 	dbPath := filepath.Join(tmp, "data", "clowder.db")
 
 	// 1. version
-	verOut, err := exec.Command(binPath, "version").CombinedOutput()
+	verOut, err := runCLI("version")
 	if err != nil || !strings.Contains(string(verOut), "v2.9.9-test") {
 		t.Fatalf("version failed: err=%v out=%s", err, string(verOut))
 	}
 
 	// 2. start
-	startOut, err := exec.Command(binPath, "start", "--addr", addr, "--data", dbPath).CombinedOutput()
+	startOut, err := runCLI("start", "--addr", addr, "--data", dbPath)
 	if err != nil {
 		t.Fatalf("start failed: err=%v out=%s", err, string(startOut))
 	}
 	defer func() {
-		_ = exec.Command(binPath, "stop", "--data", dbPath, "--force").Run()
+		_, _ = runCLI("stop", "--data", dbPath, "--force")
 	}()
 
 	// 3. status shows running + version
-	statusOut, err := exec.Command(binPath, "status", "--data", dbPath).CombinedOutput()
+	statusOut, err := runCLI("status", "--data", dbPath)
 	if err != nil {
 		t.Fatalf("status failed: err=%v out=%s", err, string(statusOut))
 	}
@@ -309,7 +327,7 @@ func TestDaemonStartStatusRestartStopEndToEnd(t *testing.T) {
 	}
 
 	// 4. logs returns server startup log
-	logsOut, err := exec.Command(binPath, "logs", "--data", dbPath, "-n", "20").CombinedOutput()
+	logsOut, err := runCLI("logs", "--data", dbPath, "-n", "20")
 	if err != nil || !strings.Contains(string(logsOut), "listening on") {
 		t.Fatalf("unexpected logs output: err=%v out=%s", err, string(logsOut))
 	}
@@ -319,7 +337,7 @@ func TestDaemonStartStatusRestartStopEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readServerState before restart: %v", err)
 	}
-	restartOut, err := exec.Command(binPath, "restart", "--data", dbPath).CombinedOutput()
+	restartOut, err := runCLI("restart", "--data", dbPath)
 	if err != nil {
 		t.Fatalf("restart failed: err=%v out=%s", err, string(restartOut))
 	}
@@ -332,11 +350,11 @@ func TestDaemonStartStatusRestartStopEndToEnd(t *testing.T) {
 	}
 
 	// 6. stop cleanly terminates daemon
-	stopOut, err := exec.Command(binPath, "stop", "--data", dbPath).CombinedOutput()
+	stopOut, err := runCLI("stop", "--data", dbPath)
 	if err != nil {
 		t.Fatalf("stop failed: err=%v out=%s", err, string(stopOut))
 	}
-	statusStopped, err := exec.Command(binPath, "status", "--data", dbPath).CombinedOutput()
+	statusStopped, err := runCLI("status", "--data", dbPath)
 	if err != nil || !strings.Contains(string(statusStopped), "未运行") {
 		t.Fatalf("expected stopped status, err=%v out=%s", err, string(statusStopped))
 	}

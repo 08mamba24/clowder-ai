@@ -24,6 +24,11 @@ import (
 // （runReloadCLI 直调 runRestartCLI、update 的 rollbackUpdatedBinary 与
 // spawnWaitIdleRestartHelper）不经 dispatch，天然不受影响；spawn 子进程
 // 原样继承 CLOWDER_TOPIC_ID，同样放行。
+//
+// 边界（2026-12-28 独立 review）：门禁身份锚定 CLOWDER_TOPIC_ID 环境变量，属防误用
+// 护栏而非对抗边界——进程可自清该变量，clowder start / service restart 亦可等效重启；
+// 策略路径锚定 UserHomeDir，未来启用账号隔离 HOME（Agent HOME 与数据目录不同源）时
+// 需改锚或同步放置策略文件，门禁对隔离 HOME 的 Agent 静默不启用。
 
 type cutoverPolicy struct {
 	AllowTopics []string `json:"allow_topics"`
@@ -102,7 +107,15 @@ func cutoverGateRejectionFor(policyPath, topicID, command string) *cutoverReject
 			return nil
 		}
 	}
-	if len(policy.AllowTopics) == 0 {
+	// 指路语取首个非空白项；空白项永远不可能匹配非空 topic，全空白并入空名单分支。
+	firstAllowed := ""
+	for _, allowed := range policy.AllowTopics {
+		if v := strings.TrimSpace(allowed); v != "" {
+			firstAllowed = v
+			break
+		}
+	}
+	if firstAllowed == "" {
 		return &cutoverRejection{message: fmt.Sprintf(
 			"切流门禁：策略文件 %s 的 allow_topics 为空，话题 %s 不在放行名单，已拒绝 clowder %s\n切流只走 hotfix 话题（allow_topics 为空，请先在策略中登记 hotfix 话题），请 handoff 投单\n",
 			policyPath, topic, command,
@@ -110,7 +123,7 @@ func cutoverGateRejectionFor(policyPath, topicID, command string) *cutoverReject
 	}
 	return &cutoverRejection{message: fmt.Sprintf(
 		"切流门禁：当前话题 %s 不在 %s 的 allow_topics，已拒绝 clowder %s\n切流只走 hotfix 话题 %s，请 handoff 投单\n",
-		topic, policyPath, command, strings.TrimSpace(policy.AllowTopics[0]),
+		topic, policyPath, command, firstAllowed,
 	)}
 }
 

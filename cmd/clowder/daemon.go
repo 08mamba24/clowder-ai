@@ -214,7 +214,7 @@ func stopRunningServerWithOptions(dataPath string, force bool, plannedRestartRea
 		plannedPreparedAddr = st.Addr
 		prepCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		if res, prepErr := localserver.RequestPlannedRestart(prepCtx, st.Addr, server.PlannedRestartRequest{
-			Reason:       plannedRestartReason,
+			Reason:       cutoverAuditReason(plannedRestartReason),
 			CancelActive: true,
 		}); prepErr == nil && res.CapturedTurns > 0 && out != nil {
 			fmt.Fprintf(out, "已安全保存 %d 个运行中回合，重启后将自动续接\n", res.CapturedTurns)
@@ -523,7 +523,7 @@ func restartManagedOSService(svc installedOSService, absData, wantAddr string, f
 			plannedPreparedAddr = st.Addr
 			prepCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			if res, prepErr := localserver.RequestPlannedRestart(prepCtx, st.Addr, server.PlannedRestartRequest{
-				Reason: "clowder restart", CancelActive: true,
+				Reason: cutoverAuditReason("clowder restart"), CancelActive: true,
 			}); prepErr == nil && res.CapturedTurns > 0 && out != nil {
 				fmt.Fprintf(out, "已安全保存 %d 个运行中回合，重启后将自动续接\n", res.CapturedTurns)
 			}

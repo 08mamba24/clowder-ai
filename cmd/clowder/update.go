@@ -394,7 +394,7 @@ func rollbackUpdatedBinary(targetBin, backupBin, addr, absData string, useHandov
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		_, hoErr := localserver.RequestHandover(ctx, addr, server.HandoverRequest{
 			ExePath: targetBin,
-			Reason:  "clowder update rollback",
+			Reason:  cutoverAuditReason("clowder update rollback"),
 		})
 		cancel()
 		if hoErr == nil {
@@ -472,7 +472,7 @@ func armDeferredRestartAfterUpdate(newBinPath, absData, addr, newVer string, des
 		BackupBinPath:  backupBin,
 		DesktopPath:    desktopPath,
 		RestartDesktop: restartDesktop,
-		Reason:         "clowder update " + newVer,
+		Reason:         cutoverAuditReason("clowder update " + newVer),
 	})
 	cancel()
 	if err == nil && res.Armed {

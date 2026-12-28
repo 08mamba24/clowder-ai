@@ -251,3 +251,31 @@ func TestCutoverGateWiredOnlyInDispatch(t *testing.T) {
 		t.Fatal("expected runReloadCLI to call runRestartCLI directly (internal fallback chain)")
 	}
 }
+
+func TestCutoverGateGuidanceSkipsBlankAllowEntries(t *testing.T) {
+	path := writeCutoverPolicy(t, `{"allow_topics":["   ","aaaaaaaa-1111"]}`)
+	rej := cutoverGateRejectionFor(path, "cccccccc-3333", "reload")
+	if rej == nil {
+		t.Fatal("expected rejection")
+	}
+	if !strings.Contains(rej.message, "aaaaaaaa-1111") {
+		t.Fatalf("guidance must name first non-blank topic:\n%s", rej.message)
+	}
+	if strings.Contains(rej.message, "allow_topics 为空") {
+		t.Fatalf("should use normal branch when a non-blank entry exists:\n%s", rej.message)
+	}
+	if rej := cutoverGateRejectionFor(path, "aaaaaaaa-1111", "reload"); rej != nil {
+		t.Fatalf("expected allow for whitelisted topic, got:\n%s", rej.message)
+	}
+}
+
+func TestCutoverGateAllBlankAllowListBehavesAsEmpty(t *testing.T) {
+	path := writeCutoverPolicy(t, `{"allow_topics":["  ",""]}`)
+	rej := cutoverGateRejectionFor(path, "cccccccc-3333", "update")
+	if rej == nil {
+		t.Fatal("expected rejection")
+	}
+	if !strings.Contains(rej.message, "allow_topics 为空") {
+		t.Fatalf("all-blank list must fall into empty-allowlist message:\n%s", rej.message)
+	}
+}

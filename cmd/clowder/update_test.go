@@ -152,6 +152,7 @@ func TestMaybeRestartAfterUpdateUsesCLOWDERAPIURLForHotHandover(t *testing.T) {
 	defer srv.Close()
 
 	t.Setenv("CLOWDER_API_URL", srv.URL)
+	t.Setenv("CLOWDER_TOPIC_ID", "") // 钉空宿主 env：审计后缀不参与精确断言
 	// Point dataPath at an empty temp dir with no server.json (simulating isolated HOME).
 	emptyDB := filepath.Join(t.TempDir(), "clowder.db")
 
@@ -162,7 +163,7 @@ func TestMaybeRestartAfterUpdateUsesCLOWDERAPIURLForHotHandover(t *testing.T) {
 	if !handoverCalled {
 		t.Fatalf("expected hot handover via CLOWDER_API_URL, output=%q", out.String())
 	}
-	if gotReq.ExePath != "/tmp/clowder-new" || !strings.HasPrefix(gotReq.Reason, "clowder update") {
+	if gotReq.ExePath != "/tmp/clowder-new" || gotReq.Reason != "clowder update" {
 		t.Fatalf("unexpected handover request: %+v", gotReq)
 	}
 	if !strings.Contains(out.String(), "热重启完成") || !strings.Contains(out.String(), "后台静默排空 1 个活跃话题") {
@@ -288,6 +289,7 @@ func TestMaybeRestartAfterUpdateRollsBackOnHealthProbeFailure(t *testing.T) {
 	defer srv.Close()
 
 	t.Setenv("CLOWDER_API_URL", srv.URL)
+	t.Setenv("CLOWDER_TOPIC_ID", "audit-cutover-check") // 钉审计话题：两条交接 Reason 均带 [topic …] 后缀，精确断言互锁两处审计包装
 	emptyDB := filepath.Join(t.TempDir(), "clowder.db")
 
 	var out bytes.Buffer
@@ -310,7 +312,7 @@ func TestMaybeRestartAfterUpdateRollsBackOnHealthProbeFailure(t *testing.T) {
 	if len(handovers) != 2 {
 		t.Fatalf("expected 2 handover requests (update + rollback), got %d: %+v", len(handovers), handovers)
 	}
-	if !strings.HasPrefix(handovers[0].Reason, "clowder update") || handovers[1].Reason != "clowder update rollback" {
+	if handovers[0].Reason != "clowder update [topic audit-cutover-check]" || handovers[1].Reason != "clowder update rollback [topic audit-cutover-check]" {
 		t.Fatalf("unexpected handover reasons: %+v", handovers)
 	}
 }
