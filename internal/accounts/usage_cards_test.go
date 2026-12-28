@@ -25,7 +25,8 @@ func TestUsageCardProviderForAgent(t *testing.T) {
 		{"bf746e alias bills the Qianwen Token Plan card", "mcode", "custom_provider:provider-bf746e/qwen4-max", "um-qianwen"},
 		{"bf746e mapping follows the alias, not the model product", "mcode", "custom_provider:provider-bf746e/deepseek-v4.1-flash-1214", "um-qianwen"},
 		{"bf746e route match is case-insensitive", "mcode", "custom_provider:Provider-BF746E/Qwen4-Max", "um-qianwen"},
-		{"intl qoder stays unmapped (separate intl credit pool)", "qoder", "auto", ""},
+		{"intl qoder maps to its own um-qoder-intl card", "qoder", "auto", "um-qoder-intl"},
+		{"intl qoder adapter match is case-insensitive", "Qoder", "auto", "um-qoder-intl"},
 		{"empty adapter stays unmapped", "", "custom_provider:zhipu-ai-coding-plan/glm-5.4", ""},
 		{"unknown adapter stays unmapped", "codex", "gpt-6.2-sol", ""},
 	}

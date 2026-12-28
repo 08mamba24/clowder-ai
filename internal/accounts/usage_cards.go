@@ -33,18 +33,19 @@ type usageCardMapping struct {
 //     deepseek-v4.1-flash-1214, ... — bills the um-qianwen card. The route
 //     fragment, not the model name, is the billing boundary: one alias may
 //     serve several products off the same plan.
-//   - qoder-cn / codebuddy members bill the vendor credit pools mirrored by the
-//     local usage-monitor snapshot cards (um-*). Both pools are single credit
-//     buckets (one "cr" window per snapshot row), so adapter-level entries —
-//     not per-model ones — are the faithful granularity.
+//   - qoder-cn / qoder / codebuddy members bill the vendor credit pools mirrored
+//     by the local usage-monitor snapshot cards (um-*). Each pool is a single
+//     credit bucket (one "cr" window per snapshot row), so adapter-level
+//     entries — not per-model ones — are the faithful granularity.
 //
-// Bare "qoder" (the international edition) is intentionally unmapped: its
-// credit pool is separate from the CN pool mirrored by um-qoder, so bridging
-// the bare adapter would let a drained CN pool falsely block intl members.
+// Qoder CN and international are separate credit pools with their own snapshot
+// rows: "qoder-cn" maps to um-qoder and bare "qoder" maps to um-qoder-intl, so
+// an exhausted CN pool never blocks intl members and vice versa.
 var usageCardMappings = []usageCardMapping{
 	{adapter: "mcode", route: "zhipu-ai-coding-plan", card: "zai"},
 	{adapter: "mcode", route: "provider-bf746e", card: "um-qianwen"},
 	{adapter: "qoder-cn", card: "um-qoder"},
+	{adapter: "qoder", card: "um-qoder-intl"},
 	{adapter: "codebuddy", card: "um-codebuddy"},
 }
 

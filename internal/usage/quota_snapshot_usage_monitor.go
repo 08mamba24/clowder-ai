@@ -73,6 +73,7 @@ type usageMonitorMirror struct{ SnapshotID, ProviderID, Name string }
 var usageMonitorMirrors = []usageMonitorMirror{
 	{"qianwen", "um-qianwen", "Qianwen Token Plan"},
 	{"qoder", "um-qoder", "Qoder"},
+	{"qoder-intl", "um-qoder-intl", "Qoder International"},
 	{"codebuddy", "um-codebuddy", "CodeBuddy"},
 	{"trae", "um-trae", "TRAE"},
 	{"volc", "um-volcengine", "Volcengine Savings Plan"},

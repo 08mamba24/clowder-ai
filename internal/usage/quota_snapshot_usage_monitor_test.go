@@ -90,6 +90,10 @@ func TestUsageMonitorMirrorNormalRows(t *testing.T) {
 		umRow("qoder", map[string]any{
 			"value": "cr 42%", "detail": "积分 289/500", "observedAt": obs,
 		}, umPercentWin("cr", 42.2, nil)),
+		umRow("qoder-intl", map[string]any{
+			"name": "Qoder International", "value": "cr 1%", "detail": "493/500 left",
+			"observedAt": obs,
+		}, umPercentWin("cr", 1.4, nil)),
 		umRow("trae", map[string]any{
 			"value": "cr 20%", "tier": "Free", "observedAt": obs,
 		}, umPercentWin("cr", 19.91, nil)),
@@ -149,6 +153,21 @@ func TestUsageMonitorMirrorNormalRows(t *testing.T) {
 	}
 	if cq.Windows[0].UsedPercent < 42.1 || cq.Windows[0].UsedPercent > 42.3 {
 		t.Fatalf("qoder usedPercent = %v, want ~42.2", cq.Windows[0].UsedPercent)
+	}
+
+	// qoder-intl：独立镜像卡，与 um-qoder 互不覆盖。
+	ci, ok := qs.probeUsageMonitorMirror("qoder-intl", "um-qoder-intl", "Qoder International", now)
+	if !ok || ci.Provider != "um-qoder-intl" || ci.Name != "Qoder International" {
+		t.Fatalf("qoder-intl card wrong: ok=%v %+v", ok, ci)
+	}
+	if len(ci.Windows) != 2 || ci.Windows[0].Name != "积分" || ci.Windows[0].SpanSeconds != 0 {
+		t.Fatalf("qoder-intl cr window wrong: %+v", ci.Windows)
+	}
+	if ci.Windows[0].UsedPercent < 1.3 || ci.Windows[0].UsedPercent > 1.5 {
+		t.Fatalf("qoder-intl usedPercent = %v, want ~1.4", ci.Windows[0].UsedPercent)
+	}
+	if ci.Windows[1].Name != "明细" || ci.Windows[1].Display != "493/500 left" {
+		t.Fatalf("qoder-intl details row wrong: %+v", ci.Windows[1])
 	}
 
 	// trae：tier 徽标。
@@ -419,12 +438,12 @@ func TestProbeZaiWithCredentialSkipsSnapshot(t *testing.T) {
 	}
 }
 
-// #10 注册表：6 张镜像 Direct / SpecID 空 / AccountBacked=false / Probe 非空 / 键不撞。
+// #10 注册表：7 张镜像 Direct / SpecID 空 / AccountBacked=false / Probe 非空 / 键不撞。
 func TestUsageMonitorMirrorSpecsRegistry(t *testing.T) {
 	t.Parallel()
 	specs := usageMonitorMirrorSpecs()
-	if len(specs) != 6 {
-		t.Fatalf("mirror specs = %d, want 6", len(specs))
+	if len(specs) != 7 {
+		t.Fatalf("mirror specs = %d, want 7", len(specs))
 	}
 	for _, sp := range specs {
 		if sp.Mode != QuotaModeDirect || sp.SpecID != "" || sp.AccountBacked || sp.Probe == nil || sp.ProviderID == "" {
