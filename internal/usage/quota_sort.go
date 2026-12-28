@@ -7,16 +7,41 @@ import (
 
 // sortQuotaCards stably orders quota cards into three visual tiers:
 //
-//	0: active paid subscriptions and API balances (preserve existing relative order)
+//	0: active paid subscriptions and API balances
 //	1: free credit pools (Qoder / CodeBuddy / TRAE) and free/unsubscribed accounts (e.g. free Grok)
 //	2: lapsed or unlogged/error cards with no usable quota data (e.g. expired Gemini CLI / QTP)
+//
+// Within each tier, subscribed services follow the shared plan priority
+// (Kimi Code → GLM → DeepSeek → Codex → Antigravity → MiniMax → Volcengine)
+// and all other cards keep their existing relative order.
 func sortQuotaCards(cards []QuotaCard) {
 	if len(cards) <= 1 {
 		return
 	}
 	sort.SliceStable(cards, func(i, j int) bool {
-		return quotaCardSortTier(cards[i]) < quotaCardSortTier(cards[j])
+		ti, tj := quotaCardSortTier(cards[i]), quotaCardSortTier(cards[j])
+		if ti != tj {
+			return ti < tj
+		}
+		return quotaCardPriority(cards[i]) < quotaCardPriority(cards[j])
 	})
+}
+
+var quotaCardPriorityRanks = map[string]int{
+	"kimi":          0,
+	"zai":           1,
+	"deepseek":      2,
+	"codex":         3,
+	"agy":           4,
+	"mcode":         5,
+	"um-volcengine": 6,
+}
+
+func quotaCardPriority(c QuotaCard) int {
+	if rank, ok := quotaCardPriorityRanks[strings.ToLower(strings.TrimSpace(c.Provider))]; ok {
+		return rank
+	}
+	return len(quotaCardPriorityRanks)
 }
 
 func quotaCardSortTier(c QuotaCard) int {

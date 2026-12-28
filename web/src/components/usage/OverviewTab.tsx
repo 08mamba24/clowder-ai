@@ -122,17 +122,6 @@ function OverviewQuotasSection({
           </div>
         ) : (
           <>
-            {merged.length > 0 && (
-              <MergedQuotaCard
-                rows={merged}
-                onOpenAccountSettings={onOpenAccountSettings}
-                nowMs={nowMs}
-                showRemaining={quotaShowRemaining}
-                maskAccountName={maskAccounts}
-                refreshing={mergedRefreshing}
-                onRefreshAll={() => onRefreshQuota("", undefined)}
-              />
-            )}
             {rest.map((card) => {
               const refreshKey = card.accountId || card.provider;
               return (
@@ -147,6 +136,17 @@ function OverviewQuotasSection({
                 />
               );
             })}
+            {merged.length > 0 && (
+              <MergedQuotaCard
+                rows={merged}
+                onOpenAccountSettings={onOpenAccountSettings}
+                nowMs={nowMs}
+                showRemaining={quotaShowRemaining}
+                maskAccountName={maskAccounts}
+                refreshing={mergedRefreshing}
+                onRefreshAll={() => onRefreshQuota("", undefined)}
+              />
+            )}
           </>
         )}
       </div>

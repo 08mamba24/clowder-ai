@@ -95,13 +95,15 @@ func TestUsageCLIQuotasAndSummary(t *testing.T) {
 		"周窗口：剩余 63.5%（已用 36.5%）",
 		"● Antigravity (agy)",
 		"Gemini Models / 5h：剩余 85%（已用 15%）",
-		"● CLI 积分与余额",
-		"  - DeepSeek 余额：余额 ¥128.40",
+		"● DeepSeek · 余额 ¥128.40",
 		"正在后台刷新",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("quotas output missing %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "● CLI 积分与余额") {
+		t.Errorf("deepseek must stay standalone without merged CLI credits card:\n%s", got)
 	}
 
 	// JSON output mode.
@@ -140,7 +142,7 @@ func TestUsageCLIQuotasAndSummary(t *testing.T) {
 	}
 }
 
-func TestUsageCLIQuotasMergesCreditsAndBalancesIntoOneCard(t *testing.T) {
+func TestUsageCLIQuotasMergesCreditsAndKeepsPriorityStandalone(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	resetAt := now.Add(2*time.Hour + 30*time.Minute)
@@ -181,26 +183,31 @@ func TestUsageCLIQuotasMergesCreditsAndBalancesIntoOneCard(t *testing.T) {
 	formatUsageQuotas(&out, resp, now)
 	got := out.String()
 
+	standaloneBlock := "● Codex [pro]\n" +
+		"  - 7 天：剩余 75%（已用 25%）\n\n" +
+		"● Volcengine Savings Plan (um-volcengine) · 余额 ¥144.08\n" +
+		"  - 明细：¥144.08/¥200 · today -¥5.91 · exp 22d\n\n" +
+		"● GLM Coding Plan (zai)\n" +
+		"  - 5 小时：剩余 65%（已用 35%）\n\n" +
+		"● DeepSeek [API] · 余额 ¥763.14\n" +
+		"  - 账户余额：¥763.14\n\n"
+	if !strings.HasPrefix(got, standaloneBlock) {
+		t.Fatalf("standalone cards block mismatch:\n%s", got)
+	}
 	mergedBlock := "● CLI 积分与余额\n" +
 		"  - Qoder CN：剩余 0%（已用 100%） · 0/500 left · personal_standard · quota exceeded\n" +
 		"  - Qoder 国际版：剩余 98.6%（已用 1.4%） · 493/500 left · personal_professional_trial · exp 7d\n" +
 		"  - 千问 QTP：剩余 4.3%（已用 95.7%） · " + formatResetCountdown(resetAt, now) + "\n" +
 		"  - CodeBuddy：剩余 84.2%（已用 15.8%） · 1094.85/1300 left · free\n" +
 		"  - TRAE：剩余 80.5%（已用 19.5%） · gift 1771.9/2200 · paid 0/0 · Free\n" +
-		"  - DeepSeek 余额：余额 ¥763.14\n" +
-		"  - 火山引擎节省计划：余额 ¥144.08 · ¥144.08/¥200 · today -¥5.91 · exp 22d\n" +
 		"  - Custom Pool：余额 $12.00\n"
-	if !strings.HasPrefix(got, mergedBlock) {
+	if !strings.HasSuffix(got, mergedBlock) {
 		t.Fatalf("merged card block mismatch:\n%s", got)
 	}
-	// Standalone cards keep their original relative order after the merged card.
-	codexIdx := strings.Index(got, "● Codex [pro]")
-	zaiIdx := strings.Index(got, "● GLM Coding Plan (zai)")
-	if codexIdx < len(mergedBlock) || zaiIdx < codexIdx {
-		t.Fatalf("standalone cards missing or out of order:\n%s", got)
-	}
 	// Underlying cards stay separate in JSON mode (render-layer grouping only).
-	if strings.Contains(got, "● Qoder") || strings.Contains(got, "● DeepSeek") {
-		t.Fatalf("merged providers must not print standalone headers:\n%s", got)
+	for _, standalone := range []string{"● Qoder", "● Qianwen", "● CodeBuddy", "● TRAE", "● Custom Pool"} {
+		if strings.Contains(got, standalone) {
+			t.Fatalf("merged providers must not print standalone headers:\n%s", got)
+		}
 	}
 }

@@ -134,27 +134,6 @@ func formatUsageQuotas(out io.Writer, resp usage.QuotasResponse, now time.Time) 
 	}
 
 	printedAny := false
-	if len(merged) > 0 {
-		fmt.Fprintln(out, "● CLI 积分与余额")
-		for _, card := range merged {
-			label, _ := usage.QuotaMergeLabel(card.Provider)
-			if label == "" {
-				label = strings.TrimSpace(card.Name)
-			}
-			if label == "" {
-				label = card.Provider
-			}
-			if card.Account != "" {
-				label += " · " + card.Account
-			}
-			if card.Alias != "" && card.Alias != card.Account {
-				label += " (" + card.Alias + ")"
-			}
-			fmt.Fprintf(out, "  - %s：%s\n", label, formatMergedQuotaRow(card, now))
-		}
-		printedAny = true
-	}
-
 	for _, card := range standalone {
 		if printedAny {
 			fmt.Fprintln(out)
@@ -222,6 +201,28 @@ func formatUsageQuotas(out io.Writer, resp usage.QuotasResponse, now time.Time) 
 		}
 		if card.Error != "" {
 			fmt.Fprintf(out, "  提示：%s\n", card.Error)
+		}
+	}
+	if len(merged) > 0 {
+		if printedAny {
+			fmt.Fprintln(out)
+		}
+		fmt.Fprintln(out, "● CLI 积分与余额")
+		for _, card := range merged {
+			label, _ := usage.QuotaMergeLabel(card.Provider)
+			if label == "" {
+				label = strings.TrimSpace(card.Name)
+			}
+			if label == "" {
+				label = card.Provider
+			}
+			if card.Account != "" {
+				label += " · " + card.Account
+			}
+			if card.Alias != "" && card.Alias != card.Account {
+				label += " (" + card.Alias + ")"
+			}
+			fmt.Fprintf(out, "  - %s：%s\n", label, formatMergedQuotaRow(card, now))
 		}
 	}
 	if resp.Refreshing {

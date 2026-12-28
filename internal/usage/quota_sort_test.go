@@ -16,6 +16,7 @@ func TestSortQuotaCardsPlacesFreeAndUnloggedLast(t *testing.T) {
 		{Provider: "gemini", Name: "Gemini CLI", Plan: "Google OAuth", Error: "OAuth 访问令牌已过期，下次运行时将自动刷新"},
 		{Provider: "mcode", Name: "MiniMax Code", Windows: []QuotaWindow{{Name: "5 小时", UsedPercent: 9}}},
 		{Provider: "zai", Name: "GLM Coding Plan", Windows: []QuotaWindow{{Name: "5 小时", UsedPercent: 35}}},
+		{Provider: "kimi", Name: "Kimi Code", Plan: "Kimi Code", Windows: []QuotaWindow{{Name: "5 小时", UsedPercent: 12}}},
 		{Provider: "um-qianwen", Name: "Qianwen Token Plan", Windows: []QuotaWindow{{Name: "月度", UsedPercent: 51}}},
 		{Provider: "um-qoder", Name: "Qoder", Windows: []QuotaWindow{{Name: "积分", UsedPercent: 42.2}}},
 		{Provider: "um-qoder-intl", Name: "Qoder International", Windows: []QuotaWindow{{Name: "积分", UsedPercent: 1.4}}},
@@ -27,7 +28,7 @@ func TestSortQuotaCardsPlacesFreeAndUnloggedLast(t *testing.T) {
 	sortQuotaCards(in)
 
 	want := []string{
-		"codex", "agy", "deepseek", "mcode", "zai", "um-qianwen", "um-volcengine",
+		"kimi", "zai", "deepseek", "codex", "agy", "mcode", "um-volcengine", "um-qianwen",
 		"um-qoder", "um-qoder-intl", "um-codebuddy", "um-trae",
 		"grok", "gemini",
 	}
@@ -56,7 +57,7 @@ func TestSortQuotaCardsKeepsPaidGrokAndStalePaidCardsUpFront(t *testing.T) {
 
 	sortQuotaCards(in)
 
-	want := []string{"grok", "zai", "um-codebuddy", "um-qianwen"}
+	want := []string{"zai", "grok", "um-codebuddy", "um-qianwen"}
 	for i, w := range want {
 		if in[i].Provider != w {
 			got := make([]string, len(in))
@@ -102,7 +103,7 @@ func TestEmitUpdatedSortsMergedAccountAndMirrorCards(t *testing.T) {
 	qs.SetOnUpdated(func(resp QuotasResponse) { emitted = resp })
 	qs.emitUpdated(now)
 
-	want := []string{"codex", "mcode", "zai", "um-volcengine", "um-qoder", "grok", "gemini"}
+	want := []string{"zai", "codex", "mcode", "um-volcengine", "um-qoder", "grok", "gemini"}
 	if len(emitted.Cards) != len(want) {
 		t.Fatalf("emitted len=%d want %d", len(emitted.Cards), len(want))
 	}

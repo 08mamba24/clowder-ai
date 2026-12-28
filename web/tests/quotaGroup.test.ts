@@ -34,12 +34,10 @@ test("partitionQuotaCards orders credits and balances by the shared source list"
       "um-qianwen",
       "um-codebuddy",
       "um-trae",
-      "deepseek",
-      "um-volcengine",
       "um-custom",
     ],
   );
-  assert.deepEqual(rest.map((c) => c.provider), ["zai", "codex"]);
+  assert.deepEqual(rest.map((c) => c.provider), ["zai", "deepseek", "codex", "um-volcengine"]);
 });
 
 test("partitionQuotaCards tolerates case/whitespace and keeps duplicate-account rows stable", () => {
@@ -52,9 +50,12 @@ test("partitionQuotaCards tolerates case/whitespace and keeps duplicate-account 
 
   assert.deepEqual(
     merged.map((r) => [r.card.provider.trim(), r.card.accountId]),
-    [["UM-Qoder-Intl", "acc-1"], ["DEEPSEEK", "acc-2"], ["deepseek", "acc-3"]],
+    [["UM-Qoder-Intl", "acc-1"]],
   );
-  assert.deepEqual(rest.map((c) => c.provider), ["um-unknown"]);
+  assert.deepEqual(
+    rest.map((c) => [c.provider, c.accountId]),
+    [["um-unknown", undefined], ["DEEPSEEK", "acc-2"], ["deepseek", "acc-3"]],
+  );
 });
 
 test("merged source rows carry distinct label keys for qoder cn/intl and qtp", () => {
@@ -63,7 +64,7 @@ test("merged source rows carry distinct label keys for qoder cn/intl and qtp", (
   assert.equal(byProvider.get("um-qoder-intl")?.labelKey, "qoder_intl");
   assert.equal(byProvider.get("um-qianwen")?.labelKey, "qianwen_qtp");
   assert.equal(byProvider.get("um-codebuddy")?.kind, "credit");
-  assert.equal(byProvider.get("deepseek")?.kind, "balance");
-  assert.equal(byProvider.get("um-volcengine")?.kind, "balance");
   assert.equal(byProvider.get("um-custom")?.labelKey, "");
+  assert.equal(byProvider.get("deepseek"), undefined);
+  assert.equal(byProvider.get("um-volcengine"), undefined);
 });

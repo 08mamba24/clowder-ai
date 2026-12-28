@@ -19,8 +19,6 @@ var QuotaMergeEntries = []QuotaMergeEntry{
 	{Provider: "um-qianwen", LabelZh: "千问 QTP"},
 	{Provider: "um-codebuddy", LabelZh: "CodeBuddy"},
 	{Provider: "um-trae", LabelZh: "TRAE"},
-	{Provider: "deepseek", LabelZh: "DeepSeek 余额"},
-	{Provider: "um-volcengine", LabelZh: "火山引擎节省计划"},
 	{Provider: "um-custom", LabelZh: ""},
 }
 

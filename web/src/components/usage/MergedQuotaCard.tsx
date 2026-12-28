@@ -24,10 +24,6 @@ function mergedRowLabel(
       return L("CodeBuddy", "CodeBuddy");
     case "trae":
       return L("TRAE", "TRAE");
-    case "deepseek_balance":
-      return L("DeepSeek 余额", "DeepSeek Balance");
-    case "volcengine":
-      return L("火山引擎节省计划", "Volcengine Savings Plan");
     default:
       return row.card.name || row.card.provider;
   }
