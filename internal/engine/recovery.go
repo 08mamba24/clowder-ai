@@ -173,6 +173,22 @@ var (
 		"third-party quota reached",
 		"exceeded your current quota",
 		"plan limit",
+		// Chinese upstream quota/limit notices (e.g. GLM 429 5-hour window exhaustion).
+		"使用上限",
+		"用量上限",
+		"额度上限",
+		"配额上限",
+		"限额将在",
+		"限额将于",
+		"额度已用尽",
+		"额度已耗尽",
+		"配额已用尽",
+		"配额已耗尽",
+		"额度用尽",
+		"配额用尽",
+		"余额不足",
+		"额度不足",
+		"配额不足",
 	}
 
 	// unmistakableQuotaResetPatterns mark errors that explicitly describe a long-horizon
@@ -185,6 +201,16 @@ var (
 		"resets at",
 		"reset after",
 		"重置",
+		"使用上限",
+		"用量上限",
+		"额度上限",
+		"配额上限",
+		"限额将在",
+		"限额将于",
+		"额度已用尽",
+		"额度已耗尽",
+		"配额已用尽",
+		"配额已耗尽",
 	}
 
 	// concurrencyThrottlePatterns identify transient concurrency/QPS/RPM/TPM throttling.

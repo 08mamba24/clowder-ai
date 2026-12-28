@@ -86,9 +86,11 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 		paseo = []scheduler.PaseoSchedulePreview{}
 	}
 	clipSchedulesForRead(list)
+	quotaCatchUpEnabled := s.scheduler != nil && s.scheduler.QuotaCatchUpEnabled(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"schedules":      list,
-		"paseoAvailable": paseo,
+		"schedules":           list,
+		"paseoAvailable":      paseo,
+		"quotaCatchUpEnabled": quotaCatchUpEnabled,
 	})
 }
 
@@ -752,4 +754,34 @@ func (s *Server) handleImportPaseoSchedules(w http.ResponseWriter, r *http.Reque
 		"imported": imported,
 		"skipped":  skipped,
 	})
+}
+
+func (s *Server) handleGetScheduleQuotaCatchUp(w http.ResponseWriter, r *http.Request) {
+	enabled := false
+	pending := []scheduler.QuotaCatchUpPending{}
+	if s.scheduler != nil {
+		enabled = s.scheduler.QuotaCatchUpEnabled(r.Context())
+		if list := s.scheduler.ListQuotaCatchUpPending(r.Context()); list != nil {
+			pending = list
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "pending": pending})
+}
+
+func (s *Server) handleSetScheduleQuotaCatchUp(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if s.scheduler != nil {
+		if err := s.scheduler.SetQuotaCatchUpEnabled(r.Context(), body.Enabled); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		s.publishSchedulesChanged()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": body.Enabled})
 }

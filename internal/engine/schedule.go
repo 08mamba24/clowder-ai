@@ -87,6 +87,13 @@ type ScheduleCheckFailure struct {
 // replaced inline; otherwise checkOutput is attached in ScheduleMeta.CheckOutput
 // so agents receive it automatically without cluttering the topic bubble.
 func (e *Engine) TriggerSchedule(ctx context.Context, sched store.Schedule, manual bool, triggerAt time.Time, checkOutput string) (store.Topic, store.Message, error) {
+	return e.TriggerScheduleWithTargets(ctx, sched, manual, triggerAt, checkOutput, nil)
+}
+
+// TriggerScheduleWithTargets is TriggerSchedule with an optional explicit target
+// agent ID subset (used by scheduler quota precheck to drop exhausted members).
+// Passing nil preserves normal schedule target resolution.
+func (e *Engine) TriggerScheduleWithTargets(ctx context.Context, sched store.Schedule, manual bool, triggerAt time.Time, checkOutput string, targetOverride []string) (store.Topic, store.Message, error) {
 	prompt := strings.TrimSpace(sched.Prompt)
 	if prompt == "" {
 		return store.Topic{}, store.Message{}, errors.New("schedule prompt is required")
@@ -97,7 +104,7 @@ func (e *Engine) TriggerSchedule(ctx context.Context, sched store.Schedule, manu
 		prompt = strings.ReplaceAll(prompt, "{{check_output}}", trimmedCheckOut)
 		attachedCheckOut = ""
 	}
-	return e.triggerScheduleInternal(ctx, sched, manual, triggerAt, prompt, attachedCheckOut, false)
+	return e.triggerScheduleInternal(ctx, sched, manual, triggerAt, prompt, attachedCheckOut, false, targetOverride)
 }
 
 // TriggerScheduleCheckRepair posts a scheduled diagnostic trigger into the schedule's
@@ -110,7 +117,7 @@ func (e *Engine) TriggerScheduleCheckRepair(ctx context.Context, sched store.Sch
 	}
 	prompt := buildScheduleCheckRepairPrompt(loc, sched, name, failure)
 	attachedCheckOut := formatScheduleCheckFailureOutput(failure)
-	return e.triggerScheduleInternal(ctx, sched, manual, triggerAt, prompt, attachedCheckOut, true)
+	return e.triggerScheduleInternal(ctx, sched, manual, triggerAt, prompt, attachedCheckOut, true, nil)
 }
 
 func (e *Engine) triggerScheduleInternal(
@@ -121,6 +128,7 @@ func (e *Engine) triggerScheduleInternal(
 	prompt string,
 	attachedCheckOut string,
 	isRepair bool,
+	targetOverride []string,
 ) (store.Topic, store.Message, error) {
 	loc := e.resolvedLocale(ctx)
 	name := strings.TrimSpace(sched.Name)
@@ -133,7 +141,10 @@ func (e *Engine) triggerScheduleInternal(
 		return store.Topic{}, store.Message{}, err
 	}
 
-	targetIDs := resolveNamedTargets(sched.AgentIDs, agents)
+	targetIDs := append([]string(nil), targetOverride...)
+	if targetIDs == nil {
+		targetIDs = resolveNamedTargets(sched.AgentIDs, agents)
+	}
 	tp, err := e.resolveScheduleTopic(ctx, sched, name, triggerAt, targetIDs)
 	if err != nil {
 		return store.Topic{}, store.Message{}, err
@@ -587,4 +598,63 @@ func clipRunesWithEllipsis(text string, maxRunes int) string {
 		return text
 	}
 	return string(runes[:maxRunes]) + "…"
+}
+
+// ScheduleExhaustedTarget describes one quota-exhausted schedule target.
+type ScheduleExhaustedTarget struct {
+	AgentID string     `json:"agentId"`
+	Name    string     `json:"name,omitempty"`
+	Reason  string     `json:"reason,omitempty"`
+	ResetAt *time.Time `json:"resetAt,omitempty"`
+}
+
+// ScheduleQuotaPrecheck summarizes quota readiness for a schedule's current targets.
+type ScheduleQuotaPrecheck struct {
+	TargetIDs    []string                  `json:"targetIds"`
+	AvailableIDs []string                  `json:"availableIds"`
+	Exhausted    []ScheduleExhaustedTarget `json:"exhausted,omitempty"`
+}
+
+// PrecheckScheduleQuota resolves the schedule's targets and splits them into
+// available vs quota-exhausted members without creating a topic or message.
+func (e *Engine) PrecheckScheduleQuota(ctx context.Context, sched store.Schedule) (ScheduleQuotaPrecheck, error) {
+	agents, err := e.listResolvedAgents(ctx)
+	if err != nil {
+		return ScheduleQuotaPrecheck{}, err
+	}
+	targetIDs := resolveNamedTargets(sched.AgentIDs, agents)
+	if len(targetIDs) == 0 {
+		tp := store.Topic{ScheduleID: sched.ID}
+		if strings.TrimSpace(sched.TopicID) != "" {
+			if existing, gErr := e.store.GetTopic(ctx, strings.TrimSpace(sched.TopicID)); gErr == nil {
+				tp = existing
+			}
+		}
+		history, _ := e.store.ListRoutingHistory(ctx, tp.ID)
+		dec := ResolveExplicitOrFallbackRouting(sched.Prompt, tp, agents, history, true)
+		targetIDs = dec.TargetAgentIDs
+	}
+	byID := make(map[string]store.Agent, len(agents))
+	for _, a := range agents {
+		byID[a.ID] = a
+	}
+	out := ScheduleQuotaPrecheck{TargetIDs: targetIDs}
+	for _, id := range targetIDs {
+		ag, ok := byID[id]
+		if !ok || ag.QuotaExhausted {
+			ex := ScheduleExhaustedTarget{AgentID: id}
+			if ok {
+				ex.Name = ag.DisplayName
+				ex.Reason = ag.QuotaExhaustedReason
+				if ag.QuotaResetAt != nil {
+					cp := ag.QuotaResetAt.UTC()
+					ex.ResetAt = &cp
+				}
+			}
+			out.Exhausted = append(out.Exhausted, ex)
+			continue
+		}
+		out.AvailableIDs = append(out.AvailableIDs, id)
+	}
+	return out, nil
 }

@@ -1,5 +1,5 @@
 import { ArrowUpRight, Check, Clock, Play, Plus, X } from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   isAgentReady,
   type Agent,
@@ -27,12 +27,15 @@ interface SchedulesViewProps {
   schedules: Schedule[];
   paseoAvailable: PaseoSchedulePreview[];
   refreshRevision: number;
+  quotaCatchUpEnabled: boolean;
+  onToggleQuotaCatchUp: (enabled: boolean) => Promise<void>;
   onRefresh: () => Promise<void>;
   onJumpToTopic: (topicId: string, messageId?: string) => void;
 }
 
 function SchedulesTopbar({
-  schedulesCount, activeCount, saveState, saveError, unimportedPaseoCount, importing, onImportPaseo, onStartNew,
+  schedulesCount, activeCount, saveState, saveError, unimportedPaseoCount, importing,
+  quotaCatchUpEnabled, onToggleQuotaCatchUp, onImportPaseo, onStartNew,
 }: {
   schedulesCount: number;
   activeCount: number;
@@ -40,10 +43,18 @@ function SchedulesTopbar({
   saveError: string;
   unimportedPaseoCount: number;
   importing: boolean;
+  quotaCatchUpEnabled: boolean;
+  onToggleQuotaCatchUp: (enabled: boolean) => Promise<void>;
   onImportPaseo: () => void;
   onStartNew: () => void;
 }) {
   const { L } = useI18n();
+  const [catchUpBusy, setCatchUpBusy] = useState(false);
+  const handleToggleCatchUp = () => {
+    if (catchUpBusy) return;
+    setCatchUpBusy(true);
+    void onToggleQuotaCatchUp(!quotaCatchUpEnabled).finally(() => setCatchUpBusy(false));
+  };
   return (
     <header className="sched-topbar">
       <div className="sched-topbar-left">
@@ -51,6 +62,18 @@ function SchedulesTopbar({
         <span className="sched-topbar-sub">
           {schedulesCount > 0 ? L(`${activeCount} / ${schedulesCount} 项启用中`, `${activeCount} / ${schedulesCount} active`) : L("共 0 项", "0 schedules")}
         </span>
+        <button
+          type="button"
+          className={`sched-toggle-chip${quotaCatchUpEnabled ? " is-on" : ""}`}
+          disabled={catchUpBusy}
+          onClick={handleToggleCatchUp}
+          title={L(
+            "开启后，定时任务因额度耗尽跳过会在额度恢复后自动补跑一次（默认关闭）",
+            "When enabled, schedules skipped for quota exhaustion run once after quota recovers (off by default)",
+          )}
+        >
+          {quotaCatchUpEnabled ? L("✓ 恢复后补跑", "✓ Catch up after reset") : L("恢复后不补跑", "No catch-up after reset")}
+        </button>
       </div>
       <div className="sched-topbar-actions">
         {saveState === "saving" && <span className="sched-save-pill">{L("保存中…", "Saving…")}</span>}
@@ -194,7 +217,8 @@ function SchedulePromptCard({
 }
 
 export function SchedulesView({
-  agents, projects, topics, schedules, paseoAvailable, refreshRevision, onRefresh, onJumpToTopic,
+  agents, projects, topics, schedules, paseoAvailable, refreshRevision,
+  quotaCatchUpEnabled, onToggleQuotaCatchUp, onRefresh, onJumpToTopic,
 }: SchedulesViewProps) {
   const { L, resolvedLocale } = useI18n();
   const editor = useScheduleEditor({ agents, projects, schedules, refreshRevision, onRefresh });
@@ -214,7 +238,9 @@ export function SchedulesView({
       <SchedulesTopbar
         schedulesCount={schedules.length} activeCount={activeCount} saveState={editor.saveState}
         saveError={editor.saveError} unimportedPaseoCount={unimportedPaseoCount}
-        importing={editor.importing} onImportPaseo={() => void editor.handleImportPaseo()} onStartNew={editor.handleStartNew}
+        importing={editor.importing} quotaCatchUpEnabled={quotaCatchUpEnabled}
+        onToggleQuotaCatchUp={onToggleQuotaCatchUp}
+        onImportPaseo={() => void editor.handleImportPaseo()} onStartNew={editor.handleStartNew}
       />
       <div className="sched-layout">
         <ScheduleRail draft={draft} schedules={schedules} selectedId={editor.selectedId} agentMap={agentMap} onSelect={editor.handleSelect} />

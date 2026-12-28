@@ -318,6 +318,8 @@ var relayRoutePolicyTable = map[string]relayRoutePolicy{
 	"GET /api/v1/commons/tables/{name}/row":                  relayPolicyAllowed,
 	"GET /api/v1/schedules":                                  relayPolicyAllowed,
 	"POST /api/v1/schedules":                                 relayPolicyAllowed,
+	"GET /api/v1/schedules/quota-catchup":                    relayPolicyAllowed,
+	"PUT /api/v1/schedules/quota-catchup":                    relayPolicyAllowed,
 	"POST /api/v1/schedules/import-paseo":                    relayPolicyLocalOnly,
 	"POST /api/v1/schedules/preview":                         relayPolicyAllowed,
 	"POST /api/v1/schedules/test-check":                      relayPolicyLocalOnly,

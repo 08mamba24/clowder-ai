@@ -129,7 +129,7 @@ async function fetchAllOnlineHostsInbox(): Promise<{
         const inbox = res.json<InboxSnapshot>();
         const topicsRes = await relayClient.request("/api/v1/topics", { method: "GET" }, host.deviceId);
         const hostTopics = topicsRes.ok ? (topicsRes.json<{ topics: Topic[] }>().topics ?? []) : [];
-        const entries = buildInboxPendingEntries(inbox.pendingApprovals ?? [], hostTopics);
+        const entries = buildInboxPendingEntries(inbox.pendingApprovals ?? [], hostTopics, inbox.quotaPools ?? []);
         nextMap[host.deviceId] = entries.map((e) => ({
           ...e,
           hostId: host.deviceId,
@@ -457,7 +457,7 @@ function useActiveHostLoader({
       setLoadedHostId(reqHostId);
       if (inboxSnap) {
         setHandledApprovals(inboxSnap.handledApprovals ?? []);
-        const entries = buildInboxPendingEntries(inboxSnap.pendingApprovals ?? [], tpList);
+        const entries = buildInboxPendingEntries(inboxSnap.pendingApprovals ?? [], tpList, inboxSnap.quotaPools ?? []);
         const displayName =
           relayClient.getSnapshot().hosts.find((h) => h.deviceId === reqHostId)?.deviceName ??
           activeHostName;

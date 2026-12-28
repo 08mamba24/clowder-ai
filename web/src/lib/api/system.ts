@@ -36,6 +36,7 @@ import type {
   ScheduleCheckResult,
   SchedulePreviewRequest,
   SchedulePreviewResponse,
+  ScheduleQuotaCatchUpState,
   ScheduleRunSummary,
   ScheduleTopicMode,
   StartLegacyMigrationResponse,
@@ -415,7 +416,16 @@ export const systemApi = {
 
   // Recurring Schedules
   listSchedules: () =>
-    req<{ schedules: Schedule[]; paseoAvailable: PaseoSchedulePreview[] }>("/api/v1/schedules"),
+    req<{ schedules: Schedule[]; paseoAvailable: PaseoSchedulePreview[]; quotaCatchUpEnabled?: boolean }>(
+      "/api/v1/schedules",
+    ),
+  getScheduleQuotaCatchUp: () =>
+    req<ScheduleQuotaCatchUpState>("/api/v1/schedules/quota-catchup"),
+  setScheduleQuotaCatchUp: (enabled: boolean) =>
+    req<{ enabled: boolean }>("/api/v1/schedules/quota-catchup", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
   createSchedule: (body: {
     name: string;
     cronExpr: string;

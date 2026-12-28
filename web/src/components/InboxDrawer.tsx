@@ -1,7 +1,7 @@
 import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertCircle, Bell, Check, CheckSquare, Laptop, Monitor, RotateCcw, ShieldCheck, X } from "lucide-react";
-import type { Agent, Approval, Topic } from "../lib/api";
+import { AlertCircle, Bell, Check, CheckSquare, Clock, Laptop, Monitor, RotateCcw, ShieldCheck, X } from "lucide-react";
+import type { Agent, Approval, InboxQuotaPool, Topic } from "../lib/api";
 import {
   LOCAL_HOST_ID,
   mergeCrossHostPendingEntries,
@@ -25,6 +25,7 @@ const KIND_CHIP_CLASS: Record<InboxPendingEntry["kind"], string> = {
   decision: "is-decision",
   ping: "is-ping",
   error: "is-error",
+  quota: "is-quota",
 };
 
 function formatRelativeTime(iso: string, locale?: Locale): string {
@@ -54,6 +55,7 @@ interface Props {
   pendingApprovals: Approval[];
   handledApprovals: Approval[];
   topics: Topic[];
+  quotaPools?: InboxQuotaPool[];
   agents: Agent[];
   activeTopicId: string | null;
   activeApprovalKey: string | null;
@@ -288,23 +290,27 @@ function InboxPendingRow({
       <button
         type="button"
         className="inbox-item-jump"
-        onClick={() =>
+        disabled={!entry.topicId}
+        onClick={() => {
+          if (!entry.topicId) return;
           onSelectEntry({
             key: entry.key,
             topicId: entry.topicId,
             focusMessageId: entry.focusMessageId,
             hostId: entry.hostId,
             hostName: entry.hostName,
-          })
-        }
+          });
+        }}
       >
         <div className="inbox-item-top">
           {agent && !isOtherHost ? (
             <AgentAvatar agent={agent} size={AVATAR_SIZE.inline} />
           ) : (
-            <span className={`inbox-avatar-fallback${entry.kind === "error" ? " is-error" : ""}`}>
+            <span className={`inbox-avatar-fallback${entry.kind === "error" ? " is-error" : entry.kind === "quota" ? " is-quota" : ""}`}>
               {entry.kind === "error" ? (
                 <AlertCircle size={11} />
+              ) : entry.kind === "quota" ? (
+                <Clock size={11} />
               ) : isOtherHost ? (
                 entry.hostId === LOCAL_HOST_ID ? <Laptop size={11} /> : <Monitor size={11} />
               ) : (
@@ -327,6 +333,7 @@ function InboxPendingRow({
             {entry.kind === "decision" && <CheckSquare size={10} />}
             {entry.kind === "ping" && <Bell size={10} />}
             {entry.kind === "error" && <AlertCircle size={10} />}
+            {entry.kind === "quota" && <Clock size={10} />}
             {entry.badgeLabel}
           </span>
           <span className="inbox-item-topic">{entry.topicTitle}</span>
@@ -443,6 +450,7 @@ function useInboxDrawerItems(params: {
   pendingApprovals: Approval[];
   handledApprovals: Approval[];
   topics: Topic[];
+  quotaPools: InboxQuotaPool[];
   tab: "pending" | "handled";
   filter: InboxFilterKind;
   hostFilter: string;
@@ -451,7 +459,7 @@ function useInboxDrawerItems(params: {
   otherHostsInbox: Record<string, CrossHostInboxEntry[]>;
 }) {
   const {
-    pendingApprovals, handledApprovals, topics, tab, filter, hostFilter,
+    pendingApprovals, handledApprovals, topics, quotaPools, tab, filter, hostFilter,
     activeHostId, activeHostName, otherHostsInbox,
   } = params;
 
@@ -462,10 +470,11 @@ function useInboxDrawerItems(params: {
         activeHostName,
         activePendingApprovals: pendingApprovals,
         activeTopics: topics,
+        activeQuotaPools: quotaPools,
         otherHostsEntries: otherHostsInbox,
         filterHostId: hostFilter,
       }),
-    [activeHostId, activeHostName, pendingApprovals, topics, otherHostsInbox, hostFilter],
+    [activeHostId, activeHostName, pendingApprovals, topics, quotaPools, otherHostsInbox, hostFilter],
   );
   const pendingEntries = merged.entries;
 
@@ -475,7 +484,7 @@ function useInboxDrawerItems(params: {
         all: pendingEntries.length,
         action: pendingEntries.filter((e) => e.kind === "action").length,
         decision: pendingEntries.filter((e) => e.kind === "decision").length,
-        attention: pendingEntries.filter((e) => e.kind === "ping" || e.kind === "error").length,
+        attention: pendingEntries.filter((e) => e.kind === "ping" || e.kind === "error" || e.kind === "quota").length,
       };
     }
     return {
@@ -489,7 +498,7 @@ function useInboxDrawerItems(params: {
   const visiblePending = useMemo(() => {
     if (filter === "all") return pendingEntries;
     if (filter === "attention") {
-      return pendingEntries.filter((e) => e.kind === "ping" || e.kind === "error");
+      return pendingEntries.filter((e) => e.kind === "ping" || e.kind === "error" || e.kind === "quota");
     }
     return pendingEntries.filter((e) => e.kind === filter);
   }, [pendingEntries, filter]);
@@ -595,11 +604,13 @@ function InboxDrawerList({
 
 const EMPTY_HOST_OPTIONS: InboxHostOption[] = [];
 const EMPTY_OTHER_HOSTS_INBOX: Record<string, CrossHostInboxEntry[]> = {};
+const EMPTY_QUOTA_POOLS: InboxQuotaPool[] = [];
 
 export function InboxDrawer({
   pendingApprovals,
   handledApprovals,
   topics,
+  quotaPools = EMPTY_QUOTA_POOLS,
   agents,
   activeTopicId,
   activeApprovalKey,
@@ -629,6 +640,7 @@ export function InboxDrawer({
     pendingApprovals,
     handledApprovals,
     topics,
+    quotaPools,
     tab,
     filter,
     hostFilter,

@@ -48,6 +48,46 @@ test("buildInboxPendingEntries deduplicates approvals, propagates attention IDs,
   assert.equal(entries[4].timestamp, "2026-12-17T06:11:00Z");
 });
 
+test("buildInboxPendingEntries aggregates quota pools into one quota card per pool", () => {
+  const topics = [makeTopic({ id: "t-1", status: "needs_reply", updatedAt: "2026-12-17T06:10:00Z" })];
+  const entries = buildInboxPendingEntries([], topics, [
+    {
+      pool: "um-qianwen",
+      label: "千问 QTP",
+      memberCount: 2,
+      exhaustedCount: 2,
+      deferredCount: 1,
+      members: [
+        { agentId: "a", agentName: "云墨", exhausted: true, resetAt: "2027-01-19T09:00:00Z" },
+        { agentId: "b", agentName: "银珀", exhausted: true, resetAt: "2027-01-19T09:00:00Z" },
+      ],
+      resetAt: "2027-01-19T09:00:00Z",
+      summary: "2/2 位成员额度耗尽 · 1 项任务已顺延自动送达 · 预计 01-19 17:00 恢复",
+      topicId: "t-quota",
+      updatedAt: "2026-12-28T10:00:00Z",
+    },
+    {
+      pool: "zai",
+      label: "智谱 GLM",
+      memberCount: 1,
+      exhaustedCount: 1,
+      deferredCount: 0,
+      members: [{ agentId: "c", agentName: "素狸", exhausted: true }],
+      summary: "1/1 位成员额度耗尽",
+      updatedAt: "2026-12-28T09:00:00Z",
+    },
+  ]);
+
+  assert.deepEqual(entries.map((e) => e.key), ["quota:um-qianwen", "quota:zai", "ping:t-1"]);
+  assert.equal(entries[0].kind, "quota");
+  assert.equal(entries[0].topicId, "t-quota");
+  assert.equal(entries[0].topicTitle, "千问 QTP");
+  assert.equal(entries[0].quotaPool?.exhaustedCount, 2);
+  assert.equal(entries[0].badgeLabel, "额度");
+  assert.equal(entries[1].topicId, "");
+  assert.equal(entries[1].quotaPool?.label, "智谱 GLM");
+});
+
 test("resolveTopicAttentionTargets prioritizes newest pending approvals, attentionMessageId, and timeline fallbacks", () => {
   const tpNeeds = makeTopic({ id: "t-1", status: "needs_reply", needsReplyNote: "待拍板", attentionMessageId: "msg-ping-1" });
   const pending = [

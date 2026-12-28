@@ -164,6 +164,7 @@ export function AppModals(props: AppModalsProps) {
           pendingApprovals={workspace.pendingApprovals}
           handledApprovals={workspace.handledApprovals}
           topics={workspace.topics}
+          quotaPools={workspace.quotaPools}
           agents={workspace.agents}
           activeTopicId={activeTopicId}
           activeApprovalKey={activeInboxKey}
@@ -173,6 +174,7 @@ export function AppModals(props: AppModalsProps) {
           otherHostsInbox={multiHost.otherHostsInbox}
           anchorRef={inboxButtonRef}
           onSelectEntry={(entry) => {
+            if (!entry.topicId) return;
             if (entry.hostId !== undefined && entry.hostId !== multiHost.activeHostId) {
               onCloseInbox();
               multiHost.jumpToHostEntry({

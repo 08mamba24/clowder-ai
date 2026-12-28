@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Approval, Locale, Topic, UIStyle } from "../lib/api";
+import type { Approval, InboxQuotaPool, Locale, Topic, UIStyle } from "../lib/api";
 import {
   fetchDesktopWindowState,
   isDesktopApp,
@@ -24,6 +24,7 @@ import { getStyleCopy } from "../lib/uiStyle";
 export interface UseDesktopWindowAndBadgesOptions {
   topics: Topic[];
   pendingApprovals: Approval[];
+  quotaPools?: InboxQuotaPool[];
   activeTopicId: string | null;
   viewingActiveChat: boolean;
   notificationPrefs: NotificationPrefs;
@@ -169,6 +170,7 @@ function useBadgeSyncEffects(params: {
 export function useDesktopWindowAndBadges({
   topics,
   pendingApprovals,
+  quotaPools = [],
   activeTopicId,
   viewingActiveChat,
   notificationPrefs,
@@ -179,13 +181,13 @@ export function useDesktopWindowAndBadges({
   const { windowFocused, windowFocusedRef } = useWindowFocusAndShortcuts(onToggleSearch);
 
   const inboxPendingCount = useMemo(
-    () => buildInboxPendingEntries(pendingApprovals, topics).length,
-    [pendingApprovals, topics],
+    () => buildInboxPendingEntries(pendingApprovals, topics, quotaPools).length,
+    [pendingApprovals, topics, quotaPools],
   );
   const activeViewedTopicId = windowFocused && viewingActiveChat ? activeTopicId : null;
   const unreadBadgeCount = useMemo(
-    () => countUnreadBadgeTopics(pendingApprovals, topics, { activeViewedTopicId }),
-    [pendingApprovals, topics, activeViewedTopicId],
+    () => countUnreadBadgeTopics(pendingApprovals, topics, { activeViewedTopicId, quotaPools }),
+    [pendingApprovals, topics, quotaPools, activeViewedTopicId],
   );
   const desktopBadgeCount = notificationPrefs.desktopBadgeEnabled ? unreadBadgeCount : 0;
 

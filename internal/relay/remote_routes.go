@@ -191,6 +191,9 @@ func matchRemoteScheduleRoute(method string, rest []string) bool {
 		if rest[1] == "preview" {
 			return method == http.MethodPost
 		}
+		if rest[1] == "quota-catchup" {
+			return method == http.MethodGet || method == http.MethodPut
+		}
 		if rest[1] == "import-paseo" || rest[1] == "test-check" {
 			return false
 		}

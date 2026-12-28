@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/meow-club/clowder-ai-air/internal/applog"
 	"github.com/meow-club/clowder-ai-air/internal/i18n"
 	"github.com/meow-club/clowder-ai-air/internal/procutil"
 	"github.com/meow-club/clowder-ai-air/internal/store"
@@ -51,8 +52,11 @@ type SpawnSubtopicRequest struct {
 
 // SpawnSubtopicResult returns the created subtopic and any initial awakened agents.
 type SpawnSubtopicResult struct {
-	Topic       store.Topic `json:"topic"`
-	WokeTargets []string    `json:"wokeTargets,omitempty"`
+	Topic           store.Topic `json:"topic"`
+	WokeTargets     []string    `json:"wokeTargets,omitempty"`
+	DeferredTargets []string    `json:"deferredTargets,omitempty"`
+	DeferredResetAt *time.Time  `json:"deferredResetAt,omitempty"`
+	DeferredNote    string      `json:"deferredNote,omitempty"`
 }
 
 // ArchiveSubtreeResult reports topics archived together via native parent/child lineage.
@@ -195,9 +199,12 @@ func (e *Engine) SpawnSubtopic(ctx context.Context, req SpawnSubtopicRequest) (S
 	}
 
 	if strings.TrimSpace(req.Prompt) != "" {
-		refreshed, wokeTargets, tErr := e.triggerSpawnedTopicPrompt(ctx, created, req, isDaily, isCrossProject)
+		refreshed, wokeTargets, receipt, tErr := e.triggerSpawnedTopicPrompt(ctx, created, req, isDaily, isCrossProject)
 		res.Topic = refreshed
 		res.WokeTargets = wokeTargets
+		res.DeferredTargets = receipt.Targets
+		res.DeferredResetAt = receipt.ResetAt
+		res.DeferredNote = receipt.Note
 		if tErr != nil {
 			return res, tErr
 		}
@@ -334,14 +341,14 @@ func (e *Engine) triggerSpawnedTopicPrompt(
 	created store.Topic,
 	req SpawnSubtopicRequest,
 	isDaily, isCrossProject bool,
-) (store.Topic, []string, error) {
+) (store.Topic, []string, quotaDeferReceipt, error) {
 	promptText := strings.TrimSpace(req.Prompt)
 	resolvedTargets, tErr := e.resolveSpawnTargets(ctx, req.Targets, created, req.FromAgentID, req.FromAgent)
 	if tErr != nil {
-		return created, nil, tErr
+		return created, nil, quotaDeferReceipt{}, tErr
 	}
 	if len(resolvedTargets) == 0 {
-		return created, nil, nil
+		return created, nil, quotaDeferReceipt{}, nil
 	}
 
 	loc := e.resolvedLocale(ctx)
@@ -376,7 +383,7 @@ func (e *Engine) triggerSpawnedTopicPrompt(
 		Status:     store.StatusComplete,
 	})
 	if mErr != nil {
-		return created, nil, mErr
+		return created, nil, quotaDeferReceipt{}, mErr
 	}
 	e.broker.Publish(created.ID, SSEEvent{Type: "message_created", Data: msg})
 
@@ -391,10 +398,6 @@ func (e *Engine) triggerSpawnedTopicPrompt(
 			routingNote = i18n.Pick(loc, "由父话题自主派生", "Spawned from parent topic")
 		}
 	}
-	mode := ModeExecute
-	if len(resolvedTargets) > 1 {
-		mode = ModeIdeate
-	}
 	triggerMsg := msg
 	if req.FromAgent {
 		if fromID := strings.TrimSpace(req.FromAgentID); fromID != "" {
@@ -403,12 +406,48 @@ func (e *Engine) triggerSpawnedTopicPrompt(
 			triggerMsg.SenderType = store.SenderSystem
 		}
 	}
-	_ = e.dispatchTargets(created.ID, resolvedTargets, mode, triggerMsg, false, "", routingNote, 0, "")
+	available, exhausted := e.splitExhaustedTargets(ctx, resolvedTargets)
+	mode := ModeExecute
+	if len(available) > 1 {
+		mode = ModeIdeate
+	}
+	if len(available) > 0 {
+		_ = e.dispatchTargets(created.ID, available, mode, triggerMsg, false, "", routingNote, 0, "")
+	}
+	var receipt quotaDeferReceipt
+	if len(exhausted) > 0 {
+		now := time.Now().UTC()
+		receipt = e.quotaDeferralForAgents(loc, exhausted, now)
+		for _, target := range exhausted {
+			targetReceipt := e.quotaDeferralForAgents(loc, []store.Agent{target}, now)
+			entry := DeferredOutboxEntry{
+				Kind:              DeferredKindSpawn,
+				TargetAgentID:     target.ID,
+				TargetAgentName:   target.DisplayName,
+				FromAgentID:       triggerMsg.AgentID,
+				TopicID:           created.ID,
+				SourceMessageID:   msg.ID,
+				SenderName:        senderName,
+				StopEpoch:         e.currentTopicStopEpoch(created.ID),
+				Reason:            target.QuotaExhaustedReason,
+				ResetAt:           targetReceipt.ResetAt,
+				NextAttemptAt:     targetReceipt.Schedule,
+				Mode:              string(ModeExecute),
+				RoutingNote:       routingNote,
+				TriggerSenderType: triggerMsg.SenderType,
+				TriggerAgentID:    triggerMsg.AgentID,
+			}
+			if _, dErr := e.enqueueDeferredOutbox(ctx, entry); dErr != nil {
+				applog.Warn("engine", "quota.defer_spawn_failed", "topic", applog.ShortID(created.ID), "target", target.ID, "err", dErr)
+			}
+		}
+		e.publishSystemNotice(created.ID, receipt.Note)
+	}
 	if refreshed, gErr := e.store.GetTopic(ctx, created.ID); gErr == nil {
 		created = refreshed
 		e.publishTopicUpdated(refreshed)
 	}
-	return created, resolvedTargets, nil
+	return created, available, receipt, nil
 }
 
 func (e *Engine) resolveSpawnProjectIDs(ctx context.Context, rawRefs []string) ([]string, error) {
@@ -590,11 +629,6 @@ func (e *Engine) resolveSpawnTargets(ctx context.Context, rawTargets []string, t
 		}
 	}
 	if len(out) > 0 {
-		if fromAgent {
-			if exhausted := findExhaustedAgents(out, allAgents); len(exhausted) > 0 {
-				return nil, quotaExhaustedDelegationError(exhausted, e.resolvedLocale(ctx))
-			}
-		}
 		return out, nil
 	}
 	// Fallback: prefer non-exhausted callable agents first (lead -> caller -> preferred -> first callable).

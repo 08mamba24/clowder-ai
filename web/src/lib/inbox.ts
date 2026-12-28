@@ -1,4 +1,4 @@
-import type { Approval, Message, Topic } from "./api";
+import type { Approval, InboxQuotaPool, Message, Topic } from "./api";
 import { isGroupTopic } from "./api/groups.ts";
 import { isFriendTopic } from "./api/topicsTypes.ts";
 import { tr } from "./i18n.ts";
@@ -6,7 +6,7 @@ import { getTopicDisplayTitle } from "./topicTitle.ts";
 
 export interface InboxPendingEntry {
   key: string;
-  kind: "action" | "decision" | "ping" | "error";
+  kind: "action" | "decision" | "ping" | "error" | "quota";
   topicId: string;
   topicTitle: string;
   focusMessageId?: string;
@@ -16,6 +16,7 @@ export interface InboxPendingEntry {
   timestamp: string;
   approval?: Approval;
   topic?: Topic;
+  quotaPool?: InboxQuotaPool;
 }
 
 /**
@@ -29,9 +30,23 @@ export interface InboxPendingEntry {
 export function buildInboxPendingEntries(
   pendingApprovals: Approval[],
   topics: Topic[],
+  quotaPools: InboxQuotaPool[] = [],
 ): InboxPendingEntry[] {
   const entries: InboxPendingEntry[] = [];
   const topicsWithPendingApprovals = new Set<string>();
+
+  for (const pool of quotaPools) {
+    entries.push({
+      key: `quota:${pool.pool}`,
+      kind: "quota",
+      topicId: pool.topicId || "",
+      topicTitle: pool.label,
+      title: pool.summary,
+      badgeLabel: tr("额度", "Quota"),
+      timestamp: pool.updatedAt || pool.resetAt || "",
+      quotaPool: pool,
+    });
+  }
 
   for (const a of pendingApprovals) {
     if (a.status !== "pending") continue;
@@ -169,6 +184,7 @@ export interface UnreadBadgeOptions {
    * pending items on that topic still count.
    */
   activeViewedTopicId?: string | null;
+  quotaPools?: InboxQuotaPool[];
 }
 
 export function topicNeedsReadSync(tp: Topic | null | undefined): boolean {
@@ -194,7 +210,7 @@ export function countUnreadBadgeTopics(
   opts?: UnreadBadgeOptions,
 ): number {
   const keys = new Set<string>();
-  for (const entry of buildInboxPendingEntries(pendingApprovals, topics)) {
+  for (const entry of buildInboxPendingEntries(pendingApprovals, topics, opts?.quotaPools ?? [])) {
     keys.add(entry.topicId || entry.key);
   }
   const activeViewed = opts?.activeViewedTopicId ?? null;

@@ -424,6 +424,8 @@ function AppSecondaryView(props: SecondaryViewProps) {
           schedules={workspace.schedules}
           paseoAvailable={workspace.paseoAvailable}
           refreshRevision={workspace.schedulesRevision}
+          quotaCatchUpEnabled={workspace.quotaCatchUpEnabled}
+          onToggleQuotaCatchUp={workspace.toggleQuotaCatchUp}
           onRefresh={workspace.refreshSchedules}
           onJumpToTopic={jumpToTopic}
         />

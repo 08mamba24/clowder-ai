@@ -6,6 +6,7 @@ import {
   type Approval,
   type GroupResult,
   type PaseoSchedulePreview,
+  type InboxQuotaPool,
   type Project,
   type Schedule,
   type Topic,
@@ -228,6 +229,8 @@ function useWorkspaceSecondaryResources(
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [paseoAvailable, setPaseoAvailable] = useState<PaseoSchedulePreview[]>([]);
   const [schedulesRevision, setSchedulesRevision] = useState(0);
+  const [quotaCatchUpEnabled, setQuotaCatchUpEnabled] = useState(false);
+  const [quotaPools, setQuotaPools] = useState<InboxQuotaPool[]>([]);
 
   const refreshWorks = useCallback(async () => {
     setWorks((await api.listWorks()).works ?? []);
@@ -238,8 +241,18 @@ function useWorkspaceSecondaryResources(
       const res = await api.listSchedules();
       setSchedules(res.schedules ?? []);
       setPaseoAvailable(res.paseoAvailable ?? []);
+      setQuotaCatchUpEnabled(Boolean(res.quotaCatchUpEnabled));
     } catch {
       // ignore transient errors
+    }
+  }, []);
+
+  const toggleQuotaCatchUp = useCallback(async (enabled: boolean) => {
+    try {
+      const res = await api.setScheduleQuotaCatchUp(enabled);
+      setQuotaCatchUpEnabled(Boolean(res.enabled));
+    } catch {
+      // keep previous state on transient errors
     }
   }, []);
 
@@ -248,6 +261,7 @@ function useWorkspaceSecondaryResources(
       const snap = await api.getInbox();
       setPendingApprovals(snap.pendingApprovals ?? []);
       setHandledApprovals(snap.handledApprovals ?? []);
+      setQuotaPools(snap.quotaPools ?? []);
     } catch {
       // ignore transient errors
     }
@@ -293,8 +307,9 @@ function useWorkspaceSecondaryResources(
 
   return {
     works, refreshWorks, upsertWork, removeWork,
-    pendingApprovals, pendingApprovalsRef, handledApprovals, refreshInbox, upsertApproval, removeTopicApprovals,
+    pendingApprovals, pendingApprovalsRef, handledApprovals, quotaPools, refreshInbox, upsertApproval, removeTopicApprovals,
     schedules, paseoAvailable, schedulesRevision, setSchedulesRevision,
+    quotaCatchUpEnabled, toggleQuotaCatchUp,
     refreshSchedules, schedulesActiveCount, schedulesRunning, schedulesErrorCount, activeScheduleTopicIds,
   };
 }

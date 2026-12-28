@@ -67,8 +67,18 @@ func (tr *turnRunner) finalize() (status store.MessageStatus, suppressReturn boo
 	tr.persistSessionBinding(msg, initialSeq, didSplit, allSegMsgIDs)
 	tr.publishMessageDoneAndIdle(msg)
 
+	if tr.quotaPark != nil {
+		bg := context.Background()
+		if pErr := e.enqueueQuotaParkedTurn(bg, *tr.quotaPark); pErr != nil {
+			applog.Warn("engine", "quota_park.persist_failed", "topic", applog.ShortID(task.topicID), "agent", tr.agent.ID, "err", pErr)
+		}
+		notice := quotaParkedNotice(tr.turnLocale, tr.quotaPark.ResetAt, tr.quotaPark.CreatedAt)
+		e.publishSystemNotice(task.topicID, notice)
+		e.updateTopicStatus(task.topicID, store.TopicIdle, notice)
+	}
+
 	if tr.handleNonCompleteFinalStatus(msg, sig, totalRetries) {
-		if tr.channel == store.ChannelPublic && !(msg.Status == store.StatusInterrupted && e.isPlannedRestartActive()) {
+		if tr.channel == store.ChannelPublic && !(msg.Status == store.StatusInterrupted && (e.isPlannedRestartActive() || tr.quotaPark != nil)) {
 			_ = e.store.DeleteDeferredApprovalsByMessages(context.Background(), task.topicID, sourceIDs)
 		}
 		if sig.explicit {
@@ -483,6 +493,23 @@ func (tr *turnRunner) applyFinalStatus(
 			"reason", msg.ErrorText,
 		)
 	case tr.errText != "":
+		if park, ok := tr.buildQuotaPark(msg); ok {
+			tr.quotaPark = park
+			msg.Status = store.StatusInterrupted
+			msg.ErrorText = quotaParkedNotice(tr.turnLocale, park.ResetAt, park.CreatedAt)
+			tr.e.notifyQuotaExhausted(tr.agent, tr.errText)
+			applog.Warn("engine", "quota_park.created",
+				"topic", applog.ShortID(tr.task.topicID),
+				"agent", tr.agent.ID,
+				"adapter", tr.agent.Adapter,
+				"model", resolvedModel,
+				"resetAt", park.ResetAt,
+				"dur", time.Duration(wallMS)*time.Millisecond,
+				"tools", tr.toolUseCount,
+				"err", tr.errText,
+			)
+			return
+		}
 		msg.Status = store.StatusError
 		msg.ErrorText = formatErrorForUser(tr.finalCls, tr.errText, totalRetries)
 		if tr.finalCls.Kind == ErrorKindAuth {
@@ -532,6 +559,30 @@ func (tr *turnRunner) applyFinalStatus(
 			"ping", turnPingReason != "",
 		)
 	}
+}
+
+func (tr *turnRunner) buildQuotaPark(msg *store.Message) (*QuotaParkedTurn, bool) {
+	if tr.finalCls.Kind != ErrorKindQuotaExhausted || tr.channel != store.ChannelPublic || tr.task.parallel != nil {
+		return nil, false
+	}
+	now := time.Now().UTC()
+	resetAt, ok := ParseQuotaResetAt(tr.errText, now)
+	if !ok || resetAt.Sub(now) <= quotaParkNearResetWindow {
+		return nil, false
+	}
+	tr.e.mu.Lock()
+	stopEpoch := tr.e.slotCoord.topicStopEpoch[tr.task.topicID]
+	tr.e.mu.Unlock()
+	return &QuotaParkedTurn{
+		TopicID:              tr.task.topicID,
+		AgentID:              tr.agent.ID,
+		InterruptedMessageID: msg.ID,
+		ReturnToAgentID:      tr.task.returnToAgentID,
+		HopDepth:             tr.task.hopDepth,
+		StopEpoch:            stopEpoch,
+		ResetAt:              resetAt.UTC(),
+		CreatedAt:            now,
+	}, true
 }
 
 func (tr *turnRunner) persistSessionBinding(msg store.Message, initialSeq int64, didSplit bool, allSegMsgIDs []string) {
@@ -703,6 +754,9 @@ func (tr *turnRunner) mirrorQuietDMReply(msg store.Message) {
 			"from", tr.agent.ID,
 			"err", err,
 		)
+		if errors.Is(err, ErrQueueFull) {
+			e.noteDMQueueFull(replyTopicID, task.replyToAgentID, tr.agent.DisplayName, triggerMsg.ID)
+		}
 	}
 }
 

@@ -54,9 +54,11 @@ type PeerDMInput struct {
 type PeerDMResult struct {
 	Message    store.Message  `json:"message"`
 	OutMessage *store.Message `json:"outMessage,omitempty"`
-	Delivered  string         `json:"delivered"` // steered | queued | woken
+	Delivered  string         `json:"delivered"` // steered | queued | woken | deferred
 	ToAgentID  string         `json:"toAgentId"`
 	CrossTopic bool           `json:"crossTopic,omitempty"`
+	ResetAt    *time.Time     `json:"resetAt,omitempty"`
+	Note       string         `json:"note,omitempty"`
 }
 
 type PingHumanInput struct {
@@ -82,10 +84,13 @@ type QueueHandoffInput struct {
 }
 
 type QueueHandoffResult struct {
-	FromAgentID    string             `json:"fromAgentId"`
-	Action         store.ActionIntent `json:"action"`
-	AddedTargets   []string           `json:"addedTargets,omitempty"`
-	UpdatedTargets []string           `json:"updatedTargets,omitempty"`
+	FromAgentID     string             `json:"fromAgentId"`
+	Action          store.ActionIntent `json:"action"`
+	AddedTargets    []string           `json:"addedTargets,omitempty"`
+	UpdatedTargets  []string           `json:"updatedTargets,omitempty"`
+	DeferredTargets []string           `json:"deferredTargets,omitempty"`
+	DeferredResetAt *time.Time         `json:"deferredResetAt,omitempty"`
+	DeferredNote    string             `json:"deferredNote,omitempty"`
 }
 
 type TurnAccountBinding struct {
@@ -209,6 +214,15 @@ type Engine struct {
 	stallCfg                turnStallConfig
 
 	autoArchiveMu sync.Mutex
+
+	quotaParkMu     sync.Mutex
+	quotaParkTimers map[slotKey]*time.Timer
+
+	deferredOutboxMu     sync.Mutex
+	deferredOutboxTimers map[string]*time.Timer
+
+	dmQueueHintMu sync.Mutex
+	dmQueueHints  map[string]*dmQueueHintState
 }
 
 func normalizeChannel(ch store.MessageChannel) store.MessageChannel {
@@ -355,6 +369,9 @@ func New(st *store.Store, runners *runtime.Registry) *Engine {
 		topicDrain: engineTopicDrainLocks{
 			locks: map[string]*sync.Mutex{},
 		},
+		quotaParkTimers:      map[slotKey]*time.Timer{},
+		deferredOutboxTimers: map[string]*time.Timer{},
+		dmQueueHints:         map[string]*dmQueueHintState{},
 	}
 }
 
@@ -581,6 +598,8 @@ func (e *Engine) cancelAllWithReason(planned bool, _ string) {
 		}
 	}
 	e.mu.Unlock()
+	e.stopQuotaParkTimers()
+	e.stopDeferredOutboxTimers()
 }
 
 func (e *Engine) ActiveAgents(topicID string) []string { return e.activeAgents(topicID, false) }

@@ -451,6 +451,7 @@ function useAppRuntimeState(nav: ReturnType<typeof useAppNavigationState>) {
   const windowState = useDesktopWindowAndBadges({
     topics: workspace.topics,
     pendingApprovals: workspace.pendingApprovals,
+    quotaPools: workspace.quotaPools,
     activeTopicId: nav.activeTopicId,
     viewingActiveChat,
     notificationPrefs: prefs.notificationPrefs,
@@ -584,6 +585,7 @@ export function App() {
         activeHostName: multiHost.activeHostName,
         activePendingApprovals: rt.workspace.pendingApprovals,
         activeTopics: rt.workspace.topics,
+        activeQuotaPools: rt.workspace.quotaPools,
         otherHostsEntries: multiHost.otherHostsInbox,
       }),
     [
@@ -592,6 +594,7 @@ export function App() {
       multiHost.otherHostsInbox,
       rt.workspace.pendingApprovals,
       rt.workspace.topics,
+      rt.workspace.quotaPools,
     ],
   );
 

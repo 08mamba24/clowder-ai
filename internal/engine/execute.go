@@ -67,6 +67,7 @@ type turnRunner struct {
 	seenAtStart            int64
 	initialRequestedSessID string
 	requestedSessID        string
+	quotaPark              *QuotaParkedTurn
 	newSessID              string
 	persistedSessID        string
 	sessLastEffort         string

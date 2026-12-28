@@ -65,12 +65,22 @@ func runHandoffCLI(args []string, defaultDB string, stdin io.Reader, out io.Writ
 	}
 
 	var res struct {
-		Action         store.ActionIntent `json:"action"`
-		AddedTargets   []string           `json:"addedTargets"`
-		UpdatedTargets []string           `json:"updatedTargets"`
+		Action          store.ActionIntent `json:"action"`
+		AddedTargets    []string           `json:"addedTargets"`
+		UpdatedTargets  []string           `json:"updatedTargets"`
+		DeferredTargets []string           `json:"deferredTargets"`
+		DeferredResetAt *time.Time         `json:"deferredResetAt"`
+		DeferredNote    string             `json:"deferredNote"`
 	}
 	_ = json.Unmarshal(body, &res)
 	writeHandoffSummary(out, res.Action, res.AddedTargets, res.UpdatedTargets, targets, goal, strings.TrimSpace(*effort))
+	if len(res.DeferredTargets) > 0 || strings.TrimSpace(res.DeferredNote) != "" {
+		note := strings.TrimSpace(res.DeferredNote)
+		if note == "" {
+			note = formatCLIDeferralNote(res.DeferredResetAt, tagIDs(res.DeferredTargets), time.Now())
+		}
+		fmt.Fprintln(out, note)
+	}
 	return nil
 }
 

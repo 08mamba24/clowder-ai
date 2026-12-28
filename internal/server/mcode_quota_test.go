@@ -221,6 +221,7 @@ func TestMCodeExternalRouteAllowsHandoffAndAutoReturnWhileMiniMaxExhausted(t *te
 	var mu sync.Mutex
 	var topicID string
 	var handoffExternalErr, handoffNativeErr error
+	var handoffNativeResult engine.QueueHandoffResult
 	var returnedToExternal bool
 
 	var eng *engine.Engine
@@ -236,14 +237,15 @@ func TestMCodeExternalRouteAllowsHandoffAndAutoReturnWhileMiniMaxExhausted(t *te
 				emit(runtime.Event{Kind: runtime.EventDone})
 				return
 			}
-			_, nErr := eng.QueueHandoff(ctx, engine.QueueHandoffInput{
-				TopicID: topicID, FromAgentID: "worker", Targets: []string{"m4"}, Goal: "原生 MiniMax 应被拦截",
+			nRes, nErr := eng.QueueHandoff(ctx, engine.QueueHandoffInput{
+				TopicID: topicID, FromAgentID: "worker", Targets: []string{"m4"}, Goal: "原生 MiniMax 应被延迟投递",
 			})
 			_, eErr := eng.QueueHandoff(ctx, engine.QueueHandoffInput{
 				TopicID: topicID, FromAgentID: "worker", Targets: []string{"glm54"}, ThenNotify: "worker", Goal: "智谱应允许交接",
 			})
 			mu.Lock()
 			handoffNativeErr, handoffExternalErr = nErr, eErr
+			handoffNativeResult = nRes
 			mu.Unlock()
 			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "已测试交接。"})
 			emit(runtime.Event{Kind: runtime.EventDone})
@@ -307,10 +309,23 @@ func TestMCodeExternalRouteAllowsHandoffAndAutoReturnWhileMiniMaxExhausted(t *te
 	}
 
 	mu.Lock()
-	nErr, eErr, gotReturn := handoffNativeErr, handoffExternalErr, returnedToExternal
+	nErr, eErr, gotReturn, nRes := handoffNativeErr, handoffExternalErr, returnedToExternal, handoffNativeResult
 	mu.Unlock()
-	if nErr == nil || !strings.Contains(nErr.Error(), "额度已耗尽") {
-		t.Fatalf("expected native minimax/MiniMax-M4 handoff to remain blocked, got %v", nErr)
+	if nErr != nil {
+		t.Fatalf("expected native minimax/MiniMax-M4 handoff to be deferred instead of blocked, got %v", nErr)
+	}
+	if len(nRes.DeferredTargets) != 1 || nRes.DeferredTargets[0] != "m4" || nRes.DeferredNote == "" {
+		t.Fatalf("expected deferred receipt for native minimax/MiniMax-M4, got %+v", nRes)
+	}
+	deferredFound := false
+	for _, entry := range eng.ListDeferredOutbox(ctx) {
+		if entry.Kind == engine.DeferredKindHandoff && entry.TargetAgentID == "m4" {
+			deferredFound = true
+			break
+		}
+	}
+	if !deferredFound {
+		t.Fatalf("expected deferred outbox entry for exhausted native minimax target m4")
 	}
 	if eErr != nil {
 		t.Fatalf("expected external custom_provider handoff to succeed, got %v", eErr)

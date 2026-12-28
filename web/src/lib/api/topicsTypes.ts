@@ -1,5 +1,8 @@
 import type { ScheduleMeta } from "./systemTypes.ts";
 import type { WorkCardRef } from "./works.ts";
+import type { InboxQuotaPool } from "./quotaTypes.ts";
+
+export type { InboxQuotaPool, InboxQuotaPoolMember } from "./quotaTypes.ts";
 
 export type UIStyle = "catcafe" | "minimal";
 export type LocalePref = "auto" | "zh-CN" | "en";
@@ -449,6 +452,7 @@ export interface InboxSnapshot {
   pendingApprovals: Approval[];
   handledApprovals: Approval[];
   attentionTopics: Topic[];
+  quotaPools?: InboxQuotaPool[];
 }
 
 export interface ElevateSessionInfo {

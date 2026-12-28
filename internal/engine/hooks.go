@@ -365,6 +365,9 @@ func (e *Engine) notifyTurnSuccess(agent store.Agent) {
 	if fn != nil {
 		fn(agent)
 	}
+	if strings.TrimSpace(agent.ID) != "" {
+		e.FlushDeferredOutboxForAgent(context.Background(), agent.ID)
+	}
 }
 
 func (e *Engine) notifyTurnRecord(rec TurnRecord) {

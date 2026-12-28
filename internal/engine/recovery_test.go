@@ -895,8 +895,13 @@ func TestStandaloneAndUnmistakableQuotaDoNotRetry(t *testing.T) {
 	mustPost(t, eng, tp3.ID, "@Worker 触发硬限")
 	waitUntil(t, 3*time.Second, func() bool {
 		msgs, _ := st.ListMessages(context.Background(), tp3.ID, 0)
-		return len(msgs) > 0 && msgs[len(msgs)-1].SenderType == store.SenderAgent && msgs[len(msgs)-1].Status == store.StatusError
-	}, "tp3 hard quota error")
+		for _, m := range msgs {
+			if m.SenderType == store.SenderAgent && m.Status == store.StatusInterrupted && strings.Contains(m.ErrorText, "顺延") {
+				return true
+			}
+		}
+		return false
+	}, "tp3 long-window quota parked")
 	close(releaseTP2)
 	eng.Wait()
 

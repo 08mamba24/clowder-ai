@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"strings"
 
+	"time"
+
+	"github.com/meow-club/clowder-ai-air/internal/applog"
 	"github.com/meow-club/clowder-ai-air/internal/i18n"
 	"github.com/meow-club/clowder-ai-air/internal/store"
 )
@@ -38,7 +41,56 @@ func (e *Engine) SendPeerDM(ctx context.Context, in PeerDMInput) (PeerDMResult, 
 	}
 	e.mu.Unlock()
 
+	if toAgent.QuotaExhausted {
+		return e.deferPeerDM(ctx, fromTopic, toTopic, fromAgent, toAgent, content, isCrossTopic)
+	}
 	return e.deliverPeerDM(ctx, fromTopic, toTopic, fromAgent, toAgent, content, isCrossTopic)
+}
+
+func (e *Engine) deferPeerDM(
+	ctx context.Context,
+	fromTopic, toTopic store.Topic,
+	fromAgent, toAgent store.Agent,
+	content string,
+	isCrossTopic bool,
+) (PeerDMResult, error) {
+	dmMsg, outMsg, err := e.persistPeerDMMessages(ctx, fromTopic, toTopic, fromAgent, toAgent, content, isCrossTopic)
+	if err != nil {
+		return PeerDMResult{}, err
+	}
+	now := time.Now().UTC()
+	loc := e.resolvedLocale(ctx)
+	receipt := e.quotaDeferralForAgents(loc, []store.Agent{toAgent}, now)
+	entry := DeferredOutboxEntry{
+		Kind:            DeferredKindDM,
+		TargetAgentID:   toAgent.ID,
+		TargetAgentName: toAgent.DisplayName,
+		FromAgentID:     fromAgent.ID,
+		FromAgentName:   fromAgent.DisplayName,
+		TopicID:         toTopic.ID,
+		SourceTopicID:   fromTopic.ID,
+		SourceTopicName: fromTopic.Title,
+		SourceMessageID: dmMsg.ID,
+		SenderName:      fromAgent.DisplayName,
+		StopEpoch:       e.currentTopicStopEpoch(toTopic.ID),
+		Reason:          toAgent.QuotaExhaustedReason,
+		ResetAt:         receipt.ResetAt,
+		NextAttemptAt:   receipt.Schedule,
+		DMContent:       content,
+		DMCrossTopic:    isCrossTopic,
+	}
+	if _, err := e.enqueueDeferredOutbox(ctx, entry); err != nil {
+		return PeerDMResult{}, err
+	}
+	return PeerDMResult{
+		Message:    dmMsg,
+		OutMessage: outMsg,
+		Delivered:  "deferred",
+		ToAgentID:  toAgent.ID,
+		CrossTopic: isCrossTopic,
+		ResetAt:    receipt.ResetAt,
+		Note:       receipt.Note,
+	}, nil
 }
 
 func (e *Engine) resolvePeerDMContext(
@@ -92,9 +144,6 @@ func (e *Engine) resolvePeerDMContext(
 			toAgent = a
 		}
 	}
-	if toAgent.QuotaExhausted {
-		return store.Topic{}, store.Topic{}, store.Agent{}, store.Agent{}, false, quotaExhaustedDelegationError([]store.Agent{toAgent}, e.resolvedLocale(ctx))
-	}
 	return fromTopic, toTopic, fromAgent, toAgent, isCrossTopic, nil
 }
 
@@ -129,6 +178,15 @@ func (e *Engine) deliverPeerDM(
 	}
 	delivered, err := e.dispatchPeerDMTask(task, steerText, dmMsg.ID)
 	if err != nil {
+		if errors.Is(err, ErrQueueFull) {
+			applog.Warn("engine", "dm.queue_full.reject",
+				"topic", applog.ShortID(toTopic.ID),
+				"target", toAgent.ID,
+				"from", fromAgent.ID,
+				"crossTopic", isCrossTopic,
+				"err", err,
+			)
+		}
 		return PeerDMResult{}, err
 	}
 	return PeerDMResult{

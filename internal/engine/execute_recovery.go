@@ -22,6 +22,9 @@ func (tr *turnRunner) handleStartError(runReqSessID string, runErr error) bool {
 	resumeMidTurn := tr.hasModelProgress && tr.newSessID != ""
 	if !tr.hasModelProgress || tr.newSessID != "" || tr.e.isTopicEndlessActive(tr.ctx, tr.task.topicID) {
 		retryCls := tr.retryClassForError(cls, runErr.Error())
+		if nearCls, near := quotaNearResetRetryClass(retryCls, runErr.Error(), time.Now()); near {
+			retryCls = nearCls
+		}
 		if delay, stepInput, ok := tr.nextRetryDecision(retryCls, runErr.Error(), resumeMidTurn, tr.transientRetries); ok {
 			tr.transientRetries++
 			applog.Warn("engine", "turn.retry", "topic", applog.ShortID(tr.task.topicID), "agent", tr.agent.ID, "adapter", tr.agent.Adapter, "attempt", tr.transientRetries, "kind", retryCls.Kind, "delay", delay, "resumeMid", resumeMidTurn, "err", runErr)
@@ -172,6 +175,9 @@ func (tr *turnRunner) trySessionRebuild(runReqSessID string, cls ClassifiedError
 // pre-output failures and mid-turn failures (when a valid CLI session ID exists).
 func (tr *turnRunner) tryTransientErrorRetry(runReqSessID string, cls ClassifiedError) bool {
 	retryCls := tr.retryClassForError(cls, tr.errText)
+	if nearCls, near := quotaNearResetRetryClass(retryCls, tr.errText, time.Now()); near {
+		retryCls = nearCls
+	}
 	if !tr.hasModelProgress {
 		delay, stepInput, ok := tr.nextRetryDecision(retryCls, tr.errText, false, tr.transientRetries)
 		if !ok {
@@ -250,6 +256,24 @@ func (tr *turnRunner) nextRetryDecision(cls ClassifiedError, rawErr string, resu
 		return delay, formatRetryStepInput(cls, rawErr, nextAttempt, len(delays), delay, resumeMidTurn), true
 	}
 	return 0, "", false
+}
+
+// quotaNearResetRetryClass keeps short retry behavior for quota errors whose reset
+// window is at most two minutes away; longer windows are parked instead of retried.
+func quotaNearResetRetryClass(cls ClassifiedError, rawErr string, now time.Time) (ClassifiedError, bool) {
+	if cls.Kind != ErrorKindQuotaExhausted {
+		return cls, false
+	}
+	resetAt, ok := ParseQuotaResetAt(rawErr, now)
+	if !ok || resetAt.Sub(now) > quotaParkNearResetWindow {
+		return cls, false
+	}
+	return ClassifiedError{
+		Kind:      ErrorKindRateLimit,
+		Retryable: true,
+		Summary:   "额度即将重置，自动短重试",
+		Hint:      "重置窗口临近，稍后重试通常可恢复",
+	}, true
 }
 
 func (tr *turnRunner) recordRecoveryStep(stepID, toolName, input, rawDetail string, delay time.Duration) bool {

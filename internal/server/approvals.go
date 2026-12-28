@@ -90,10 +90,15 @@ func (s *Server) handleGetInbox(w http.ResponseWriter, r *http.Request) {
 	sanitizeApprovalsForRead(pending)
 	sanitizeApprovalsForRead(handled)
 	clipTopicsForRead(attention)
+	quotaPools, qErr := s.buildInboxQuotaPools(ctx)
+	if qErr != nil {
+		quotaPools = []InboxQuotaPool{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pendingApprovals": pending,
 		"handledApprovals": handled,
 		"attentionTopics":  attention,
+		"quotaPools":       quotaPools,
 	})
 }
 

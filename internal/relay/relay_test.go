@@ -866,6 +866,8 @@ func TestIsAllowedRemoteRequestAllowlist(t *testing.T) {
 		{http.MethodPost, "/api/v1/schedules/s1/run"},
 		{http.MethodGet, "/api/v1/schedules/s1/runs"},
 		{http.MethodPost, "/api/v1/schedules/preview"},
+		{http.MethodGet, "/api/v1/schedules/quota-catchup"},
+		{http.MethodPut, "/api/v1/schedules/quota-catchup"},
 		{http.MethodGet, "/api/v1/memory/status"},
 		{http.MethodPut, "/api/v1/memory/config"},
 		{http.MethodGet, "/api/v1/memory/items"},

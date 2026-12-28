@@ -448,6 +448,8 @@ func (e *Engine) finishParallelGroup(g *parallelGroup) {
 	rawThen := strings.TrimSpace(g.thenNotify)
 	target := rawThen
 	var skipNotice string
+	var deferredReturn *store.Agent
+	var deferredReceipt quotaDeferReceipt
 	returnOutcome := "none"
 	switch {
 	case strings.EqualFold(target, "human"):
@@ -464,11 +466,13 @@ func (e *Engine) finishParallelGroup(g *parallelGroup) {
 			target = ""
 			returnOutcome = "unavailable"
 		} else if ag.QuotaExhausted {
-			reason := strings.TrimSpace(ag.QuotaExhaustedReason)
-			if reason == "" {
-				reason = "额度已耗尽"
+			cp := ag
+			deferredReturn = &cp
+			deferredReceipt = e.quotaDeferralForAgents(e.resolvedLocale(ctx), []store.Agent{cp}, time.Now().UTC())
+			skipNotice = fmt.Sprintf("汇总结果已顺延至 %s 自动回传 @%s。", formatQuotaParkClock(deferredReceipt.Schedule, time.Now().UTC()), cp.DisplayName)
+			if deferredReceipt.ResetAt == nil {
+				skipNotice = fmt.Sprintf("汇总结果已顺延，额度恢复后自动回传 @%s。", cp.DisplayName)
 			}
-			skipNotice = fmt.Sprintf("@%s 当前%s，已跳过自动汇总回传。", ag.DisplayName, reason)
 			target = ""
 			returnOutcome = "quota_exhausted"
 		} else {
@@ -508,6 +512,13 @@ func (e *Engine) finishParallelGroup(g *parallelGroup) {
 	}
 	e.broker.Publish(topicID, SSEEvent{Type: "message_created", Data: msg})
 	summaryMsg = &msg
+	if deferredReturn != nil {
+		speaker := store.Agent{ID: "system", DisplayName: "系统"}
+		action := store.ActionIntent{Action: "handoff", Targets: []string{deferredReturn.ID}, Goal: "汇总各方并行产出并给出结论"}
+		if _, dErr := e.deferHandoffTarget(ctx, topicID, speaker, msg, action, *deferredReturn, ModeExecute, "", hop); dErr != nil {
+			applog.Warn("engine", "handoff.defer_return_failed", "topic", applog.ShortID(topicID), "target", deferredReturn.ID, "err", dErr)
+		}
+	}
 	if target == "" {
 		return
 	}

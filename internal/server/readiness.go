@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/meow-club/clowder-ai-air/internal/accounts"
+	"github.com/meow-club/clowder-ai-air/internal/engine"
 	"github.com/meow-club/clowder-ai-air/internal/i18n"
 	"github.com/meow-club/clowder-ai-air/internal/runtime"
 	"github.com/meow-club/clowder-ai-air/internal/store"
@@ -151,15 +152,28 @@ func (s *Server) evaluateSingleAgentQuota(
 	// (adapter, model route) → card mapping; unmapped adapters fall through to the
 	// probe/backoff paths below. A readable card stays authoritative and
 	// short-circuits the remaining paths — the precedence the zai path always had.
+	cardReadable := false
 	if card := accounts.UsageCardProviderForAgent(adapter, a.Model); card != "" && s.quotas != nil {
 		if exhausted, resetAt, ok := s.quotas.DirectCardExhaustion(card, now); ok {
 			if exhausted {
 				a.QuotaExhausted = true
 				a.QuotaResetAt = resetAt
 				a.QuotaExhaustedReason = formatQuotaExhaustedReason(loc, resetAt, now)
+				return a
 			}
-			return a
+			cardReadable = true
 		}
+	}
+	// A runtime failure that carried an explicit upstream reset time is fresher than a
+	// mirror quota card (usage cards lag 5-10 minutes), so it must not be masked by a
+	// still-readable card.
+	if cardReadable {
+		if rec, ok := runtimeExhaustions[memberQuotaFailureKey(a)]; ok && now.Before(rec.expiresAt) && !rec.provisional && rec.resetAt != nil && rec.resetAt.After(now) {
+			a.QuotaExhausted = true
+			a.QuotaResetAt = rec.resetAt
+			a.QuotaExhaustedReason = formatQuotaExhaustedReason(loc, rec.resetAt, now)
+		}
+		return a
 	}
 
 	if !isBuiltinAdapter(adapter) {
@@ -513,7 +527,7 @@ func (s *Server) scheduleQuotaCooldownExpiry(key agentQuotaFailureKey, recordedA
 // as delegated/plugin CLIs without a quota API) use short progressive provisional cooldowns
 // with automatic expiry broadcast so transient concurrency errors never deadlock delegation
 // for 30 minutes.
-func (s *Server) ReportAgentQuotaExhausted(agent store.Agent, _ string) {
+func (s *Server) ReportAgentQuotaExhausted(agent store.Agent, reason string) {
 	if s == nil {
 		return
 	}
@@ -524,6 +538,12 @@ func (s *Server) ReportAgentQuotaExhausted(agent store.Agent, _ string) {
 	now := time.Now().UTC()
 	hasProbe := accounts.MCodeExternalQuotaRoute(adapter, agent.Model) == "" && s.adapterSupportsQuotaProbe(adapter)
 
+	var parsedResetAt *time.Time
+	if t, ok := engine.ParseQuotaResetAt(reason, now); ok && t.After(now) {
+		cp := t.UTC()
+		parsedResetAt = &cp
+	}
+
 	var resetAt *time.Time
 	expiresAt := now.Add(defaultRuntimeQuotaCooldown)
 	if hasProbe && s.accounts != nil {
@@ -533,6 +553,10 @@ func (s *Server) ReportAgentQuotaExhausted(agent store.Agent, _ string) {
 			resetAt = &cp
 			expiresAt = cp
 		}
+	}
+	if resetAt == nil && parsedResetAt != nil {
+		resetAt = parsedResetAt
+		expiresAt = *parsedResetAt
 	}
 
 	key := memberQuotaFailureKey(agent)
@@ -547,7 +571,7 @@ func (s *Server) ReportAgentQuotaExhausted(agent store.Agent, _ string) {
 		expiresAt:  expiresAt,
 		resetAt:    resetAt,
 	}
-	if !hasProbe {
+	if !hasProbe && resetAt == nil {
 		consecutive := 1
 		if existed && prev.provisional && now.Sub(prev.recordedAt) <= unverifiableQuotaBackoffWindow {
 			consecutive = prev.consecutive + 1
@@ -559,6 +583,8 @@ func (s *Server) ReportAgentQuotaExhausted(agent store.Agent, _ string) {
 		rec.consecutive = consecutive
 		rec.provisional = true
 		scheduleExpiry = cooldown
+	} else if parsedResetAt != nil {
+		scheduleExpiry = parsedResetAt.Sub(now)
 	}
 	s.harnessState.quotaExhaustions[key] = rec
 	s.harnessState.quotaExhaustedMu.Unlock()

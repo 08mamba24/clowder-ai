@@ -1,4 +1,4 @@
-import type { Approval, InboxSnapshot, Topic } from "./api.ts";
+import type { Approval, InboxQuotaPool, InboxSnapshot, Topic } from "./api.ts";
 import { buildInboxPendingEntries, type InboxPendingEntry } from "./inbox.ts";
 import { relayClient, type RelayHostState } from "./relayClient.ts";
 
@@ -64,7 +64,7 @@ export async function fetchLocalHostInboxEntries(
     const topics = topicsRes.ok
       ? (((await topicsRes.json()) as { topics?: Topic[] }).topics ?? [])
       : [];
-    return buildInboxPendingEntries(inbox.pendingApprovals ?? [], topics).map((e) => ({
+    return buildInboxPendingEntries(inbox.pendingApprovals ?? [], topics, inbox.quotaPools ?? []).map((e) => ({
       ...e,
       hostId: LOCAL_HOST_ID,
       hostName: localHostName,
@@ -88,7 +88,7 @@ export async function fetchRemoteHostInboxEntries(
     if (!inboxRes.ok) return [];
     const inbox = inboxRes.json<InboxSnapshot>();
     const topics = topicsRes.ok ? (topicsRes.json<{ topics?: Topic[] }>().topics ?? []) : [];
-    return buildInboxPendingEntries(inbox.pendingApprovals ?? [], topics).map((e) => ({
+    return buildInboxPendingEntries(inbox.pendingApprovals ?? [], topics, inbox.quotaPools ?? []).map((e) => ({
       ...e,
       hostId: host.deviceId,
       hostName: host.deviceName || host.deviceId,
@@ -124,6 +124,7 @@ export function mergeCrossHostPendingEntries(params: {
   activeHostName: string;
   activePendingApprovals: Approval[];
   activeTopics: Topic[];
+  activeQuotaPools?: InboxQuotaPool[];
   otherHostsEntries: Record<string, CrossHostInboxEntry[]>;
   filterHostId?: string; // "all" | "" (local) | deviceId
 }): MergedCrossHostInbox {
@@ -132,6 +133,7 @@ export function mergeCrossHostPendingEntries(params: {
     activeHostName,
     activePendingApprovals,
     activeTopics,
+    activeQuotaPools = [],
     otherHostsEntries,
     filterHostId = "all",
   } = params;
@@ -139,6 +141,7 @@ export function mergeCrossHostPendingEntries(params: {
   const activeEntries: CrossHostInboxEntry[] = buildInboxPendingEntries(
     activePendingApprovals,
     activeTopics,
+    activeQuotaPools,
   ).map((e) => ({
     ...e,
     hostId: activeHostId,

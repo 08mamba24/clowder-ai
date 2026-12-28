@@ -82,6 +82,18 @@ export interface Schedule {
   updatedAt: string;
 }
 
+export interface ScheduleQuotaCatchUpPending {
+  scheduleId: string;
+  runAt: string;
+  skippedAt: string;
+  resetAt?: string;
+}
+
+export interface ScheduleQuotaCatchUpState {
+  enabled: boolean;
+  pending: ScheduleQuotaCatchUpPending[];
+}
+
 export interface PaseoSchedulePreview {
   paseoId: string;
   name: string;

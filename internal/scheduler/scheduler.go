@@ -59,6 +59,8 @@ type Scheduler struct {
 	runningChecks map[string]*runningCheck
 	wg            sync.WaitGroup
 	fireWg        sync.WaitGroup
+
+	quotaCatchUpMu sync.Mutex
 }
 
 func New(st *store.Store, eng *engine.Engine) *Scheduler {
@@ -262,6 +264,7 @@ func (s *Scheduler) tick(ctx context.Context) {
 	if changed {
 		s.publishChanged()
 	}
+	s.processQuotaCatchUps(ctx, list)
 }
 
 func (s *Scheduler) waitPendingFires() {
@@ -468,6 +471,7 @@ func (s *Scheduler) recordCheckOutcome(ctx context.Context, sc store.Schedule, r
 
 func (s *Scheduler) fireSchedule(ctx context.Context, sc store.Schedule, manual bool, skipCheck bool, triggerAt time.Time) (RunOutcome, error) {
 	runAt := triggerAt.UTC()
+	s.removeQuotaCatchUpPending(ctx, sc.ID)
 	var checkOut string
 	var checkResPtr *CheckResult
 	prevRunStatus := sc.LastStatus
@@ -601,10 +605,15 @@ func (s *Scheduler) fireSchedule(ctx context.Context, sc store.Schedule, manual 
 		}
 	}
 
+	targetOverride, quotaSkipped := s.prepareScheduleQuotaTargets(ctx, sc, runAt, checkResPtr, restoreState)
+	if quotaSkipped != nil {
+		return RunOutcome{Triggered: false, CheckResult: quotaSkipped}, nil
+	}
+
 	_ = s.store.UpdateScheduleRunState(ctx, sc.ID, &runAt, "running", "", "", "")
 	s.publishChanged()
 
-	tp, msg, err := s.engine.TriggerSchedule(ctx, sc, manual, triggerAt, checkOut)
+	tp, msg, err := s.engine.TriggerScheduleWithTargets(ctx, sc, manual, triggerAt, checkOut, targetOverride)
 	if err != nil {
 		applog.Error("scheduler", "run.fail", "id", applog.ShortID(sc.ID), "name", sc.Name, "manual", manual, "err", err)
 		lastTopicID := tp.ID
@@ -638,6 +647,60 @@ func (s *Scheduler) fireSchedule(ctx context.Context, sc store.Schedule, manual 
 	s.publishChanged()
 	return RunOutcome{Triggered: true, CheckResult: checkResPtr, Topic: tp, Message: msg}, nil
 }
+func (s *Scheduler) prepareScheduleQuotaTargets(
+	ctx context.Context,
+	sc store.Schedule,
+	runAt time.Time,
+	checkResPtr *CheckResult,
+	restoreState func(),
+) ([]string, *CheckResult) {
+	if s.engine == nil {
+		return nil, nil
+	}
+	precheck, pErr := s.engine.PrecheckScheduleQuota(ctx, sc)
+	if pErr != nil {
+		applog.Warn("scheduler", "quota.precheck_failed", "id", applog.ShortID(sc.ID), "name", sc.Name, "err", pErr)
+		return nil, nil
+	}
+	if len(precheck.TargetIDs) == 0 {
+		return nil, nil
+	}
+	if len(precheck.AvailableIDs) == 0 {
+		restoreState()
+		summary := formatQuotaSkipSummary(precheck.Exhausted, s.now().UTC())
+		skipped := CheckResult{Status: CheckStatusSkipped, Summary: summary}
+		_ = s.store.UpdateScheduleCheckState(ctx, sc.ID, runAt, CheckStatusSkipped, summary)
+		s.publishChanged()
+		exhaustedIDs := exhaustedScheduleTargetIDs(precheck.Exhausted)
+		applog.Info("scheduler", "quota.skip", "id", applog.ShortID(sc.ID), "name", sc.Name, "targets", strings.Join(exhaustedIDs, ","), "summary", summary)
+		s.recordQuotaCatchUpSkip(ctx, sc, runAt, precheck.Exhausted)
+		return nil, &skipped
+	}
+	if len(precheck.Exhausted) == 0 {
+		return nil, nil
+	}
+	exhaustedIDs := exhaustedScheduleTargetIDs(precheck.Exhausted)
+	skippedSummary := "已跳过额度耗尽成员：" + strings.Join(exhaustedIDs, ", ")
+	if checkResPtr != nil {
+		if strings.TrimSpace(checkResPtr.Summary) == "" {
+			checkResPtr.Summary = skippedSummary
+		} else {
+			checkResPtr.Summary = checkResPtr.Summary + "；" + skippedSummary
+		}
+		_ = s.store.UpdateScheduleCheckState(ctx, sc.ID, runAt, checkResPtr.Status, checkResPtr.Summary)
+	}
+	applog.Info("scheduler", "quota.filter", "id", applog.ShortID(sc.ID), "name", sc.Name, "skipped", strings.Join(exhaustedIDs, ","), "targets", strings.Join(precheck.AvailableIDs, ","))
+	return precheck.AvailableIDs, nil
+}
+
+func exhaustedScheduleTargetIDs(exhausted []engine.ScheduleExhaustedTarget) []string {
+	ids := make([]string, 0, len(exhausted))
+	for _, ex := range exhausted {
+		ids = append(ids, ex.AgentID)
+	}
+	return ids
+}
+
 func (s *Scheduler) triggerCheckRepair(
 	ctx context.Context,
 	sc store.Schedule,
@@ -710,3 +773,25 @@ func ComputeNextRun(cronExpr, timezone string, after time.Time) (time.Time, erro
 
 // ErrNoNextRun indicates that a valid expression has no match in the search window.
 var ErrNoNextRun = errors.New("no matching schedule time within 5 years")
+
+func formatQuotaSkipSummary(exhausted []engine.ScheduleExhaustedTarget, now time.Time) string {
+	var earliest *time.Time
+	for _, ex := range exhausted {
+		if ex.ResetAt != nil && ex.ResetAt.After(now) {
+			if earliest == nil || ex.ResetAt.Before(*earliest) {
+				cp := *ex.ResetAt
+				earliest = &cp
+			}
+		}
+	}
+	if earliest == nil {
+		return "额度耗尽，已跳过本轮"
+	}
+	localNow := now.Local()
+	localReset := earliest.Local()
+	clock := localReset.Format("01-02 15:04")
+	if localReset.Year() == localNow.Year() && localReset.YearDay() == localNow.YearDay() {
+		clock = localReset.Format("15:04")
+	}
+	return "顺延至 " + clock + " 恢复"
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/meow-club/clowder-ai-air/internal/applog"
 	"github.com/meow-club/clowder-ai-air/internal/store"
@@ -48,11 +49,19 @@ func (e *Engine) maybeReturnSingleHandoff(topicID string, speaker store.Agent, r
 	returnTo, matched := e.resolveSingleHandoffReturnTarget(topicID, speaker.ID, reply, explicitReturn, liveAgents)
 	if returnTo == "" {
 		if matched != nil && matched.QuotaExhausted {
-			reason := strings.TrimSpace(matched.QuotaExhaustedReason)
-			if reason == "" {
-				reason = "额度已耗尽"
+			e.resetEndlessNoToolStreak(topicID)
+			returnGoal := fmt.Sprintf("验收 %s 的产出，决定下一步推进或向人类统一汇报", speaker.DisplayName)
+			receipt, dErr := e.deferHandoffTarget(context.Background(), topicID, speaker, reply, store.ActionIntent{
+				Action:  "handoff",
+				Targets: []string{matched.ID},
+				Goal:    returnGoal,
+			}, *matched, ModeExecute, "", reply.HopDepth+1)
+			if dErr != nil {
+				e.reportDeliveryFailure(topicID, fmt.Sprintf("顺延回传 @%s 失败", matched.ID), dErr, speaker.ID)
+				return false
 			}
-			e.publishSystemNotice(topicID, fmt.Sprintf("@%s 当前%s，已跳过自动回传", matched.DisplayName, reason))
+			e.publishSystemNotice(topicID, receipt.Note)
+			applog.Info("engine", "handoff.return_deferred", "topic", applog.ShortID(topicID), "from", speaker.ID, "to", matched.ID, "hop", reply.HopDepth+1, "resetAt", receipt.Schedule)
 		}
 		return false
 	}
@@ -113,6 +122,100 @@ func (e *Engine) dispatchHandoffReturn(topicID, returnTo, senderName, returnGoal
 	return nil
 }
 
+// splitExhaustedTargets partitions targetIDs into available vs quota-exhausted agents
+// using the live resolved roster so deferral decisions follow fresh readiness.
+func (e *Engine) splitExhaustedTargets(ctx context.Context, targetIDs []string) (available []string, exhausted []store.Agent) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	live, err := e.listResolvedAgents(ctx)
+	if err != nil {
+		return append([]string(nil), targetIDs...), nil
+	}
+	byID := make(map[string]store.Agent, len(live))
+	for _, ag := range live {
+		byID[ag.ID] = ag
+	}
+	for _, id := range targetIDs {
+		if ag, ok := byID[id]; ok && ag.QuotaExhausted {
+			exhausted = append(exhausted, ag)
+			continue
+		}
+		available = append(available, id)
+	}
+	return available, exhausted
+}
+
+func (e *Engine) deferHandoffTarget(
+	ctx context.Context,
+	topicID string,
+	speaker store.Agent,
+	reply store.Message,
+	action store.ActionIntent,
+	target store.Agent,
+	mode RoutingMode,
+	thenNotify string,
+	hop int,
+) (quotaDeferReceipt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now().UTC()
+	loc := e.resolvedLocale(ctx)
+	goal, effort := action.DispatchFor(target.ID)
+	receipt := e.quotaDeferralForAgents(loc, []store.Agent{target}, now)
+	entry := DeferredOutboxEntry{
+		Kind:              DeferredKindHandoff,
+		TargetAgentID:     target.ID,
+		TargetAgentName:   target.DisplayName,
+		FromAgentID:       speaker.ID,
+		FromAgentName:     speaker.DisplayName,
+		TopicID:           topicID,
+		SourceMessageID:   reply.ID,
+		SenderName:        speaker.DisplayName,
+		StopEpoch:         e.currentTopicStopEpoch(topicID),
+		Reason:            target.QuotaExhaustedReason,
+		ResetAt:           receipt.ResetAt,
+		NextAttemptAt:     receipt.Schedule,
+		Mode:              string(mode),
+		HandoffGoal:       goal,
+		HandoffEffort:     effort,
+		ThenNotify:        thenNotify,
+		HopDepth:          hop,
+		Dispatches:        []store.ActionDispatch{{Target: target.ID, Goal: goal, Effort: effort}},
+		TriggerSenderType: reply.SenderType,
+		TriggerAgentID:    reply.AgentID,
+	}
+	if _, err := e.enqueueDeferredOutbox(ctx, entry); err != nil {
+		return receipt, err
+	}
+	applog.Info("engine", "handoff.defer",
+		"topic", applog.ShortID(topicID),
+		"from", speaker.ID,
+		"target", target.ID,
+		"mode", string(mode),
+		"hop", hop,
+		"resetAt", receipt.Schedule,
+	)
+	return receipt, nil
+}
+
+func (e *Engine) settleAfterDeferredAction(topicID string, speakerID string, reply store.Message, fallbackNote string) {
+	if reply.Channel == store.ChannelDM {
+		e.settleDMTopicWhenIdle(topicID, speakerID)
+		return
+	}
+	e.settleTopicWhenIdleWithReply(topicID, speakerID, fallbackNote, &reply, true)
+}
+
+func (e *Engine) publishDeferredHandoffNotice(topicID string, exhausted []store.Agent, now time.Time) quotaDeferReceipt {
+	receipt := e.quotaDeferralForAgents(e.resolvedLocale(context.Background()), exhausted, now)
+	if receipt.Note != "" {
+		e.publishSystemNotice(topicID, receipt.Note)
+	}
+	return receipt
+}
+
 func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Agent, reply store.Message, agents []store.Agent, returnToAgentID string, suppressReturn bool) {
 	// A same-topic DM reply must never become the trigger of a public handoff turn:
 	// external members can only read the public timeline back. Swap in a materialized
@@ -142,6 +245,17 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 			applog.Info("engine", "handoff", "topic", applog.ShortID(topicID), "from", speaker.ID, "to", reply.Action.Targets[0], "mode", "handoff", "hop", reply.HopDepth+1)
 			e.resetEndlessNoToolStreak(topicID)
 			handoffTarget := reply.Action.Targets[0]
+			_, exhaustedHandoff := e.splitExhaustedTargets(context.Background(), reply.Action.Targets[:1])
+			if len(exhaustedHandoff) > 0 {
+				receipt, dErr := e.deferHandoffTarget(context.Background(), topicID, speaker, reply, *reply.Action, exhaustedHandoff[0], ModeExecute, reply.Action.ThenNotify, reply.HopDepth+1)
+				if dErr != nil {
+					e.reportDeliveryFailure(topicID, fmt.Sprintf("顺延交接 @%s 失败", handoffTarget), dErr, speaker.ID)
+					return
+				}
+				e.publishSystemNotice(topicID, receipt.Note)
+				e.settleAfterDeferredAction(topicID, speaker.ID, reply, receipt.Note)
+				return
+			}
 			paused, qErr := e.store.IsTopicQueuePaused(context.Background(), topicID)
 			if qErr != nil {
 				e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", handoffTarget), fmt.Errorf("read topic queue state: %w", qErr), speaker.ID)
@@ -188,7 +302,34 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 			}
 			applog.Info("engine", "handoff", "topic", applog.ShortID(topicID), "from", speaker.ID, "to", strings.Join(reply.Action.Targets, ","), "mode", "parallel", "then", then, "hop", reply.HopDepth+1)
 			e.resetEndlessNoToolStreak(topicID)
-			_ = e.dispatchTargetsWithDispatches(topicID, reply.Action.Targets, ModeIdeate, reply, false, reply.Action.Goal, reply.Action.Effort, "", reply.HopDepth+1, then, nil, reply.Action.Dispatches)
+			available, exhausted := e.splitExhaustedTargets(context.Background(), reply.Action.Targets)
+			if len(exhausted) > 0 {
+				for _, target := range exhausted {
+					if _, dErr := e.deferHandoffTarget(context.Background(), topicID, speaker, reply, *reply.Action, target, ModeIdeate, then, reply.HopDepth+1); dErr != nil {
+						e.reportDeliveryFailure(topicID, fmt.Sprintf("顺延交接 @%s 失败", target.ID), dErr, speaker.ID)
+					}
+				}
+				receipt := e.publishDeferredHandoffNotice(topicID, exhausted, time.Now().UTC())
+				if len(available) == 0 {
+					e.settleAfterDeferredAction(topicID, speaker.ID, reply, receipt.Note)
+					return
+				}
+			}
+			if len(available) > 0 {
+				var dispatches []store.ActionDispatch
+				if len(reply.Action.Dispatches) > 0 {
+					availSet := make(map[string]struct{}, len(available))
+					for _, id := range available {
+						availSet[id] = struct{}{}
+					}
+					for _, d := range reply.Action.Dispatches {
+						if _, ok := availSet[d.Target]; ok {
+							dispatches = append(dispatches, d)
+						}
+					}
+				}
+				_ = e.dispatchTargetsWithDispatches(topicID, available, ModeIdeate, reply, false, reply.Action.Goal, reply.Action.Effort, "", reply.HopDepth+1, then, nil, dispatches)
+			}
 			return
 		}
 	}

@@ -181,6 +181,13 @@ func postTopicSpawn(apiURL, srcID string, payload engine.SpawnSubtopicRequest, i
 	if len(res.WokeTargets) > 0 {
 		fmt.Fprintf(out, "已唤醒：%s\n", strings.Join(res.WokeTargets, ", "))
 	}
+	if len(res.DeferredTargets) > 0 || strings.TrimSpace(res.DeferredNote) != "" {
+		note := strings.TrimSpace(res.DeferredNote)
+		if note == "" {
+			note = formatCLIDeferralNote(res.DeferredResetAt, tagIDs(res.DeferredTargets), time.Now())
+		}
+		fmt.Fprintf(out, "已顺延：%s\n", note)
+	}
 	if res.Topic.ReturnAgentID != "" {
 		fmt.Fprintf(out, "收口回传：完成后将回报源话题并唤醒 %s\n", res.Topic.ReturnAgentID)
 	}

@@ -366,9 +366,11 @@ func postPeerDM(apiURL, targetTopic, originTopic, sender, toAgent, content strin
 		return parsePeerHTTPError("peer DM", resp.StatusCode, body)
 	}
 	var res struct {
-		Delivered  string `json:"delivered"`
-		ToAgentID  string `json:"toAgentId"`
-		CrossTopic bool   `json:"crossTopic"`
+		Delivered  string     `json:"delivered"`
+		ToAgentID  string     `json:"toAgentId"`
+		CrossTopic bool       `json:"crossTopic"`
+		ResetAt    *time.Time `json:"resetAt"`
+		Note       string     `json:"note"`
 	}
 	_ = json.Unmarshal(body, &res)
 	targetLabel := "@" + res.ToAgentID
@@ -385,10 +387,41 @@ func postPeerDM(apiURL, targetTopic, originTopic, sender, toAgent, content strin
 		fmt.Fprintf(out, "本次未能实时注入，已排入 %s 私聊队列（queued；本轮结束后立即处理）\n", targetLabel)
 	case "woken":
 		fmt.Fprintf(out, "已唤醒空闲中的 %s 处理私聊（woken；仅记录在私聊折叠区，回复默认不回公屏；如需公屏派单请用 handoff）\n", targetLabel)
+	case "deferred":
+		note := strings.TrimSpace(res.Note)
+		if note == "" {
+			note = formatCLIDeferralNote(res.ResetAt, []string{targetLabel}, time.Now())
+		}
+		fmt.Fprintf(out, "已顺延私聊给 %s（%s）\n", targetLabel, note)
 	default:
 		fmt.Fprintf(out, "已发送私聊给 %s\n", targetLabel)
 	}
 	return nil
+}
+
+func tagIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if clean := strings.TrimSpace(id); clean != "" {
+			out = append(out, "@"+clean)
+		}
+	}
+	return out
+}
+
+func formatCLIDeferralNote(resetAt *time.Time, targets []string, now time.Time) string {
+	label := strings.Join(targets, "、")
+	if resetAt != nil && resetAt.After(now) {
+		clock := resetAt.Local().Format("15:04")
+		if label != "" {
+			return fmt.Sprintf("已顺延 %s，预计 %s 恢复后自动送达", label, clock)
+		}
+		return fmt.Sprintf("已顺延，预计 %s 恢复后自动送达", clock)
+	}
+	if label != "" {
+		return fmt.Sprintf("已顺延 %s，额度恢复后自动送达", label)
+	}
+	return "已顺延，额度恢复后自动送达"
 }
 
 func parsePeerHTTPError(prefix string, status int, body []byte) error {

@@ -16,6 +16,8 @@ func TestTurnPromptInjectsExhaustedPeersBeforeDelegation(t *testing.T) {
 	var mu sync.Mutex
 	var capturedSys, capturedPrompt string
 	var handoffErr, dmErr, spawnErr error
+	var dmResult PeerDMResult
+	var spawnResult SpawnSubtopicResult
 	var topicID string
 
 	eng, st := setupEngineWithSelf(t, func(eng *Engine, runCtx context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
@@ -27,15 +29,16 @@ func TestTurnPromptInjectsExhaustedPeersBeforeDelegation(t *testing.T) {
 		_, hErr := eng.QueueHandoff(runCtx, QueueHandoffInput{
 			TopicID: topicID, FromAgentID: "banban", Targets: []string{"feng"}, Goal: "帮忙改下代码",
 		})
-		_, dErr := eng.SendPeerDM(runCtx, PeerDMInput{
+		dRes, dErr := eng.SendPeerDM(runCtx, PeerDMInput{
 			TopicID: topicID, FromAgentID: "banban", ToAgentID: "feng", Content: "在吗",
 		})
-		_, sErr := eng.SpawnSubtopic(runCtx, SpawnSubtopicRequest{
+		sRes, sErr := eng.SpawnSubtopic(runCtx, SpawnSubtopicRequest{
 			SourceTopicID: topicID, Title: "测试子话题", Prompt: "请处理",
 			Targets: []string{"feng"}, FromAgent: true, FromAgentID: "banban",
 		})
 		mu.Lock()
 		handoffErr, dmErr, spawnErr = hErr, dErr, sErr
+		dmResult, spawnResult = dRes, sRes
 		mu.Unlock()
 
 		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "我看到丰额度耗尽了，我自己来处理。"})
@@ -67,12 +70,29 @@ func TestTurnPromptInjectsExhaustedPeersBeforeDelegation(t *testing.T) {
 		t.Fatalf("dynamic quota reset time should live in turn prompt rather than mutating L0 system prompt cache")
 	}
 	for name, err := range map[string]error{"QueueHandoff": handoffErr, "SendPeerDM": dmErr, "SpawnSubtopic": spawnErr} {
-		if err == nil || !strings.Contains(err.Error(), "额度已耗尽") {
-			t.Fatalf("expected %s to reject exhausted target, got %v", name, err)
+		if err != nil {
+			t.Fatalf("expected %s to defer exhausted target instead of rejecting, got %v", name, err)
 		}
 	}
-	if topics, err := st.ListTopics(context.Background()); err != nil || len(topics) != 1 {
-		t.Fatalf("expected no leaked subtopic after rejected spawn, got %d topics err=%v", len(topics), err)
+	if dmResult.Delivered != "deferred" || dmResult.Note == "" {
+		t.Fatalf("expected deferred DM receipt with note, got %+v", dmResult)
+	}
+	if len(spawnResult.WokeTargets) != 0 || len(spawnResult.DeferredTargets) != 1 || spawnResult.DeferredTargets[0] != "feng" {
+		t.Fatalf("expected spawn to defer exhausted target, got %+v", spawnResult)
+	}
+	if topics, err := st.ListTopics(context.Background()); err != nil || len(topics) != 2 {
+		t.Fatalf("expected spawned subtopic to exist with deferred target, got %d topics err=%v", len(topics), err)
+	}
+	kinds := map[DeferredOutboxKind]bool{}
+	for _, entry := range eng.ListDeferredOutbox(context.Background()) {
+		if entry.TargetAgentID == "feng" {
+			kinds[entry.Kind] = true
+		}
+	}
+	for _, want := range []DeferredOutboxKind{DeferredKindDM, DeferredKindHandoff, DeferredKindSpawn} {
+		if !kinds[want] {
+			t.Fatalf("expected deferred outbox entry kind=%s for feng, got %+v", want, kinds)
+		}
 	}
 }
 
@@ -161,15 +181,25 @@ func TestQuotaExhaustedObserverAndHandoffThenSkip(t *testing.T) {
 	if wokenAfterHandoff != 1 {
 		t.Fatalf("expected --then return to skip exhausted feng, but feng was woken %d times", wokenAfterHandoff)
 	}
-	foundSkipNotice := false
+	foundDeferredNotice := false
 	for _, m := range mustMessages(t, st, tp.ID) {
-		if m.SenderType == store.SenderSystem && strings.Contains(m.Content, "已跳过自动回传") {
-			foundSkipNotice = true
+		if m.SenderType == store.SenderSystem && strings.Contains(m.Content, "顺延") && strings.Contains(m.Content, "自动送达") {
+			foundDeferredNotice = true
 			break
 		}
 	}
-	if !foundSkipNotice {
-		t.Fatalf("expected system notice explaining skipped --then return for exhausted feng")
+	if !foundDeferredNotice {
+		t.Fatalf("expected system notice explaining deferred --then return for exhausted feng")
+	}
+	deferredFound := false
+	for _, entry := range eng.ListDeferredOutbox(context.Background()) {
+		if entry.Kind == DeferredKindHandoff && entry.TargetAgentID == "feng" {
+			deferredFound = true
+			break
+		}
+	}
+	if !deferredFound {
+		t.Fatalf("expected deferred handoff return entry for feng")
 	}
 
 	mustPostWait(t, eng, tp.ID, "@feng 再试一次")

@@ -298,6 +298,8 @@ func (s *Server) registerDeliverableAndLibraryRoutes() {
 	// Recurring Schedules
 	s.mux.HandleFunc("GET /api/v1/schedules", s.handleListSchedules)
 	s.mux.HandleFunc("POST /api/v1/schedules", s.handleCreateSchedule)
+	s.mux.HandleFunc("GET /api/v1/schedules/quota-catchup", s.handleGetScheduleQuotaCatchUp)
+	s.mux.HandleFunc("PUT /api/v1/schedules/quota-catchup", s.handleSetScheduleQuotaCatchUp)
 	s.mux.HandleFunc("POST /api/v1/schedules/import-paseo", s.handleImportPaseoSchedules)
 	s.mux.HandleFunc("POST /api/v1/schedules/preview", s.handlePreviewSchedule)
 	s.mux.HandleFunc("POST /api/v1/schedules/test-check", s.handleTestScheduleCheck)

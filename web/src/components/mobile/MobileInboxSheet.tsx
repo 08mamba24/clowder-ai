@@ -116,10 +116,13 @@ function MobileInboxPendingList({
       {entries.map((entry) => {
         const apr = entry.approval;
         const pending = apr?.status === "pending";
-        const jumpToEntry = () => onSelectTopic(entry.topicId, entry.hostId, entry.focusMessageId);
+        const jumpToEntry = () => {
+          if (!entry.topicId) return;
+          onSelectTopic(entry.topicId, entry.hostId, entry.focusMessageId);
+        };
         return (
           <div key={`${entry.hostId}:${entry.key}`} className="m-inbox-card">
-            <button type="button" className="m-inbox-card-top" onClick={jumpToEntry}>
+            <button type="button" className="m-inbox-card-top" disabled={!entry.topicId} onClick={jumpToEntry}>
               <span className="m-inbox-host">
                 {entry.hostName} · {entry.topicTitle}
               </span>
@@ -142,7 +145,7 @@ function MobileInboxPendingList({
                 onResolve={(_, body) => onResolve(entry, body)}
               />
             ) : (
-              <button type="button" className="m-inbox-card-title" onClick={jumpToEntry}>
+              <button type="button" className="m-inbox-card-title" disabled={!entry.topicId} onClick={jumpToEntry}>
                 {entry.title}
               </button>
             )}

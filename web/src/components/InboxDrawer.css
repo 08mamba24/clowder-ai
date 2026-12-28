@@ -225,6 +225,11 @@
   color: var(--danger);
 }
 
+.inbox-kind-chip.is-quota {
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
 .inbox-kind-chip.is-approved {
   background: var(--green-tint);
   color: var(--green);
@@ -250,6 +255,11 @@
 .inbox-avatar-fallback.is-error {
   background: var(--danger-tint);
   color: var(--danger);
+}
+
+.inbox-avatar-fallback.is-quota {
+  background: var(--amber-tint);
+  color: var(--amber);
 }
 
 .inbox-empty {

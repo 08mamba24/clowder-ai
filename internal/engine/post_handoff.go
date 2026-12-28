@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/meow-club/clowder-ai-air/internal/applog"
 	"github.com/meow-club/clowder-ai-air/internal/i18n"
@@ -60,10 +61,6 @@ func (e *Engine) QueueHandoff(ctx context.Context, in QueueHandoffInput) (QueueH
 		)
 		return QueueHandoffResult{}, err
 	}
-	if exhausted := findExhaustedAgents(targets, agents); len(exhausted) > 0 {
-		return QueueHandoffResult{}, quotaExhaustedDelegationError(exhausted, loc)
-	}
-
 	actionKind := "handoff"
 	if in.Parallel || len(targets) > 1 {
 		actionKind = "parallel"
@@ -172,12 +169,26 @@ func (e *Engine) QueueHandoff(ctx context.Context, in QueueHandoffInput) (QueueH
 		)
 	}
 
-	return QueueHandoffResult{
+	result := QueueHandoffResult{
 		FromAgentID:    fromID,
 		Action:         merged,
 		AddedTargets:   addedTargets,
 		UpdatedTargets: updatedTargets,
-	}, nil
+	}
+	if exhausted := findExhaustedAgents(merged.Targets, agents); len(exhausted) > 0 {
+		receipt := e.quotaDeferralForAgents(loc, exhausted, time.Now().UTC())
+		result.DeferredTargets = receipt.Targets
+		result.DeferredResetAt = receipt.ResetAt
+		result.DeferredNote = receipt.Note
+		applog.Info("engine", "handoff.defer",
+			"topic", applog.ShortID(tp.ID),
+			"from", fromID,
+			"deferred", strings.Join(receipt.Targets, ","),
+			"resetAt", receipt.Schedule,
+			"note", receipt.Note,
+		)
+	}
+	return result, nil
 }
 
 func formatThenLabel(id string) string {

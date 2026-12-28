@@ -541,6 +541,12 @@ func launchStartInstance(inst *Instance, taken *handoff.Taken, allTakenSlots []h
 	if len(endlessTopicIDs) > 0 {
 		log.Printf("resumed %d endless topic(s) from previous run", len(endlessTopicIDs))
 	}
+	if parked := inst.eng.RecoverQuotaParkedTurns(context.Background()); parked > 0 {
+		log.Printf("recovered %d quota-parked turn(s) for auto-resume", parked)
+	}
+	if deferred := inst.eng.RecoverDeferredOutbox(context.Background()); deferred > 0 {
+		log.Printf("recovered %d deferred quota outbox entr(ies)", deferred)
+	}
 	if plannedManifest != nil && len(plannedManifest.Turns) > 0 {
 		log.Printf("planned restart handover detected (%s): scheduling %d interrupted turn(s) for auto-resume",
 			plannedManifest.Reason, len(plannedManifest.Turns))
