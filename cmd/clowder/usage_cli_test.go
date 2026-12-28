@@ -95,7 +95,8 @@ func TestUsageCLIQuotasAndSummary(t *testing.T) {
 		"周窗口：剩余 63.5%（已用 36.5%）",
 		"● Antigravity (agy)",
 		"Gemini Models / 5h：剩余 85%（已用 15%）",
-		"● DeepSeek · 余额 ¥128.40",
+		"● CLI 积分与余额",
+		"  - DeepSeek 余额：余额 ¥128.40",
 		"正在后台刷新",
 	} {
 		if !strings.Contains(got, want) {
@@ -136,5 +137,70 @@ func TestUsageCLIQuotasAndSummary(t *testing.T) {
 		if !strings.Contains(sumGot, want) {
 			t.Errorf("summary output missing %q:\n%s", want, sumGot)
 		}
+	}
+}
+
+func TestUsageCLIQuotasMergesCreditsAndBalancesIntoOneCard(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	resetAt := now.Add(2*time.Hour + 30*time.Minute)
+	resp := usage.QuotasResponse{
+		Cards: []usage.QuotaCard{
+			{Provider: "codex", Name: "Codex", Plan: "pro", Windows: []usage.QuotaWindow{{Name: "7 天", UsedPercent: 25}}},
+			{Provider: "um-volcengine", Name: "Volcengine Savings Plan", Balance: "¥144.08", Windows: []usage.QuotaWindow{
+				{Name: "明细", Display: "¥144.08/¥200 · today -¥5.91 · exp 22d"},
+			}},
+			{Provider: "um-qoder-intl", Name: "Qoder International", Windows: []usage.QuotaWindow{
+				{Name: "积分", UsedPercent: 1.4},
+				{Name: "明细", Display: "493/500 left · personal_professional_trial · exp 7d"},
+			}},
+			{Provider: "um-qoder", Name: "Qoder", Windows: []usage.QuotaWindow{
+				{Name: "积分", UsedPercent: 100},
+				{Name: "明细", Display: "0/500 left · personal_standard · quota exceeded"},
+			}},
+			{Provider: "zai", Name: "GLM Coding Plan", Windows: []usage.QuotaWindow{{Name: "5 小时", UsedPercent: 35}}},
+			{Provider: "um-qianwen", Name: "Qianwen Token Plan", Windows: []usage.QuotaWindow{
+				{Name: "月度", UsedPercent: 95.71449173333335, ResetsAt: &resetAt},
+			}},
+			{Provider: "um-codebuddy", Name: "CodeBuddy", Windows: []usage.QuotaWindow{
+				{Name: "积分", UsedPercent: 15.780769223846153},
+				{Name: "明细", Display: "1094.85/1300 left · free"},
+			}},
+			{Provider: "um-trae", Name: "TRAE", Plan: "Free", Windows: []usage.QuotaWindow{
+				{Name: "积分", UsedPercent: 19.459090909090907},
+				{Name: "明细", Display: "gift 1771.9/2200 · paid 0/0 · Free"},
+			}},
+			{Provider: "deepseek", Name: "DeepSeek", Plan: "API", Balance: "¥763.14", Windows: []usage.QuotaWindow{
+				{Name: "账户余额", Display: "¥763.14"},
+			}},
+			{Provider: "um-custom", Name: "Custom Pool", Balance: "$12.00"},
+		},
+	}
+
+	var out bytes.Buffer
+	formatUsageQuotas(&out, resp, now)
+	got := out.String()
+
+	mergedBlock := "● CLI 积分与余额\n" +
+		"  - Qoder CN：剩余 0%（已用 100%） · 0/500 left · personal_standard · quota exceeded\n" +
+		"  - Qoder 国际版：剩余 98.6%（已用 1.4%） · 493/500 left · personal_professional_trial · exp 7d\n" +
+		"  - 千问 QTP：剩余 4.3%（已用 95.7%） · " + formatResetCountdown(resetAt, now) + "\n" +
+		"  - CodeBuddy：剩余 84.2%（已用 15.8%） · 1094.85/1300 left · free\n" +
+		"  - TRAE：剩余 80.5%（已用 19.5%） · gift 1771.9/2200 · paid 0/0 · Free\n" +
+		"  - DeepSeek 余额：余额 ¥763.14\n" +
+		"  - 火山引擎节省计划：余额 ¥144.08 · ¥144.08/¥200 · today -¥5.91 · exp 22d\n" +
+		"  - Custom Pool：余额 $12.00\n"
+	if !strings.HasPrefix(got, mergedBlock) {
+		t.Fatalf("merged card block mismatch:\n%s", got)
+	}
+	// Standalone cards keep their original relative order after the merged card.
+	codexIdx := strings.Index(got, "● Codex [pro]")
+	zaiIdx := strings.Index(got, "● GLM Coding Plan (zai)")
+	if codexIdx < len(mergedBlock) || zaiIdx < codexIdx {
+		t.Fatalf("standalone cards missing or out of order:\n%s", got)
+	}
+	// Underlying cards stay separate in JSON mode (render-layer grouping only).
+	if strings.Contains(got, "● Qoder") || strings.Contains(got, "● DeepSeek") {
+		t.Fatalf("merged providers must not print standalone headers:\n%s", got)
 	}
 }

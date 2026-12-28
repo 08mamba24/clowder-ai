@@ -9,7 +9,9 @@ import type {
 import { useI18n } from "../../lib/i18n";
 import { OverviewBarChart } from "./OverviewBarChart";
 import { OverviewBreakdown } from "./OverviewBreakdown";
+import { MergedQuotaCard } from "./MergedQuotaCard";
 import { QuotaCardView, QuotaProviderIcon } from "./QuotaCardView";
+import { partitionQuotaCards } from "./quotaGroup";
 import { fmtDuration, fmtExact, fmtNum, type SortKey, type UsagePageProps } from "./usageFormat";
 
 export interface OverviewTabProps {
@@ -51,6 +53,12 @@ function OverviewQuotasSection({
 >) {
   const { L } = useI18n();
   const cards = quotas?.cards ?? [];
+  const { merged, rest } = useMemo(() => partitionQuotaCards(cards), [cards]);
+  const mergedRefreshing =
+    refreshingAllQuotas ||
+    merged.some(({ card }) =>
+      Boolean(refreshingProviders[card.accountId || card.provider]) || Boolean(refreshingProviders[card.provider]),
+    );
   const providerCardCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const c of cards) counts.set(c.provider, (counts.get(c.provider) ?? 0) + 1);
@@ -113,20 +121,33 @@ function OverviewQuotasSection({
             {L("正在读取本机各 CLI 订阅额度…", "Loading local CLI subscription quotas…")}
           </div>
         ) : (
-          cards.map((card) => {
-            const refreshKey = card.accountId || card.provider;
-            return (
-              <QuotaCardView
-                key={card.accountId || `${card.provider}-${card.account ?? ""}`}
-                card={card} onOpenAccountSettings={onOpenAccountSettings} nowMs={nowMs}
-                showRemaining={quotaShowRemaining} maskAccountName={maskAccounts}
-                showActiveBadge={(providerCardCounts.get(card.provider) ?? 0) > 1 && card.active === true}
-                bgRefreshing={Boolean(quotas?.refreshing)}
-                refreshing={refreshingAllQuotas || Boolean(refreshingProviders[refreshKey]) || Boolean(refreshingProviders[card.provider])}
-                onRefresh={() => onRefreshQuota(card.provider, card.accountId)}
+          <>
+            {merged.length > 0 && (
+              <MergedQuotaCard
+                rows={merged}
+                onOpenAccountSettings={onOpenAccountSettings}
+                nowMs={nowMs}
+                showRemaining={quotaShowRemaining}
+                maskAccountName={maskAccounts}
+                refreshing={mergedRefreshing}
+                onRefreshAll={() => onRefreshQuota("", undefined)}
               />
-            );
-          })
+            )}
+            {rest.map((card) => {
+              const refreshKey = card.accountId || card.provider;
+              return (
+                <QuotaCardView
+                  key={card.accountId || `${card.provider}-${card.account ?? ""}`}
+                  card={card} onOpenAccountSettings={onOpenAccountSettings} nowMs={nowMs}
+                  showRemaining={quotaShowRemaining} maskAccountName={maskAccounts}
+                  showActiveBadge={(providerCardCounts.get(card.provider) ?? 0) > 1 && card.active === true}
+                  bgRefreshing={Boolean(quotas?.refreshing)}
+                  refreshing={refreshingAllQuotas || Boolean(refreshingProviders[refreshKey]) || Boolean(refreshingProviders[card.provider])}
+                  onRefresh={() => onRefreshQuota(card.provider, card.accountId)}
+                />
+              );
+            })}
+          </>
         )}
       </div>
     </section>

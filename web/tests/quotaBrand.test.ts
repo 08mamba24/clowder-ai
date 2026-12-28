@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { quotaBrandId } from "../src/components/usage/quotaBrand.ts";
 
-// F003 测试矩阵 #14：镜像卡品牌映射——6 个接管 id 命中，其余一律 null。
-test("quotaBrandId maps the six takeover ids to brand ids", () => {
+// F003 测试矩阵 #14：镜像卡品牌映射——7 个接管 id 命中，其余一律 null。
+test("quotaBrandId maps the seven takeover ids to brand ids", () => {
   assert.equal(quotaBrandId("zai"), "glm");
   assert.equal(quotaBrandId("um-qianwen"), "qianwen");
   assert.equal(quotaBrandId("um-qoder"), "qoder");
+  assert.equal(quotaBrandId("um-qoder-intl"), "qoder");
   assert.equal(quotaBrandId("um-codebuddy"), "codebuddy");
   assert.equal(quotaBrandId("um-trae"), "trae");
   assert.equal(quotaBrandId("um-volcengine"), "volcengine");

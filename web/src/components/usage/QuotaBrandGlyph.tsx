@@ -27,6 +27,7 @@ const QUOTA_BRAND_SPECS: Record<string, QuotaBrandEntry> = {
   zai: { src: zaiIcon },
   "um-qianwen": { src: qianwenIcon, mono: true },
   "um-qoder": { src: qoderIcon },
+  "um-qoder-intl": { src: qoderIcon },
   "um-codebuddy": { src: codebuddyIcon },
   "um-trae": { src: traeIcon, mono: true },
   "um-volcengine": { src: volcengineIcon },

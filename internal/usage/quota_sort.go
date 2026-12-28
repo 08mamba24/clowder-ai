@@ -28,7 +28,7 @@ func quotaCardSortTier(c QuotaCard) int {
 	prov := strings.ToLower(strings.TrimSpace(c.Provider))
 	plan := strings.ToLower(strings.TrimSpace(c.Plan))
 	switch prov {
-	case "um-qoder", "um-codebuddy", "um-trae":
+	case "um-qoder", "um-qoder-intl", "um-codebuddy", "um-trae":
 		return 1
 	case "grok":
 		if plan == "" || plan == "free" {

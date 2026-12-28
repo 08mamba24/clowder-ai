@@ -30,6 +30,91 @@
   border-color: var(--hairline-strong);
 }
 
+.usage-quota-merged {
+  grid-column: 1 / -1;
+}
+
+.usage-quota-merged-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.usage-quota-merged-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 0;
+}
+
+.usage-quota-merged-row:first-child {
+  padding-top: 2px;
+}
+
+.usage-quota-merged-row:last-child {
+  padding-bottom: 2px;
+}
+
+.usage-quota-merged-row + .usage-quota-merged-row {
+  border-top: 1px solid var(--hairline);
+}
+
+.usage-quota-merged-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.usage-quota-merged-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.usage-quota-merged-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.usage-quota-merged-name {
+  font-size: 0.89286rem;
+  font-weight: 600;
+  color: var(--ink-strong);
+}
+
+.usage-quota-merged-nums {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-quota-merged-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.usage-quota-merged-detail {
+  font-size: 0.78571rem;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.usage-quota-merged-detail.is-err {
+  color: var(--danger);
+}
+
 .usage-quota-top {
   display: flex;
   align-items: flex-start;
@@ -250,11 +335,13 @@
 
 .usage-quota-section :is(.usage-sec-head, .usage-sec-title, .usage-sec-actions),
 .usage-quota-top, .usage-quota-right, .usage-quota-win-head,
+.usage-quota-merged-head, .usage-quota-merged-title, .usage-quota-merged-nums,
 .usage-quota-win-nums, .usage-quota-foot, .quota-error-actions {
   flex-wrap: wrap;
   row-gap: 4px;
 }
-.usage-quota-card, .usage-quota-right, .usage-quota-win-nums {
+.usage-quota-card, .usage-quota-right, .usage-quota-win-nums,
+.usage-quota-merged-row, .usage-quota-merged-nums, .usage-quota-merged-detail {
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;

@@ -118,10 +118,48 @@ func formatUsageQuotas(out io.Writer, resp usage.QuotasResponse, now time.Time) 
 	for _, c := range resp.Cards {
 		provCount[strings.ToLower(strings.TrimSpace(c.Provider))]++
 	}
-	for i, card := range resp.Cards {
-		if i > 0 {
+	mergedByProvider := map[string][]usage.QuotaCard{}
+	var standalone []usage.QuotaCard
+	for _, c := range resp.Cards {
+		prov := strings.ToLower(strings.TrimSpace(c.Provider))
+		if _, ok := usage.QuotaMergeLabel(prov); ok {
+			mergedByProvider[prov] = append(mergedByProvider[prov], c)
+			continue
+		}
+		standalone = append(standalone, c)
+	}
+	var merged []usage.QuotaCard
+	for _, e := range usage.QuotaMergeEntries {
+		merged = append(merged, mergedByProvider[e.Provider]...)
+	}
+
+	printedAny := false
+	if len(merged) > 0 {
+		fmt.Fprintln(out, "● CLI 积分与余额")
+		for _, card := range merged {
+			label, _ := usage.QuotaMergeLabel(card.Provider)
+			if label == "" {
+				label = strings.TrimSpace(card.Name)
+			}
+			if label == "" {
+				label = card.Provider
+			}
+			if card.Account != "" {
+				label += " · " + card.Account
+			}
+			if card.Alias != "" && card.Alias != card.Account {
+				label += " (" + card.Alias + ")"
+			}
+			fmt.Fprintf(out, "  - %s：%s\n", label, formatMergedQuotaRow(card, now))
+		}
+		printedAny = true
+	}
+
+	for _, card := range standalone {
+		if printedAny {
 			fmt.Fprintln(out)
 		}
+		printedAny = true
 		header := card.Name
 		if header == "" {
 			header = card.Provider
@@ -189,6 +227,45 @@ func formatUsageQuotas(out io.Writer, resp usage.QuotasResponse, now time.Time) 
 	if resp.Refreshing {
 		fmt.Fprintln(out, "\n（部分额度正在后台刷新，如需实时最新值可加 --refresh）")
 	}
+}
+
+// formatMergedQuotaRow renders one row of the merged CLI credits/balance card
+// as a single line: balance, meter percentages/reset, detail text, then errors.
+func formatMergedQuotaRow(card usage.QuotaCard, now time.Time) string {
+	balance := strings.TrimSpace(card.Balance)
+	var parts []string
+	if balance != "" {
+		parts = append(parts, "余额 "+balance)
+	}
+	for _, w := range card.Windows {
+		display := strings.TrimSpace(w.Display)
+		if display != "" && w.UsedPercent == 0 && w.ResetsAt == nil {
+			if display == balance {
+				continue
+			}
+			parts = append(parts, display)
+			continue
+		}
+		used := clampPercent(w.UsedPercent)
+		remain := clampPercent(100 - used)
+		parts = append(parts, fmt.Sprintf("剩余 %s（已用 %s）", formatPct(remain), formatPct(used)))
+		if display != "" {
+			parts = append(parts, display)
+		}
+		if w.ResetsAt != nil && !w.ResetsAt.IsZero() {
+			parts = append(parts, formatResetCountdown(*w.ResetsAt, now))
+		}
+	}
+	if card.Error != "" {
+		if len(parts) == 0 {
+			return "读取失败（" + card.Error + "）"
+		}
+		parts = append(parts, "提示："+card.Error)
+	}
+	if len(parts) == 0 {
+		return "（暂无窗口数据）"
+	}
+	return strings.Join(parts, " · ")
 }
 
 func runUsageSummaryCLI(args []string, defaultDB string, out io.Writer) error {

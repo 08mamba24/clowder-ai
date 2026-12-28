@@ -18,6 +18,7 @@ func TestSortQuotaCardsPlacesFreeAndUnloggedLast(t *testing.T) {
 		{Provider: "zai", Name: "GLM Coding Plan", Windows: []QuotaWindow{{Name: "5 小时", UsedPercent: 35}}},
 		{Provider: "um-qianwen", Name: "Qianwen Token Plan", Windows: []QuotaWindow{{Name: "月度", UsedPercent: 51}}},
 		{Provider: "um-qoder", Name: "Qoder", Windows: []QuotaWindow{{Name: "积分", UsedPercent: 42.2}}},
+		{Provider: "um-qoder-intl", Name: "Qoder International", Windows: []QuotaWindow{{Name: "积分", UsedPercent: 1.4}}},
 		{Provider: "um-codebuddy", Name: "CodeBuddy", Windows: []QuotaWindow{{Name: "积分", UsedPercent: 0}}},
 		{Provider: "um-trae", Name: "TRAE", Plan: "Free", Windows: []QuotaWindow{{Name: "积分", UsedPercent: 19.9}}},
 		{Provider: "um-volcengine", Name: "Volcengine Savings Plan", Balance: "¥190.18"},
@@ -27,7 +28,7 @@ func TestSortQuotaCardsPlacesFreeAndUnloggedLast(t *testing.T) {
 
 	want := []string{
 		"codex", "agy", "deepseek", "mcode", "zai", "um-qianwen", "um-volcengine",
-		"um-qoder", "um-codebuddy", "um-trae",
+		"um-qoder", "um-qoder-intl", "um-codebuddy", "um-trae",
 		"grok", "gemini",
 	}
 	if len(in) != len(want) {
