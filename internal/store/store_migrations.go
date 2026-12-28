@@ -93,6 +93,8 @@ var columnMigrationStatements = []string{
 	`ALTER TABLE cat_group_members ADD COLUMN avatar TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE work_versions ADD COLUMN image_items_json TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE topics ADD COLUMN title_history TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE queue_entries ADD COLUMN handoff_guest INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE queue_entries ADD COLUMN handoff_effort TEXT NOT NULL DEFAULT ''`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

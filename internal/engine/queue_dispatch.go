@@ -124,6 +124,12 @@ func (e *Engine) ensureQueueMessageMaterialized(ctx context.Context, entry store
 
 func (e *Engine) enqueuePriorityQueueTarget(topicID, agentID string, entry store.QueueEntry, msg store.Message) error {
 	effortOv, returnTo := handoffMetaFromTrigger(entry.SourceType, msg, agentID)
+	if strings.TrimSpace(entry.HandoffEffort) != "" {
+		effortOv = strings.TrimSpace(entry.HandoffEffort)
+	}
+	if strings.TrimSpace(entry.ThenNotify) != "" && !strings.EqualFold(strings.TrimSpace(entry.ThenNotify), "human") && strings.TrimSpace(entry.ThenNotify) != agentID {
+		returnTo = strings.TrimSpace(entry.ThenNotify)
+	}
 	return e.enqueue(queuedTask{
 		topicID:         topicID,
 		agentID:         agentID,
@@ -135,6 +141,7 @@ func (e *Engine) enqueuePriorityQueueTarget(topicID, agentID string, entry store
 		routingNote:     entry.RoutingNote,
 		hopDepth:        entry.HopDepth,
 		prioritize:      true,
+		guest:           entry.HandoffGuest,
 	})
 }
 

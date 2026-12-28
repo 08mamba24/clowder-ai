@@ -175,9 +175,11 @@ type QueueEntry struct {
 	Mode            string          `json:"mode,omitempty"`
 	Critique        bool            `json:"critique,omitempty"`
 	HandoffGoal     string          `json:"handoffGoal,omitempty"`
+	HandoffEffort   string          `json:"handoffEffort,omitempty"`
 	RoutingNote     string          `json:"routingNote,omitempty"`
 	HopDepth        int             `json:"hopDepth,omitempty"`
 	ThenNotify      string          `json:"thenNotify,omitempty"`
+	HandoffGuest    bool            `json:"handoffGuest,omitempty"`
 	Priority        int             `json:"priority"` // 0 = normal, 1 = urgent
 	ManualPosition  *int            `json:"manualPosition,omitempty"`
 	CreatedAt       time.Time       `json:"createdAt"`

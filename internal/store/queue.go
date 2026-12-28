@@ -29,13 +29,13 @@ func scanQueueEntry(scan func(dest ...any) error) (QueueEntry, error) {
 	var e QueueEntry
 	var sourceType string
 	var attsJSON, targetsJSON, createdStr string
-	var critiqueInt int
+	var critiqueInt, handoffGuestInt int
 	var manualPos sql.NullInt64
 
 	if err := scan(
 		&e.ID, &e.TopicID, &sourceType, &e.SourceMessageID, &e.SenderName,
 		&e.Content, &attsJSON, &targetsJSON, &e.Mode, &critiqueInt,
-		&e.HandoffGoal, &e.RoutingNote, &e.HopDepth, &e.ThenNotify,
+		&e.HandoffGoal, &e.HandoffEffort, &e.RoutingNote, &e.HopDepth, &e.ThenNotify, &handoffGuestInt,
 		&e.Priority, &manualPos, &createdStr,
 	); err != nil {
 		return QueueEntry{}, err
@@ -45,6 +45,7 @@ func scanQueueEntry(scan func(dest ...any) error) (QueueEntry, error) {
 		e.SourceType = QueueSourceUser
 	}
 	e.Critique = critiqueInt != 0
+	e.HandoffGuest = handoffGuestInt != 0
 	if manualPos.Valid {
 		v := int(manualPos.Int64)
 		e.ManualPosition = &v
@@ -122,12 +123,12 @@ func (s *Store) EnqueueTopicEntry(ctx context.Context, entry QueueEntry) (QueueE
 		INSERT INTO queue_entries (
 			id, topic_id, source_type, source_message_id, sender_name,
 			content, attachments_json, pending_targets_json, mode, critique,
-			handoff_goal, routing_note, hop_depth, then_notify, priority,
+			handoff_goal, handoff_effort, routing_note, hop_depth, then_notify, handoff_guest, priority,
 			manual_position, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		entry.ID, entry.TopicID, string(entry.SourceType), entry.SourceMessageID, entry.SenderName,
 		entry.Content, string(attsJSON), string(targetsJSON), entry.Mode, boolToInt(entry.Critique),
-		entry.HandoffGoal, entry.RoutingNote, entry.HopDepth, entry.ThenNotify, entry.Priority,
+		entry.HandoffGoal, entry.HandoffEffort, entry.RoutingNote, entry.HopDepth, entry.ThenNotify, boolToInt(entry.HandoffGuest), entry.Priority,
 		manualPos, formatSortableTimestamp(entry.CreatedAt),
 	)
 	if err != nil {
@@ -196,7 +197,7 @@ func (s *Store) GetTopicQueueState(ctx context.Context, topicID string) (TopicQu
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, topic_id, source_type, source_message_id, sender_name,
 		       content, attachments_json, pending_targets_json, mode, critique,
-		       handoff_goal, routing_note, hop_depth, then_notify, priority,
+		       handoff_goal, handoff_effort, routing_note, hop_depth, then_notify, handoff_guest, priority,
 		       manual_position, created_at
 		FROM queue_entries
 		WHERE topic_id = ? `+queueOrderByClause, topicID)
@@ -223,7 +224,7 @@ func (s *Store) GetQueueEntry(ctx context.Context, topicID, entryID string) (Que
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, topic_id, source_type, source_message_id, sender_name,
 		       content, attachments_json, pending_targets_json, mode, critique,
-		       handoff_goal, routing_note, hop_depth, then_notify, priority,
+		       handoff_goal, handoff_effort, routing_note, hop_depth, then_notify, handoff_guest, priority,
 		       manual_position, created_at
 		FROM queue_entries
 		WHERE topic_id = ? AND id = ?`, topicID, entryID)
@@ -304,7 +305,7 @@ func (s *Store) DeleteQueueEntry(ctx context.Context, topicID, entryID string) (
 	row := tx.QueryRowContext(ctx, `
 		SELECT id, topic_id, source_type, source_message_id, sender_name,
 		       content, attachments_json, pending_targets_json, mode, critique,
-		       handoff_goal, routing_note, hop_depth, then_notify, priority,
+		       handoff_goal, handoff_effort, routing_note, hop_depth, then_notify, handoff_guest, priority,
 		       manual_position, created_at
 		FROM queue_entries
 		WHERE topic_id = ? AND id = ?`, topicID, entryID)
@@ -395,7 +396,7 @@ func (s *Store) ClaimQueueEntryTargets(
 	row := tx.QueryRowContext(ctx, `
 		SELECT id, topic_id, source_type, source_message_id, sender_name,
 		       content, attachments_json, pending_targets_json, mode, critique,
-		       handoff_goal, routing_note, hop_depth, then_notify, priority,
+		       handoff_goal, handoff_effort, routing_note, hop_depth, then_notify, handoff_guest, priority,
 		       manual_position, created_at
 		FROM queue_entries
 		WHERE topic_id = ? AND id = ?`, topicID, entryID)

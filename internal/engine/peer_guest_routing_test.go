@@ -106,6 +106,19 @@ func TestMainTopicAnchorPrecedesLatestLeadFallback(t *testing.T) {
 	}
 }
 
+func TestPeerSendWithoutResolverKeepsLegacyTopic(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	eng, st := setupTestEngine(t, nil)
+	topic := mustTopicTitle(t, st, "无 resolver 兼容")
+	topic.LeadAgentID = "claude"
+	topic, _ = st.UpdateTopic(ctx, topic)
+	got, changed, err := eng.routePeerTarget(ctx, topic, "codex")
+	if err != nil || changed || got.ID != topic.ID {
+		t.Fatalf("without resolver route changed: got=%+v changed=%v err=%v", got, changed, err)
+	}
+}
+
 func TestHandoffFallbackIsMarkedGuest(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -136,6 +149,39 @@ func TestHandoffFallbackIsMarkedGuest(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for handoff fallback turn")
 	}
+	home := mustTopicTitle(t, st, "handoff 无 lead 主话题")
+	home.LeadAgentID = "gemini"
+	home, _ = st.UpdateTopic(ctx, home)
+	open := mustTopicTitle(t, st, "handoff 无 lead 来源")
+	routed, guest, err := eng.resolveHandoffTargetTopic(ctx, open.ID, "gemini")
+	if err != nil || routed != home.ID || guest {
+		t.Fatalf("unlead handoff did not route home: routed=%q guest=%v err=%v", routed, guest, err)
+	}
+}
+
+func TestHandoffAppendQueueDoesNotInferGuestFromAction(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	eng, st := setupTestEngine(t, nil)
+	eng.SetMainTopicResolver(func(string) string { return "" })
+	topic := mustTopicTitle(t, st, "追加 handoff 恢复")
+	topic.LeadAgentID = "claude"
+	topic, _ = st.UpdateTopic(ctx, topic)
+	trigger := store.Message{TopicID: topic.ID, SenderType: store.SenderAgent, Action: &store.ActionIntent{Action: "handoff", Targets: []string{"codex"}}, Status: store.StatusComplete}
+	eng.mu.Lock()
+	eng.slots[slotKey{topicID: topic.ID, agentID: "codex"}] = &agentSlot{busy: true}
+	eng.mu.Unlock()
+	dispatch := &store.ActionDispatch{Target: "codex", Goal: "追加", Effort: "high"}
+	if err := eng.dispatchHandoffToTarget(topic.ID, "codex", trigger, "追加", "", ModeExecute, "", dispatch, 1); err != nil {
+		t.Fatalf("queue append handoff: %v", err)
+	}
+	qs, err := st.GetTopicQueueState(ctx, topic.ID)
+	if err != nil || len(qs.Items) != 1 || qs.Items[0].HandoffGuest || qs.Items[0].HandoffEffort != "high" {
+		t.Fatalf("append queue guest marker = %+v err=%v", qs.Items, err)
+	}
+	eng.mu.Lock()
+	delete(eng.slots, slotKey{topicID: topic.ID, agentID: "codex"})
+	eng.mu.Unlock()
 }
 
 func TestScheduleAndEventWakeNonLeadAsGuest(t *testing.T) {

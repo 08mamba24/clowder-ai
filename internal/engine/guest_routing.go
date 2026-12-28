@@ -14,10 +14,10 @@ import (
 var ErrGuestDispatch = errors.New("guest turn cannot dispatch work")
 
 func (e *Engine) markTaskGuestLocked(task *queuedTask, topic store.Topic, slot *agentSlot) {
-	if task == nil || !guestWakePath(*task) {
+	if task != nil && task.guest {
 		return
 	}
-	if !e.hasMainTopicResolver() && task.trigger.Action != nil {
+	if task == nil || !guestWakePath(*task) {
 		return
 	}
 	if !e.hasMainTopicResolver() && strings.TrimSpace(topic.LeadAgentID) == "" {
@@ -38,7 +38,7 @@ func (e *Engine) hasMainTopicResolver() bool {
 }
 
 func guestWakePath(task queuedTask) bool {
-	return task.replyChannel == store.ChannelDM || task.trigger.SenderType == store.SenderEvent || task.trigger.SenderType == store.SenderSchedule || task.trigger.Action != nil
+	return task.replyChannel == store.ChannelDM || task.trigger.SenderType == store.SenderEvent || task.trigger.SenderType == store.SenderSchedule
 }
 
 func (e *Engine) currentGuestTurn(topicID, agentID string) bool {
@@ -108,11 +108,11 @@ func (e *Engine) routePeerTarget(ctx context.Context, topic store.Topic, agentID
 	if topic.LeadAgentID == agentID || e.isAgentActive(topic.ID, agentID) {
 		return topic, false, nil
 	}
+	if !e.hasMainTopicResolver() {
+		return topic, false, nil
+	}
 	homeID, err := e.resolveMainTopic(ctx, agentID)
 	if err != nil {
-		if !e.hasMainTopicResolver() {
-			return topic, false, nil
-		}
 		return store.Topic{}, false, fmt.Errorf("无法解析 @%s 的主话题，拒绝在「%s」(%s) 内唤醒：%w", agentID, topic.Title, topic.ID, err)
 	}
 	home, err := e.store.GetTopic(ctx, homeID)

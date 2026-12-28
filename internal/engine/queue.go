@@ -514,6 +514,9 @@ func (e *Engine) launchQueueTargets(
 	var launched []string
 	for _, agentID := range ready {
 		effortOv, returnTo := handoffMetaFromTrigger(item.SourceType, triggerMsg, agentID)
+		if strings.TrimSpace(item.HandoffEffort) != "" {
+			effortOv = strings.TrimSpace(item.HandoffEffort)
+		}
 		if strings.TrimSpace(item.ThenNotify) != "" && !strings.EqualFold(strings.TrimSpace(item.ThenNotify), "human") && strings.TrimSpace(item.ThenNotify) != agentID {
 			returnTo = strings.TrimSpace(item.ThenNotify)
 		}
@@ -529,6 +532,7 @@ func (e *Engine) launchQueueTargets(
 			hopDepth:         item.HopDepth,
 			requireStopEpoch: true,
 			stopEpoch:        stopEpoch,
+			guest:            item.HandoffGuest,
 		}); err != nil {
 			continue
 		}

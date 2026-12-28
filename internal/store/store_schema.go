@@ -264,9 +264,11 @@ CREATE TABLE IF NOT EXISTS queue_entries (
 	mode TEXT NOT NULL DEFAULT 'execute',
 	critique INTEGER NOT NULL DEFAULT 0,
 	handoff_goal TEXT NOT NULL DEFAULT '',
+	handoff_effort TEXT NOT NULL DEFAULT '',
 	routing_note TEXT NOT NULL DEFAULT '',
 	hop_depth INTEGER NOT NULL DEFAULT 0,
 	then_notify TEXT NOT NULL DEFAULT '',
+	handoff_guest INTEGER NOT NULL DEFAULT 0,
 	priority INTEGER NOT NULL DEFAULT 0,
 	manual_position INTEGER,
 	created_at TEXT NOT NULL
