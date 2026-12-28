@@ -484,20 +484,27 @@ func isDrainTimeoutTopicNote(note string) bool {
 // clearStaleDrainTimeoutNote removes a drain-timeout attention note once a new turn
 // starts in the topic, so a later turn-done transition cannot resurface the old copy.
 func (e *Engine) clearStaleDrainTimeoutNote(ctx context.Context, tp store.Topic) store.Topic {
+	if tp.Archived {
+		return tp
+	}
 	staleStatus := isDrainTimeoutTopicNote(tp.StatusNote)
 	staleNeedsReply := isDrainTimeoutTopicNote(tp.NeedsReplyNote)
 	if !staleStatus && !staleNeedsReply {
 		return tp
 	}
-	nextStatus := tp.Status
-	if nextStatus == store.TopicNeedsReply || nextStatus == store.TopicError {
-		nextStatus = store.TopicWorking
-	}
 	statusNote := tp.StatusNote
 	if staleStatus {
 		statusNote = ""
 	}
-	cleared, err := e.store.UpdateTopicStatus(ctx, tp.ID, nextStatus, statusNote, "")
+	needsReplyNote := tp.NeedsReplyNote
+	if staleNeedsReply {
+		needsReplyNote = ""
+	}
+	nextStatus := tp.Status
+	if needsReplyNote == "" && (nextStatus == store.TopicNeedsReply || nextStatus == store.TopicError) {
+		nextStatus = store.TopicWorking
+	}
+	cleared, err := e.store.UpdateTopicStatus(ctx, tp.ID, nextStatus, statusNote, needsReplyNote)
 	if err != nil {
 		return tp
 	}
@@ -517,7 +524,7 @@ func (e *Engine) CancelForDrainTimeout(topicID, agentID string, timeout time.Dur
 
 	agentNames := map[string]string{}
 	if e.store != nil {
-		if agents, err := e.listResolvedAgents(ctx); err == nil {
+		if agents, err := e.store.ListResolvedAgents(ctx); err == nil {
 			for _, a := range agents {
 				name := strings.TrimSpace(a.DisplayName)
 				if name == "" {

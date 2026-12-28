@@ -509,6 +509,29 @@ func TestEngineCancelForDrainTimeoutSurfacesNeedsReplyAndPreservesState(t *testi
 		t.Fatalf("expected queued human message to remain preserved and paused, got items=%d paused=%v", len(qState.Items), qState.Paused)
 	}
 
+	// A quiet DM turn in the same topic must not clear the public drain-timeout reminder or
+	// let DM settlement silently drop the topic to idle.
+	dmDone := make(chan struct{})
+	mock.Handler = func(ctx context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		emit(runtime.Event{Kind: runtime.EventSessionInit, SessionID: "sess-dm-quiet"})
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "quiet dm done"})
+		close(dmDone)
+	}
+	if _, err := eng.SendPeerDM(context.Background(), PeerDMInput{
+		TopicID:     tp.ID,
+		FromAgentID: "cat2",
+		ToAgentID:   "cat1",
+		Content:     "background check",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitSignal(t, dmDone, "timed out waiting for quiet DM turn")
+	eng.Wait()
+	tpAfterQuietDM := mustGetTopic(t, st, tp.ID)
+	if tpAfterQuietDM.Status != store.TopicNeedsReply || !strings.Contains(tpAfterQuietDM.NeedsReplyNote, wantNote) {
+		t.Fatalf("quiet DM turn should preserve public drain-timeout reminder, got status=%q statusNote=%q needsReplyNote=%q", tpAfterQuietDM.Status, tpAfterQuietDM.StatusNote, tpAfterQuietDM.NeedsReplyNote)
+	}
+
 	// Resume turn over a non-user trigger (like an event/system continuation) must clear the
 	// stale drain-timeout note so a later turn-done transition cannot resurface the old copy.
 	resumed := make(chan struct{})
