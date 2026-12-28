@@ -1,6 +1,6 @@
 import type { CSSProperties } from "react";
 import codebuddyIcon from "../../assets/agent-icons/codebuddy-color.svg";
-import glmIcon from "../../assets/agent-icons/glm-color.png";
+import glmIcon from "../../assets/agent-icons/glm-color.svg";
 import qianwenIcon from "../../assets/agent-icons/qianwen.svg";
 import qoderIcon from "../../assets/agent-icons/qoder-color.svg";
 import traeIcon from "../../assets/agent-icons/trae.svg";
