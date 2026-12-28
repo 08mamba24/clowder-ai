@@ -53,6 +53,33 @@ test("buildInboxPendingEntries deduplicates approvals, propagates attention IDs,
   assert.equal(entries[4].timestamp, "2026-12-17T06:11:00Z");
 });
 
+test("ping card surfaces eli5 needsReplyNote as title and focuses the actionable message", () => {
+  const topic = makeTopic({
+    id: "t-loop",
+    status: "needs_reply",
+    needsReplyNote: "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5",
+    attentionMessageId: "msg-card-7",
+    attentionAgentId: "suzuli",
+    updatedAt: "2026-12-28T12:00:00Z",
+  });
+  const entries = buildInboxPendingEntries([], [topic]);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].kind, "ping");
+  assert.equal(entries[0].title, "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5");
+  assert.equal(entries[0].badgeLabel, "@ 我");
+  assert.equal(entries[0].focusMessageId, "msg-card-7");
+  assert.equal(entries[0].agentId, "suzuli");
+  assert.deepEqual(resolveTopicAttentionTargets(topic, [], []), ["msg-card-7"]);
+
+  const pending = [
+    makeApproval({ id: "apr-loop", topicId: "t-loop", kind: "decision", cardMessageId: "msg-card-8" }),
+  ];
+  assert.deepEqual(resolveTopicAttentionTargets(topic, pending, []), ["msg-card-8", "msg-card-7"]);
+  const withApproval = buildInboxPendingEntries(pending, [topic]);
+  assert.deepEqual(withApproval.map((e) => e.key), ["apr:apr-loop"]);
+  assert.equal(withApproval[0].focusMessageId, "msg-card-8");
+});
+
 test("buildInboxPendingEntries aggregates all quota pools into one summary card", () => {
   const topics = [makeTopic({ id: "t-1", status: "needs_reply", updatedAt: "2026-12-17T06:10:00Z" })];
   const qianwenPool = {

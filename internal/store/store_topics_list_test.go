@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -374,6 +375,222 @@ func TestListTopicsLargeListHydration(t *testing.T) {
 type failingScanner struct{ err error }
 
 func (f failingScanner) Scan(dest ...any) error { return f.err }
+
+// TestListTopicAttentionTargetsLongPingThenDecisionCard locks the incident
+// shape: an old long ping_reason must lose to a later pending decision card.
+func TestListTopicAttentionTargetsLongPingThenDecisionCard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "attention-decision-card.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	tp, err := st.CreateTopic(ctx, Topic{
+		Title:          "Loop V2 拍板",
+		Status:         TopicNeedsReply,
+		NeedsReplyNote: "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5",
+		StatusNote:     "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5",
+	}, nil)
+	if err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+	if _, err := st.CreateMessage(ctx, Message{
+		TopicID: tp.ID, Channel: ChannelPublic, SenderType: SenderAgent, AgentID: "suzuli",
+		Content: strings.Repeat("旧的长技术说明。", 30), PingReason: "看门人两张卡待拍板，请先看完整回复",
+		Status: StatusComplete,
+	}); err != nil {
+		t.Fatalf("create old ping: %v", err)
+	}
+	apr, err := st.CreateApproval(ctx, Approval{
+		TopicID: tp.ID, AgentID: "suzuli", AgentName: "素狸",
+		Kind: ApprovalKindDecision, ActionType: "decision", Title: "Loop V2 五项拍板",
+	})
+	if err != nil {
+		t.Fatalf("create approval: %v", err)
+	}
+	cardMsg, err := st.CreateMessage(ctx, Message{
+		TopicID: tp.ID, Channel: ChannelPublic, SenderType: SenderSystem, AgentID: "suzuli",
+		ApprovalID: apr.ID, Status: StatusComplete,
+	})
+	if err != nil {
+		t.Fatalf("create approval card: %v", err)
+	}
+
+	// Stale (approved) cards must not count as a signal.
+	tpStale, err := st.CreateTopic(ctx, Topic{Title: "旧拍板", Status: TopicNeedsReply}, nil)
+	if err != nil {
+		t.Fatalf("create stale topic: %v", err)
+	}
+	oldPing, err := st.CreateMessage(ctx, Message{
+		TopicID: tpStale.ID, Channel: ChannelPublic, SenderType: SenderAgent, AgentID: "suzuli",
+		Content: "still waiting", PingReason: "请确认旧事项", Status: StatusComplete,
+	})
+	if err != nil {
+		t.Fatalf("create stale old ping: %v", err)
+	}
+	staleApr, err := st.CreateApproval(ctx, Approval{
+		TopicID: tpStale.ID, Kind: ApprovalKindDecision, ActionType: "decision",
+		Title: "已处理的拍板",
+	})
+	if err != nil {
+		t.Fatalf("create stale approval: %v", err)
+	}
+	if _, err := st.db.ExecContext(ctx, `UPDATE approvals SET status = ? WHERE id = ?`, string(ApprovalApproved), staleApr.ID); err != nil {
+		t.Fatalf("mark approval approved: %v", err)
+	}
+	if _, err := st.CreateMessage(ctx, Message{
+		TopicID: tpStale.ID, Channel: ChannelPublic, SenderType: SenderSystem,
+		ApprovalID: staleApr.ID, Status: StatusComplete,
+	}); err != nil {
+		t.Fatalf("create stale card: %v", err)
+	}
+
+	listed, err := st.ListTopics(ctx)
+	if err != nil {
+		t.Fatalf("ListTopics: %v", err)
+	}
+	byID := make(map[string]Topic, len(listed))
+	for _, item := range listed {
+		byID[item.ID] = item
+	}
+	if got := byID[tp.ID]; got.AttentionMessageID != cardMsg.ID || got.AttentionAgentID != "suzuli" {
+		t.Fatalf("decision card target = (%q, %q), want (%q, suzuli)",
+			got.AttentionMessageID, got.AttentionAgentID, cardMsg.ID)
+	}
+	if got := byID[tpStale.ID]; got.AttentionMessageID != oldPing.ID {
+		t.Fatalf("stale approved card must be ignored, target = %q, want old ping %q", got.AttentionMessageID, oldPing.ID)
+	}
+	single, err := st.GetTopic(ctx, tp.ID)
+	if err != nil {
+		t.Fatalf("GetTopic: %v", err)
+	}
+	if single.AttentionMessageID != cardMsg.ID {
+		t.Fatalf("GetTopic target = %q, want %q", single.AttentionMessageID, cardMsg.ID)
+	}
+}
+
+// TestListTopicAttentionTargetsDMPingFallsBackToPublicAgentReply locks DM
+// privacy and jump targeting when the current ping note came from a DM ping:
+// the target falls back to the latest public agent reply, never the DM ID.
+func TestListTopicAttentionTargetsDMPingFallsBackToPublicAgentReply(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "attention-dm-ping.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	tp, err := st.CreateTopic(ctx, Topic{
+		Title:          "Loop V2 过审",
+		Status:         TopicNeedsReply,
+		NeedsReplyNote: "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5",
+	}, nil)
+	if err != nil {
+		t.Fatalf("create topic: %v", err)
+	}
+	if _, err := st.CreateMessage(ctx, Message{
+		TopicID: tp.ID, Channel: ChannelPublic, SenderType: SenderAgent, AgentID: "suzuli",
+		Content: "old long technical reply", PingReason: "看门人两张卡待拍板", Status: StatusComplete,
+	}); err != nil {
+		t.Fatalf("create old ping: %v", err)
+	}
+	agentReply, err := st.CreateMessage(ctx, Message{
+		TopicID: tp.ID, Channel: ChannelPublic, SenderType: SenderAgent, AgentID: "suzuli",
+		Content: "最新公屏可执行回复", Status: StatusComplete,
+	})
+	if err != nil {
+		t.Fatalf("create agent reply: %v", err)
+	}
+	if _, err := st.CreateMessage(ctx, Message{
+		TopicID: tp.ID, Channel: ChannelDM, SenderType: SenderAgent, AgentID: "suzuli", RecipientAgentID: "codex",
+		Content: "dm ping", PingReason: "Loop V2 过审，5 项拍板待你回字母 P1–P5（拍板卡在本话题）",
+		Status: StatusComplete,
+	}); err != nil {
+		t.Fatalf("create dm ping: %v", err)
+	}
+	if _, err := st.CreateMessage(ctx, Message{
+		TopicID: tp.ID, Channel: ChannelPublic, SenderType: SenderUser,
+		Content: "人呢？", Status: StatusComplete,
+	}); err != nil {
+		t.Fatalf("create user follow-up: %v", err)
+	}
+
+	// Unrelated newer DM ping must not hijack a topic whose note tracks a public ping.
+	tpMismatch, err := st.CreateTopic(ctx, Topic{
+		Title: "公开 ping", Status: TopicNeedsReply, NeedsReplyNote: "Codex @了你：请确认方案",
+	}, nil)
+	if err != nil {
+		t.Fatalf("create mismatch topic: %v", err)
+	}
+	pubPing, err := st.CreateMessage(ctx, Message{
+		TopicID: tpMismatch.ID, Channel: ChannelPublic, SenderType: SenderAgent, AgentID: "codex",
+		Content: "请确认方案", PingReason: "请确认方案", Status: StatusComplete,
+	})
+	if err != nil {
+		t.Fatalf("create public ping: %v", err)
+	}
+	if _, err := st.CreateMessage(ctx, Message{
+		TopicID: tpMismatch.ID, Channel: ChannelDM, SenderType: SenderAgent, AgentID: "claude",
+		Content: "dm", PingReason: "should-ignore-dm", Status: StatusComplete,
+	}); err != nil {
+		t.Fatalf("create mismatch dm ping: %v", err)
+	}
+	if _, err := st.CreateMessage(ctx, Message{
+		TopicID: tpMismatch.ID, Channel: ChannelPublic, SenderType: SenderAgent, AgentID: "claude",
+		Content: "later reply", Status: StatusComplete,
+	}); err != nil {
+		t.Fatalf("create later reply: %v", err)
+	}
+
+	listed, err := st.ListTopics(ctx)
+	if err != nil {
+		t.Fatalf("ListTopics: %v", err)
+	}
+	byID := make(map[string]Topic, len(listed))
+	for _, item := range listed {
+		byID[item.ID] = item
+	}
+	if got := byID[tp.ID]; got.AttentionMessageID != agentReply.ID || got.AttentionAgentID != "suzuli" {
+		t.Fatalf("dm-ping fallback target = (%q, %q), want latest public agent reply (%q, suzuli)",
+			got.AttentionMessageID, got.AttentionAgentID, agentReply.ID)
+	}
+	if got := byID[tpMismatch.ID]; got.AttentionMessageID != pubPing.ID {
+		t.Fatalf("mismatched dm ping target = %q, want public ping %q", got.AttentionMessageID, pubPing.ID)
+	}
+}
+
+func TestNoteTracksPingReason(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		note   string
+		reason string
+		want   bool
+	}{
+		{"parenthetical stripped summary", "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5",
+			"Loop V2 过审，5 项拍板待你回字母 P1–P5（拍板卡在本话题）", true},
+		{"legacy full reason in note", "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5（拍板卡在本话题）",
+			"Loop V2 过审，5 项拍板待你回字母 P1–P5（拍板卡在本话题）", true},
+		{"head truncated summary", "Codex @了你：没有任何标点的超长原因细节…",
+			"没有任何标点的超长原因细节很多很多很多", true},
+		{"english note", "Codex mentioned you: Pick 7 or 30 days?",
+			"Pick 7 or 30 days?", true},
+		{"mismatched reason", "Codex @了你：请确认方案", "should-ignore-dm", false},
+		{"approval note is not ping note", "待拍板：Loop V2 过审", "Loop V2 过审", false},
+		{"empty note", "", "请确认方案", false},
+		{"empty reason", "Codex @了你：请确认方案", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := noteTracksPingReason(tc.note, tc.reason); got != tc.want {
+				t.Fatalf("noteTracksPingReason(%q, %q) = %v, want %v", tc.note, tc.reason, got, tc.want)
+			}
+		})
+	}
+}
 
 // TestScanTopicErrorPropagation locks that both the value-returning scanTopic
 // and the pointer-returning scanTopicPtr surface scanner errors unchanged and

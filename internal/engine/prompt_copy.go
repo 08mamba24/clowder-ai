@@ -137,7 +137,7 @@ var zhSystemCopy = systemPromptCopy{
 	humanProposalHead:        "- **定时任务或带副作用提案**（批准后生效）：\n",
 	humanProposalCmd:         "  `%s schedule propose --name \"名称\" --cron \"0 9 * * *\" --prompt \"指令\" [--check \"脚本\"]` 或 `%s approve propose --action \"<类型>\" --title \"标题\" --payload '{...}'`\n",
 	humanPingHead:            "- **等人类回答开放问题或补信息必用 `ping`**（进收件箱）：\n",
-	humanPingCmd:             "  `%s ping \"一句话说明需人类回复什么\"`\n",
+	humanPingCmd:             "  `%s ping \"用 ≤30 字人话说明需人类拍板或确认什么\"`\n",
 	systemToolsPromptCopy:    zhSystemToolsCopy,
 }
 
@@ -207,7 +207,7 @@ var enSystemCopy = systemPromptCopy{
 	humanProposalHead:        "- **Schedules or side-effect proposals** (human-approved):\n",
 	humanProposalCmd:         "  `%s schedule propose --name \"Name\" --cron \"0 9 * * *\" --prompt \"Instruction\" [--check \"script\"]` or `%s approve propose --action \"<type>\" --title \"Title\" --payload '{...}'`\n",
 	humanPingHead:            "- **Use `ping` when waiting for an open reply or key info** (Inbox):\n",
-	humanPingCmd:             "  `%s ping \"One-line reason\"`\n",
+	humanPingCmd:             "  `%s ping \"Plain-language reason (<=30 chars) for what the human must decide\"`\n",
 	systemToolsPromptCopy:    enSystemToolsCopy,
 }
 

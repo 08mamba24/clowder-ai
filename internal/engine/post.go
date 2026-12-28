@@ -503,16 +503,17 @@ func (e *Engine) PingHuman(ctx context.Context, in PingHumanInput) (PingHumanRes
 	}
 
 	loc := e.resolvedLocale(ctx)
+	summary := summarizePingReason(reason, loc)
 	note := i18n.Pick(
 		loc,
-		fmt.Sprintf("@了你：%s", truncateHeadTail(reason, 48)),
-		fmt.Sprintf("Mentioned you: %s", truncateHeadTail(reason, 48)),
+		fmt.Sprintf("@了你：%s", summary),
+		fmt.Sprintf("Mentioned you: %s", summary),
 	)
 	if fromLabel != "" {
 		note = i18n.Pick(
 			loc,
-			fmt.Sprintf("%s @了你：%s", fromLabel, truncateHeadTail(reason, 48)),
-			fmt.Sprintf("%s mentioned you: %s", fromLabel, truncateHeadTail(reason, 48)),
+			fmt.Sprintf("%s @了你：%s", fromLabel, summary),
+			fmt.Sprintf("%s mentioned you: %s", fromLabel, summary),
 		)
 	}
 

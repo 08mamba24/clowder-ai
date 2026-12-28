@@ -153,6 +153,85 @@ func TestHTTPInboxAttentionMessageTargets(t *testing.T) {
 	}
 }
 
+func TestHTTPInboxAttentionTargetsDecisionCardAndDMPingFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv, st, _, _ := newTestServer(t)
+
+	// 1. Old long ping followed by a pending decision card -> jump lands on the card.
+	tpCard, err := st.CreateTopic(ctx, store.Topic{
+		Title: "Loop V2", Status: store.TopicNeedsReply,
+		NeedsReplyNote: "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateMessage(ctx, store.Message{
+		TopicID: tpCard.ID, Channel: store.ChannelPublic, SenderType: store.SenderAgent, AgentID: "suzuli",
+		Content: strings.Repeat("旧的长技术说明。", 20), PingReason: "看门人两张卡待拍板", Status: store.StatusComplete,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	apr, err := st.CreateApproval(ctx, store.Approval{
+		TopicID: tpCard.ID, AgentID: "suzuli", Kind: store.ApprovalKindDecision,
+		ActionType: "decision", Title: "Loop V2 五项拍板",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardMsg, err := st.CreateMessage(ctx, store.Message{
+		TopicID: tpCard.ID, Channel: store.ChannelPublic, SenderType: store.SenderSystem,
+		AgentID: "suzuli", ApprovalID: apr.ID, Status: store.StatusComplete,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. DM-origin ping matching the note -> latest public agent reply, never the DM ID.
+	tpDM, err := st.CreateTopic(ctx, store.Topic{
+		Title: "DM Ping", Status: store.TopicNeedsReply,
+		NeedsReplyNote: "素狸 @了你：Loop V2 过审，5 项拍板待你回字母 P1–P5",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateMessage(ctx, store.Message{
+		TopicID: tpDM.ID, Channel: store.ChannelPublic, SenderType: store.SenderAgent, AgentID: "suzuli",
+		Content: "old", PingReason: "看门人两张卡待拍板", Status: store.StatusComplete,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agentReply, err := st.CreateMessage(ctx, store.Message{
+		TopicID: tpDM.ID, Channel: store.ChannelPublic, SenderType: store.SenderAgent, AgentID: "suzuli",
+		Content: "最新公屏回复", Status: store.StatusComplete,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateMessage(ctx, store.Message{
+		TopicID: tpDM.ID, Channel: store.ChannelDM, SenderType: store.SenderAgent, AgentID: "suzuli",
+		RecipientAgentID: "codex", Content: "dm", PingReason: "Loop V2 过审，5 项拍板待你回字母 P1–P5（拍板卡在本话题）",
+		Status: store.StatusComplete,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out struct {
+		AttentionTopics []store.Topic `json:"attentionTopics"`
+	}
+	getJSON(t, srv.Handler(), "/api/v1/inbox", &out)
+	byID := make(map[string]store.Topic, len(out.AttentionTopics))
+	for _, tp := range out.AttentionTopics {
+		byID[tp.ID] = tp
+	}
+	if got := byID[tpCard.ID]; got.AttentionMessageID != cardMsg.ID || got.AttentionAgentID != "suzuli" {
+		t.Fatalf("decision card target = (%q, %q), want (%q, suzuli)", got.AttentionMessageID, got.AttentionAgentID, cardMsg.ID)
+	}
+	if got := byID[tpDM.ID]; got.AttentionMessageID != agentReply.ID || got.AttentionAgentID != "suzuli" {
+		t.Fatalf("dm ping target = (%q, %q), want public reply (%q, suzuli)", got.AttentionMessageID, got.AttentionAgentID, agentReply.ID)
+	}
+}
+
 func TestHTTPInboxExcludesCatGroupAttentionAndReadClearsGroupAttention(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
