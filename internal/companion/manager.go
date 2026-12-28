@@ -236,6 +236,14 @@ func (m *Manager) loadLocked() error {
 }
 
 func (m *Manager) normalizeConfigLocked() {
+	if m.cfg.MainTopicIDs == nil {
+		m.cfg.MainTopicIDs = map[string]string{}
+	}
+	// The total-control topic is the explicit first anchor. Other agents use
+	// the configured companion topic or the latest active lead topic fallback.
+	if _, ok := m.cfg.MainTopicIDs["67281a3d"]; !ok {
+		m.cfg.MainTopicIDs["67281a3d"] = "ecd0cfa0-3ad3-4c8e-8d95-e8b8f50ad102"
+	}
 	if m.cfg.IntervalHours <= 0 {
 		m.cfg.IntervalHours = DefaultIntervalHours
 	}
@@ -582,6 +590,23 @@ func (m *Manager) CompanionTopicID() string {
 	defer m.mu.Unlock()
 	_ = m.loadLocked()
 	return m.cfg.TopicID
+}
+
+// MainTopicIDForAgent returns an explicit per-agent anchor when configured,
+// falling back to the companion daily topic for the configured main agent.
+func (m *Manager) MainTopicIDForAgent(agentID string) string {
+	agentID = strings.TrimSpace(agentID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _ = m.loadLocked(); m.cfg.MainTopicIDs != nil {
+		if topicID := strings.TrimSpace(m.cfg.MainTopicIDs[agentID]); topicID != "" {
+			return topicID
+		}
+	}
+	if agentID != "" && agentID == strings.TrimSpace(m.cfg.MainAgentID) {
+		return strings.TrimSpace(m.cfg.TopicID)
+	}
+	return ""
 }
 
 // Snapshot returns the full UI view of companion config, memories, and open loops.

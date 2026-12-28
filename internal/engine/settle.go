@@ -221,20 +221,33 @@ func (e *Engine) resolveHandoffTargetTopic(ctx context.Context, topicID, targetI
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(topic.LeadAgentID) == "" || topic.LeadAgentID == targetID || e.isAgentActive(topicID, targetID) {
+	if strings.TrimSpace(topic.LeadAgentID) == "" {
+		if !e.hasMainTopicResolver() {
+			return topicID, nil
+		}
+		return "", fmt.Errorf("话题「%s」(%s) 没有 lead，无法解析 @%s 的主话题", topic.Title, topic.ID, targetID)
+	}
+	if topic.LeadAgentID == targetID || e.isAgentActive(topicID, targetID) {
 		return topicID, nil
 	}
 	home, err := e.resolveMainTopic(ctx, targetID)
 	if err != nil {
-		// Handoff keeps the pre-existing same-topic delivery when a legacy topic
-		// has no resolvable home. Peer-send remains fail-closed because it has no
-		// public handoff fallback and would otherwise create a hidden guest turn.
+		if !e.hasMainTopicResolver() {
+			return topicID, nil
+		}
+		// Keep the existing same-topic handoff fallback for a governed topic, but
+		// let the ActionIntent mark the resulting turn as guest and enforce the
+		// read-only tool gate.
 		return topicID, nil
 	}
 	return home, nil
 }
 
-func (e *Engine) dispatchHandoffToTarget(topicID, targetID string, reply store.Message, goal, effort, thenNotify string, hop int, mode RoutingMode) error {
+func (e *Engine) dispatchHandoffToTarget(topicID, targetID string, reply store.Message, goal, effort string, mode RoutingMode, thenNotify string, dispatch *store.ActionDispatch, hop int) error {
+	if dispatch != nil {
+		goal = dispatch.Goal
+		effort = dispatch.Effort
+	}
 	targetTopicID, err := e.resolveHandoffTargetTopic(context.Background(), topicID, targetID)
 	if err != nil {
 		return err
@@ -253,11 +266,14 @@ func (e *Engine) dispatchHandoffToTarget(topicID, targetID string, reply store.M
 				TopicID: topicID, SourceType: store.QueueSourceHandoff,
 				SourceMessageID: reply.ID, SenderName: reply.SenderName,
 				Content: summary, PendingTargets: []string{targetID},
-				Mode: string(mode), HandoffGoal: goal, HopDepth: hop,
+				Mode: string(mode), HandoffGoal: goal, ThenNotify: thenNotify, HopDepth: hop,
 			}); qErr != nil {
 				return fmt.Errorf("enqueue handoff to %s: %w", targetID, qErr)
 			}
 			return nil
+		}
+		if dispatch != nil {
+			return e.dispatchTargetsWithDispatches(topicID, []string{targetID}, mode, reply, false, goal, effort, "", hop, thenNotify, nil, []store.ActionDispatch{*dispatch})
 		}
 		return e.dispatchTargetsWithOptions(topicID, []string{targetID}, mode, reply, false, goal, effort, "", hop, thenNotify, nil)
 	}
@@ -270,7 +286,7 @@ func (e *Engine) dispatchHandoffToTarget(topicID, targetID string, reply store.M
 			TopicID: targetTopicID, SourceType: store.QueueSourceHandoff,
 			SenderName: reply.SenderName, Content: goal,
 			PendingTargets: []string{targetID}, Mode: string(mode),
-			HandoffGoal: goal, HopDepth: hop,
+			HandoffGoal: goal, ThenNotify: thenNotify, HopDepth: hop,
 		}); qErr != nil {
 			return fmt.Errorf("enqueue routed handoff to %s: %w", targetID, qErr)
 		}
@@ -278,7 +294,10 @@ func (e *Engine) dispatchHandoffToTarget(topicID, targetID string, reply store.M
 	}
 	trigger := reply
 	trigger.TopicID = targetTopicID
-	return e.dispatchTargetsWithOptions(targetTopicID, []string{targetID}, mode, trigger, false, goal, effort, "", hop, "", nil)
+	if dispatch != nil {
+		return e.dispatchTargetsWithDispatches(targetTopicID, []string{targetID}, mode, trigger, false, goal, effort, "", hop, thenNotify, nil, []store.ActionDispatch{*dispatch})
+	}
+	return e.dispatchTargetsWithOptions(targetTopicID, []string{targetID}, mode, trigger, false, goal, effort, "", hop, thenNotify, nil)
 }
 
 func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Agent, reply store.Message, agents []store.Agent, returnToAgentID string, suppressReturn bool) {
@@ -321,7 +340,7 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 				e.settleAfterDeferredAction(topicID, speaker.ID, reply, receipt.Note)
 				return
 			}
-			if err := e.dispatchHandoffToTarget(topicID, handoffTarget, reply, reply.Action.Goal, reply.Action.Effort, reply.Action.ThenNotify, reply.HopDepth+1, ModeExecute); err != nil {
+			if err := e.dispatchHandoffToTarget(topicID, handoffTarget, reply, reply.Action.Goal, reply.Action.Effort, ModeExecute, reply.Action.ThenNotify, nil, reply.HopDepth+1); err != nil {
 				e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", handoffTarget), err, speaker.ID)
 			}
 			return
@@ -365,6 +384,10 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 			if len(available) > 0 {
 				routedTopics := make(map[string]string, len(available))
 				allSameTopic := true
+				dispatchByTarget := make(map[string]store.ActionDispatch, len(reply.Action.Dispatches))
+				for _, dispatch := range reply.Action.Dispatches {
+					dispatchByTarget[dispatch.Target] = dispatch
+				}
 				for _, target := range available {
 					routed, routeErr := e.resolveHandoffTargetTopic(context.Background(), topicID, target)
 					if routeErr != nil {
@@ -398,13 +421,17 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 					if routedTopics[target] == "" {
 						continue
 					}
-					goal, effort := reply.Action.DispatchFor(target)
-					if err := e.dispatchHandoffToTarget(topicID, target, reply, goal, effort, then, reply.HopDepth+1, ModeIdeate); err != nil {
+					dispatch := store.ActionDispatch{Target: target, Goal: reply.Action.Goal, Effort: reply.Action.Effort}
+					if specific, ok := dispatchByTarget[target]; ok {
+						dispatch = specific
+					}
+					if err := e.dispatchHandoffToTarget(topicID, target, reply, dispatch.Goal, dispatch.Effort, ModeIdeate, then, &dispatch, reply.HopDepth+1); err != nil {
 						e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", target), err, speaker.ID)
 					}
 				}
 			}
 			return
+
 		}
 	}
 

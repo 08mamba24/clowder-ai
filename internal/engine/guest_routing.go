@@ -13,28 +13,17 @@ import (
 // can wake or assign work. Read-only tools continue to work in guest turns.
 var ErrGuestDispatch = errors.New("guest turn cannot dispatch work")
 
-func (e *Engine) isGuestTopicAgent(topicID, agentID string) bool {
-	topic, err := e.store.GetTopic(context.Background(), strings.TrimSpace(topicID))
-	if err != nil {
-		return false
-	}
-	lead := strings.TrimSpace(topic.LeadAgentID)
-	if lead == "" || lead == strings.TrimSpace(agentID) {
-		return false
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if s := e.slots[slotKey{topicID: topic.ID, agentID: strings.TrimSpace(agentID)}]; s != nil && s.busy {
-		return s.activeGuest
-	}
-	return false
-}
-
 func (e *Engine) markTaskGuestLocked(task *queuedTask, topic store.Topic, slot *agentSlot) {
 	if task == nil || !guestWakePath(*task) {
 		return
 	}
-	if task == nil || strings.TrimSpace(topic.LeadAgentID) == "" || strings.TrimSpace(topic.LeadAgentID) == strings.TrimSpace(task.agentID) {
+	if !e.hasMainTopicResolver() && task.trigger.Action != nil {
+		return
+	}
+	if !e.hasMainTopicResolver() && strings.TrimSpace(topic.LeadAgentID) == "" {
+		return
+	}
+	if task == nil || strings.TrimSpace(topic.LeadAgentID) == strings.TrimSpace(task.agentID) {
 		return
 	}
 	if slot == nil || !slot.busy || slot.activeGuest {
@@ -42,8 +31,14 @@ func (e *Engine) markTaskGuestLocked(task *queuedTask, topic store.Topic, slot *
 	}
 }
 
+func (e *Engine) hasMainTopicResolver() bool {
+	e.hooks.mu.RLock()
+	defer e.hooks.mu.RUnlock()
+	return e.hooks.prompts.mainTopic != nil
+}
+
 func guestWakePath(task queuedTask) bool {
-	return task.replyChannel == store.ChannelDM || task.trigger.SenderType == store.SenderEvent || task.trigger.SenderType == store.SenderSchedule
+	return task.replyChannel == store.ChannelDM || task.trigger.SenderType == store.SenderEvent || task.trigger.SenderType == store.SenderSchedule || task.trigger.Action != nil
 }
 
 func (e *Engine) currentGuestTurn(topicID, agentID string) bool {
@@ -106,15 +101,18 @@ func (e *Engine) resolveMainTopic(ctx context.Context, agentID string) (string, 
 	return best.ID, nil
 }
 
-// routePeerTarget resolves the target topic for peer-send. Topics without a
-// lead are legacy open topics and retain their existing behavior.
+// routePeerTarget resolves the target topic for peer-send. A blank lead is
+// treated as "not the target agent" and therefore follows the same home rule.
 func (e *Engine) routePeerTarget(ctx context.Context, topic store.Topic, agentID string) (store.Topic, bool, error) {
 	agentID = strings.TrimSpace(agentID)
-	if strings.TrimSpace(topic.LeadAgentID) == "" || topic.LeadAgentID == agentID || e.isAgentActive(topic.ID, agentID) {
+	if topic.LeadAgentID == agentID || e.isAgentActive(topic.ID, agentID) {
 		return topic, false, nil
 	}
 	homeID, err := e.resolveMainTopic(ctx, agentID)
 	if err != nil {
+		if !e.hasMainTopicResolver() {
+			return topic, false, nil
+		}
 		return store.Topic{}, false, fmt.Errorf("无法解析 @%s 的主话题，拒绝在「%s」(%s) 内唤醒：%w", agentID, topic.Title, topic.ID, err)
 	}
 	home, err := e.store.GetTopic(ctx, homeID)

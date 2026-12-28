@@ -49,26 +49,27 @@ type SetGreetingInput struct {
 // Config persists the main-cat companion identity, organizer cadence, proactive gate state,
 // and incremental scan watermark under <dataDir>/companion/config.json.
 type Config struct {
-	MainAgentID                  string         `json:"mainAgentId"`
-	TopicID                      string         `json:"topicId"`
-	AutoOrganize                 bool           `json:"autoOrganize"`
-	ScanExternalCLI              *bool          `json:"scanExternalCli,omitempty"`
-	IntervalHours                int            `json:"intervalHours"`
-	MaxProactivePerDay           int            `json:"maxProactivePerDay"`
-	ProactiveCooldownHours       int            `json:"proactiveCooldownHours"`
-	LastOrganizedAt              string         `json:"lastOrganizedAt,omitempty"`
-	LastScannedCreatedAt         string         `json:"lastScannedCreatedAt,omitempty"`
-	LastExternalCLIScannedAt     string         `json:"lastExternalCliScannedAt,omitempty"`
-	IgnoredExternalCLISessionIDs []string       `json:"ignoredExternalCliSessionIds,omitempty"`
-	LastOrganizeSummary          string         `json:"lastOrganizeSummary,omitempty"`
-	LastOrganizeError            string         `json:"lastOrganizeError,omitempty"`
-	LastOrganizeErrorDetail      string         `json:"lastOrganizeErrorDetail,omitempty"`
-	ProactiveDay                 string         `json:"proactiveDay,omitempty"`
-	ProactiveSentToday           int            `json:"proactiveSentToday"`
-	LastProactiveAt              string         `json:"lastProactiveAt,omitempty"`
-	RecentlyUpdatedIDs           []string       `json:"recentlyUpdatedIds"`
-	SeededPresetIDs              []string       `json:"seededPresetIds,omitempty"`
-	Greeting                     *DraftGreeting `json:"greeting,omitempty"`
+	MainAgentID                  string            `json:"mainAgentId"`
+	TopicID                      string            `json:"topicId"`
+	MainTopicIDs                 map[string]string `json:"mainTopicIds,omitempty"`
+	AutoOrganize                 bool              `json:"autoOrganize"`
+	ScanExternalCLI              *bool             `json:"scanExternalCli,omitempty"`
+	IntervalHours                int               `json:"intervalHours"`
+	MaxProactivePerDay           int               `json:"maxProactivePerDay"`
+	ProactiveCooldownHours       int               `json:"proactiveCooldownHours"`
+	LastOrganizedAt              string            `json:"lastOrganizedAt,omitempty"`
+	LastScannedCreatedAt         string            `json:"lastScannedCreatedAt,omitempty"`
+	LastExternalCLIScannedAt     string            `json:"lastExternalCliScannedAt,omitempty"`
+	IgnoredExternalCLISessionIDs []string          `json:"ignoredExternalCliSessionIds,omitempty"`
+	LastOrganizeSummary          string            `json:"lastOrganizeSummary,omitempty"`
+	LastOrganizeError            string            `json:"lastOrganizeError,omitempty"`
+	LastOrganizeErrorDetail      string            `json:"lastOrganizeErrorDetail,omitempty"`
+	ProactiveDay                 string            `json:"proactiveDay,omitempty"`
+	ProactiveSentToday           int               `json:"proactiveSentToday"`
+	LastProactiveAt              string            `json:"lastProactiveAt,omitempty"`
+	RecentlyUpdatedIDs           []string          `json:"recentlyUpdatedIds"`
+	SeededPresetIDs              []string          `json:"seededPresetIds,omitempty"`
+	Greeting                     *DraftGreeting    `json:"greeting,omitempty"`
 }
 
 // ScanExternalCLIEnabled reports whether background organization should include

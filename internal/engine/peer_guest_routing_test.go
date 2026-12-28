@@ -67,7 +67,75 @@ func TestPeerSendRoutingLeadSlotHomeAndMissingHome(t *testing.T) {
 	if _, err := eng.SendPeerDM(ctx, PeerDMInput{TopicID: missing.ID, FromAgentID: "claude", ToAgentID: "gemini", Content: "应报错"}); err == nil || !strings.Contains(err.Error(), "无法解析") {
 		t.Fatalf("missing home must fail explicitly, err=%v", err)
 	}
+	open := mustTopicTitle(t, st, "无 lead 目标")
+	openRes, err := eng.SendPeerDM(ctx, PeerDMInput{TopicID: open.ID, FromAgentID: "claude", ToAgentID: "codex", Content: "无 lead 也回主话题"})
+	if err != nil || openRes.Message.TopicID != home.ID || !strings.Contains(openRes.Message.Content, "来源话题：无 lead 目标 (") {
+		t.Fatalf("unled topic did not use home route: msg=%+v err=%v", openRes.Message, err)
+	}
+	openMissing := mustTopicTitle(t, st, "无 lead 且无主话题")
+	if _, err := eng.SendPeerDM(ctx, PeerDMInput{TopicID: openMissing.ID, FromAgentID: "claude", ToAgentID: "gemini", Content: "必须拒绝"}); err == nil || !strings.Contains(err.Error(), "无法解析") {
+		t.Fatalf("unled topic without home must fail explicitly, err=%v", err)
+	}
 	eng.Wait()
+}
+
+func TestMainTopicAnchorPrecedesLatestLeadFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	eng, st := setupTestEngine(t, func(_ context.Context, _ runtime.RunRequest, emit func(runtime.Event)) {
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "ok"})
+	})
+	anchor := mustTopicTitle(t, st, "显式锚点")
+	anchor.LeadAgentID = "codex"
+	anchor, _ = st.UpdateTopic(ctx, anchor)
+	latest := mustTopicTitle(t, st, "最新 lead")
+	latest.LeadAgentID = "codex"
+	latest, _ = st.UpdateTopic(ctx, latest)
+	eng.SetMainTopicResolver(func(agentID string) string {
+		if agentID == "codex" {
+			return anchor.ID
+		}
+		return ""
+	})
+	if got, err := eng.resolveMainTopic(ctx, "codex"); err != nil || got != anchor.ID {
+		t.Fatalf("explicit anchor was not preferred: got=%q err=%v", got, err)
+	}
+	eng.SetMainTopicResolver(nil)
+	if got, err := eng.resolveMainTopic(ctx, "codex"); err != nil || got != latest.ID {
+		t.Fatalf("latest lead fallback mismatch: got=%q want=%q err=%v", got, latest.ID, err)
+	}
+}
+
+func TestHandoffFallbackIsMarkedGuest(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	guestEnv := make(chan string, 1)
+	eng, st := setupTestEngine(t, func(_ context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		guestEnv <- req.Env["CLOWDER_GUEST"]
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "只读收口"})
+	})
+	eng.SetCLIEnv("http://127.0.0.1:3030", "clowder", "")
+	eng.SetMainTopicResolver(func(string) string { return "" })
+	topic := mustTopicTitle(t, st, "handoff 回落")
+	topic.LeadAgentID = "claude"
+	topic, _ = st.UpdateTopic(ctx, topic)
+	reply := store.Message{
+		TopicID: topic.ID, SenderType: store.SenderAgent, AgentID: "claude", Content: "交给 codex",
+		Action: &store.ActionIntent{Action: "handoff", Targets: []string{"codex"}, Goal: "只读验收"},
+		Status: store.StatusComplete,
+	}
+	if err := eng.dispatchHandoffToTarget(topic.ID, "codex", reply, "只读验收", "", ModeExecute, "", nil, 1); err != nil {
+		t.Fatalf("handoff fallback dispatch: %v", err)
+	}
+	eng.Wait()
+	select {
+	case got := <-guestEnv:
+		if got != "1" {
+			t.Fatalf("handoff fallback was not guest, env=%q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for handoff fallback turn")
+	}
 }
 
 func TestScheduleAndEventWakeNonLeadAsGuest(t *testing.T) {

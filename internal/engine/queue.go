@@ -514,6 +514,9 @@ func (e *Engine) launchQueueTargets(
 	var launched []string
 	for _, agentID := range ready {
 		effortOv, returnTo := handoffMetaFromTrigger(item.SourceType, triggerMsg, agentID)
+		if strings.TrimSpace(item.ThenNotify) != "" && !strings.EqualFold(strings.TrimSpace(item.ThenNotify), "human") && strings.TrimSpace(item.ThenNotify) != agentID {
+			returnTo = strings.TrimSpace(item.ThenNotify)
+		}
 		if err := e.enqueue(queuedTask{
 			topicID:          topicID,
 			agentID:          agentID,
