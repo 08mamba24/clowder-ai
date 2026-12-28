@@ -491,8 +491,12 @@ func TestEngineCancelForDrainTimeoutSurfacesNeedsReplyAndPreservesState(t *testi
 	if tpAfter.Status != store.TopicNeedsReply {
 		t.Fatalf("expected topic to surface as needs_reply, got %q (%q)", tpAfter.Status, tpAfter.StatusNote)
 	}
-	if strings.Contains(tpAfter.StatusNote, "已手动停止") || !strings.Contains(tpAfter.NeedsReplyNote, "热重启排空超时（4h）") {
+	wantNote := "斑斑 在「Long Research」的回合被热重启切断，发「继续」可恢复"
+	if strings.Contains(tpAfter.StatusNote, "已手动停止") || !strings.Contains(tpAfter.NeedsReplyNote, wantNote) {
 		t.Fatalf("unexpected topic notes: statusNote=%q needsReplyNote=%q", tpAfter.StatusNote, tpAfter.NeedsReplyNote)
+	}
+	if strings.Contains(tpAfter.StatusNote, "热重启排空超时（") || strings.Contains(tpAfter.NeedsReplyNote, "热重启排空超时（") {
+		t.Fatalf("topic note should use human copy instead of raw drain-timeout term: statusNote=%q needsReplyNote=%q", tpAfter.StatusNote, tpAfter.NeedsReplyNote)
 	}
 	if !tpAfter.EndlessMode {
 		t.Fatal("expected EndlessMode to remain preserved after drain timeout cancel")
@@ -503,6 +507,35 @@ func TestEngineCancelForDrainTimeoutSurfacesNeedsReplyAndPreservesState(t *testi
 	}
 	if len(qState.Items) != 1 || !qState.Paused {
 		t.Fatalf("expected queued human message to remain preserved and paused, got items=%d paused=%v", len(qState.Items), qState.Paused)
+	}
+
+	// Resume turn over a non-user trigger (like an event/system continuation) must clear the
+	// stale drain-timeout note so a later turn-done transition cannot resurface the old copy.
+	resumed := make(chan struct{})
+	mock.Handler = func(ctx context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		emit(runtime.Event{Kind: runtime.EventSessionInit, SessionID: "sess-long-1"})
+		close(resumed)
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "resumed after drain timeout"})
+	}
+	trig, err := st.CreateMessage(context.Background(), store.Message{
+		TopicID:    tp.ID,
+		SenderType: store.SenderSystem,
+		SenderName: "local",
+		Content:    "继续",
+		Status:     store.StatusComplete,
+		Channel:    store.ChannelPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.dispatchTargets(tp.ID, []string{"cat1"}, ModeExecute, trig, false, "", "", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	waitSignal(t, resumed, "timed out waiting for resumed turn")
+	eng.Wait()
+	tpResumed := mustGetTopic(t, st, tp.ID)
+	if tpResumed.StatusNote != "" || tpResumed.NeedsReplyNote != "" {
+		t.Fatalf("expected stale drain-timeout note cleared after resumed turn done, got status=%q statusNote=%q needsReplyNote=%q", tpResumed.Status, tpResumed.StatusNote, tpResumed.NeedsReplyNote)
 	}
 
 	// Negative case: drain-timeout on a quiet DM turn must record message error without turning an idle topic into needs_reply.

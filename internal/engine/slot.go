@@ -734,6 +734,8 @@ func (e *Engine) resetSlotAfterTurn(s *agentSlot, task queuedTask, status store.
 	s.pendingThenExplicit = false
 	s.proposedApproval = false
 	s.finalizing = false
+	s.cancelReason = ""
+	s.cancelTopicNote = ""
 	s.lastEventAt = time.Time{}
 	s.lastActivity = ""
 	s.recentTools = nil

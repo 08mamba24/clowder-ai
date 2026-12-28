@@ -421,6 +421,90 @@ func (e *Engine) agentStillExists(agentID string) bool {
 	return err == nil
 }
 
+const (
+	drainTimeoutReasonZhMarker = "热重启排空超时（"
+	drainTimeoutReasonEnMarker = "drain timed out ("
+	drainTimeoutTopicZhMarker  = "的回合被热重启切断"
+	drainTimeoutTopicEnMarker  = "cut off by a hot restart"
+	drainTimeoutTitleMaxRunes  = 16
+)
+
+func truncateDrainTopicTitle(raw string) string {
+	runes := []rune(strings.TrimSpace(raw))
+	if len(runes) <= drainTimeoutTitleMaxRunes {
+		return string(runes)
+	}
+	return string(runes[:drainTimeoutTitleMaxRunes]) + "…"
+}
+
+func drainTimeoutMessages(loc i18n.Locale, agentName, topicTitle, label string) (msgReason, topicNote string) {
+	agentName = strings.TrimSpace(agentName)
+	if agentName == "" {
+		agentName = i18n.Pick(loc, "成员", "Agent")
+	}
+	title := truncateDrainTopicTitle(topicTitle)
+	if title == "" {
+		title = i18n.Pick(loc, "当前话题", "this topic")
+	}
+	if i18n.IsEnglish(loc) {
+		return fmt.Sprintf("%s's turn in \"%s\" was cut off by a hot restart: drain timed out (%s), interrupted", agentName, title, label),
+			fmt.Sprintf("%s's turn in \"%s\" was cut off by a hot restart; send \"continue\" to resume", agentName, title)
+	}
+	return fmt.Sprintf("%s 在「%s」的回合被热重启切断：热重启排空超时（%s），已中断执行", agentName, title, label),
+		fmt.Sprintf("%s 在「%s」的回合被热重启切断，发「继续」可恢复", agentName, title)
+}
+
+func isDrainTimeoutReason(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	if strings.Contains(raw, drainTimeoutReasonZhMarker) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(raw), drainTimeoutReasonEnMarker)
+}
+
+func isDrainTimeoutTopicNote(note string) bool {
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return false
+	}
+	// Legacy drain-timeout notes carried the raw reason string as topic note.
+	if strings.HasPrefix(note, drainTimeoutReasonZhMarker) {
+		return true
+	}
+	if strings.Contains(note, drainTimeoutTopicZhMarker) {
+		return true
+	}
+	low := strings.ToLower(note)
+	return strings.Contains(low, drainTimeoutTopicEnMarker) && strings.Contains(low, "resume")
+}
+
+// clearStaleDrainTimeoutNote removes a drain-timeout attention note once a new turn
+// starts in the topic, so a later turn-done transition cannot resurface the old copy.
+func (e *Engine) clearStaleDrainTimeoutNote(ctx context.Context, tp store.Topic) store.Topic {
+	staleStatus := isDrainTimeoutTopicNote(tp.StatusNote)
+	staleNeedsReply := isDrainTimeoutTopicNote(tp.NeedsReplyNote)
+	if !staleStatus && !staleNeedsReply {
+		return tp
+	}
+	nextStatus := tp.Status
+	if nextStatus == store.TopicNeedsReply || nextStatus == store.TopicError {
+		nextStatus = store.TopicWorking
+	}
+	statusNote := tp.StatusNote
+	if staleStatus {
+		statusNote = ""
+	}
+	cleared, err := e.store.UpdateTopicStatus(ctx, tp.ID, nextStatus, statusNote, "")
+	if err != nil {
+		return tp
+	}
+	e.publishTopicUpdated(cleared)
+	return cleared
+}
+
 // CancelForDrainTimeout interrupts a locally running turn because a hot-handover
 // predecessor exceeded its drain budget. Unlike manual Cancel, it records an explicit
 // timeout reason, preserves EndlessMode and persisted queues (pausing pending queues
@@ -428,12 +512,34 @@ func (e *Engine) agentStillExists(agentID string) bool {
 // instead of silently marking the topic "已手动停止".
 func (e *Engine) CancelForDrainTimeout(topicID, agentID string, timeout time.Duration) {
 	label := formatDrainTimeout(timeout)
-	msgReason := fmt.Sprintf("热重启排空超时（%s），已中断执行", label)
-	topicNote := fmt.Sprintf("热重启排空超时（%s）已中断，发「继续」可从原会话恢复", label)
+	ctx := context.Background()
+	loc := e.resolvedLocale(ctx)
+
+	agentNames := map[string]string{}
+	if e.store != nil {
+		if agents, err := e.listResolvedAgents(ctx); err == nil {
+			for _, a := range agents {
+				name := strings.TrimSpace(a.DisplayName)
+				if name == "" {
+					name = strings.TrimSpace(a.Name)
+				}
+				if name != "" {
+					agentNames[a.ID] = name
+				}
+			}
+		}
+	}
+	topicTitle := ""
+	if e.store != nil {
+		if tp, err := e.store.GetTopic(ctx, topicID); err == nil {
+			topicTitle = strings.TrimSpace(tp.Title)
+		}
+	}
 
 	e.mu.Lock()
 	var cancels []context.CancelFunc
 	hasPublic := false
+	queueNote := ""
 	for k, s := range e.slots {
 		if k.topicID != topicID {
 			continue
@@ -441,8 +547,16 @@ func (e *Engine) CancelForDrainTimeout(topicID, agentID string, timeout time.Dur
 		if agentID != "" && k.agentID != agentID {
 			continue
 		}
+		agentName := agentNames[k.agentID]
+		if agentName == "" {
+			agentName = k.agentID
+		}
+		msgReason, topicNote := drainTimeoutMessages(loc, agentName, topicTitle, label)
 		if normalizeChannel(s.activeChannel) != store.ChannelDM {
 			hasPublic = true
+			if queueNote == "" {
+				queueNote = topicNote
+			}
 		}
 		for _, pending := range s.queue {
 			e.finishLocked(pending, store.StatusInterrupted, false)
@@ -457,8 +571,7 @@ func (e *Engine) CancelForDrainTimeout(topicID, agentID string, timeout time.Dur
 	e.mu.Unlock()
 
 	if hasPublic {
-		ctx := context.Background()
-		e.pausePendingQueueOnCancel(ctx, topicID, topicNote)
+		e.pausePendingQueueOnCancel(ctx, topicID, queueNote)
 	}
 	for _, cancel := range cancels {
 		cancel()

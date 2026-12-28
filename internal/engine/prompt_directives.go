@@ -21,7 +21,7 @@ func interruptedReasonKey(errText string) string {
 	if raw == strings.TrimSpace(plannedRestartCancelMessage(i18n.LocaleZhCN)) || raw == strings.TrimSpace(plannedRestartCancelMessage(i18n.LocaleEn)) {
 		return "planned_restart"
 	}
-	if strings.HasPrefix(raw, "热重启排空超时（") && strings.HasSuffix(raw, "），已中断执行") {
+	if isDrainTimeoutReason(raw) {
 		return "drain_timeout"
 	}
 	return ""

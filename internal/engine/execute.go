@@ -203,6 +203,7 @@ func (tr *turnRunner) prepare() bool {
 	if err != nil {
 		return false
 	}
+	tp = e.clearStaleDrainTimeoutNote(ctx, tp)
 	runner, err := e.runners.Get(agent.Adapter)
 	if err != nil {
 		e.updateTopicStatus(task.topicID, store.TopicError, err.Error())

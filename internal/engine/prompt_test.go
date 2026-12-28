@@ -758,6 +758,50 @@ func TestHistoryPromptTerminalStatusAnnotationsBilingual(t *testing.T) {
 	}
 }
 
+func TestDrainTimeoutReasonAndNoteCopyBilingual(t *testing.T) {
+	t.Parallel()
+	zhReason, zhNote := drainTimeoutMessages(i18n.LocaleZhCN, "星砚", "CrossEntropyLoss v2 大矿冲刺榜一", "4h")
+	if interruptedReasonKey(zhReason) != "drain_timeout" {
+		t.Fatalf("expected new zh drain reason recognized, got %q", zhReason)
+	}
+	if !strings.Contains(zhReason, "星砚") || !strings.Contains(zhReason, "热重启排空超时（4h）") {
+		t.Fatalf("unexpected zh reason copy: %q", zhReason)
+	}
+	wantZhNote := "星砚 在「CrossEntropyLoss…」的回合被热重启切断，发「继续」可恢复"
+	if zhNote != wantZhNote {
+		t.Fatalf("zh topic note = %q, want %q", zhNote, wantZhNote)
+	}
+	if !isDrainTimeoutTopicNote(zhNote) {
+		t.Fatalf("expected new zh topic note recognized as stale drain note: %q", zhNote)
+	}
+
+	enReason, enNote := drainTimeoutMessages(i18n.LocaleEn, "Xingyan", "CrossEntropyLoss v2 大矿冲刺榜一", "4h")
+	if interruptedReasonKey(enReason) != "drain_timeout" {
+		t.Fatalf("expected new en drain reason recognized, got %q", enReason)
+	}
+	if !strings.Contains(enReason, "Xingyan") || !strings.Contains(enReason, "drain timed out (4h)") {
+		t.Fatalf("unexpected en reason copy: %q", enReason)
+	}
+	wantEnNote := `Xingyan's turn in "CrossEntropyLoss…" was cut off by a hot restart; send "continue" to resume`
+	if enNote != wantEnNote {
+		t.Fatalf("en topic note = %q, want %q", enNote, wantEnNote)
+	}
+	if !isDrainTimeoutTopicNote(enNote) {
+		t.Fatalf("expected new en topic note recognized as stale drain note: %q", enNote)
+	}
+
+	// Legacy drain-timeout copy must remain recognizable for existing interrupted messages.
+	if interruptedReasonKey("热重启排空超时（4h），已中断执行") != "drain_timeout" {
+		t.Fatal("legacy zh drain reason no longer recognized")
+	}
+	if !isDrainTimeoutTopicNote("热重启排空超时（4h）已中断，发「继续」可从原会话恢复") {
+		t.Fatal("legacy zh drain topic note no longer recognized")
+	}
+	if interruptedReasonKey("HTTP 429 rate limit exceeded") != "" {
+		t.Fatal("unrelated error text misclassified as drain timeout")
+	}
+}
+
 func TestHistoryPromptTerminalStatusRespectsFilters(t *testing.T) {
 	t.Parallel()
 	trigger := store.Message{ID: "trigger", SenderType: store.SenderUser, Content: "继续", Status: store.StatusComplete}
