@@ -145,20 +145,20 @@ func (s *Server) evaluateSingleAgentQuota(
 
 	adapter := strings.ToLower(strings.TrimSpace(a.Adapter))
 
-	// mcode custom_provider routes to the Zhipu GLM Coding Plan are billed outside the
-	// MiniMax login probe. Reflect the standalone "zai" quota card on those members so
-	// the roster agrees with the usage dashboard. This is independent of builtin adapter
-	// registration because mcode is supplied by a plugin harness.
-	if route := accounts.MCodeExternalQuotaRoute(adapter, a.Model); strings.Contains(route, "zhipu-ai-coding-plan") {
-		if s.quotas != nil {
-			if exhausted, resetAt, ok := s.quotas.DirectCardExhaustion("zai", now); ok {
-				if exhausted {
-					a.QuotaExhausted = true
-					a.QuotaResetAt = resetAt
-					a.QuotaExhaustedReason = formatQuotaExhaustedReason(loc, resetAt, now)
-				}
-				return a
+	// Members whose external billing pool is mirrored by a standalone quota card
+	// (the "zai" GLM Coding Plan probe and the usage-monitor "um-*" mirrors) reflect
+	// that card so the roster agrees with the usage dashboard. accounts keeps the
+	// (adapter, model route) → card mapping; unmapped adapters fall through to the
+	// probe/backoff paths below. A readable card stays authoritative and
+	// short-circuits the remaining paths — the precedence the zai path always had.
+	if card := accounts.UsageCardProviderForAgent(adapter, a.Model); card != "" && s.quotas != nil {
+		if exhausted, resetAt, ok := s.quotas.DirectCardExhaustion(card, now); ok {
+			if exhausted {
+				a.QuotaExhausted = true
+				a.QuotaResetAt = resetAt
+				a.QuotaExhaustedReason = formatQuotaExhaustedReason(loc, resetAt, now)
 			}
+			return a
 		}
 	}
 
