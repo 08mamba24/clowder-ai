@@ -9,6 +9,7 @@ import {
 } from "../lib/desktopHostSync";
 import {
   computeInboxPopoverPosition,
+  isPureQuotaStatusEntry,
   type InboxPendingEntry,
   type InboxPopoverPosition,
 } from "../lib/inbox";
@@ -285,60 +286,68 @@ function InboxPendingRow({
 }) {
   const { L, resolvedLocale } = useI18n();
   const isOtherHost = entry.hostId !== activeHostId;
-  return (
-    <div className={`inbox-item${isSelected ? " is-selected" : ""}`}>
-      <button
-        type="button"
-        className="inbox-item-jump"
-        disabled={!entry.topicId}
-        onClick={() => {
-          if (!entry.topicId) return;
-          onSelectEntry({
-            key: entry.key,
-            topicId: entry.topicId,
-            focusMessageId: entry.focusMessageId,
-            hostId: entry.hostId,
-            hostName: entry.hostName,
-          });
-        }}
-      >
-        <div className="inbox-item-top">
-          {agent && !isOtherHost ? (
-            <AgentAvatar agent={agent} size={AVATAR_SIZE.inline} />
-          ) : (
-            <span className={`inbox-avatar-fallback${entry.kind === "error" ? " is-error" : entry.kind === "quota" ? " is-quota" : ""}`}>
-              {entry.kind === "error" ? (
-                <AlertCircle size={11} />
-              ) : entry.kind === "quota" ? (
-                <Clock size={11} />
-              ) : isOtherHost ? (
-                entry.hostId === LOCAL_HOST_ID ? <Laptop size={11} /> : <Monitor size={11} />
-              ) : (
-                <Bell size={11} />
-              )}
-            </span>
-          )}
-          <span className="inbox-item-title">{entry.title}</span>
-          <span className="inbox-item-time">{formatRelativeTime(entry.timestamp, resolvedLocale)}</span>
-        </div>
-        <div className="inbox-item-meta">
-          {showHostBadge && (
-            <span className={`inbox-host-chip${isOtherHost ? " is-remote" : ""}`}>
-              {entry.hostId === LOCAL_HOST_ID ? <Laptop size={9.5} /> : <Monitor size={9.5} />}
-              <span>{entry.hostName}</span>
-            </span>
-          )}
-          <span className={`inbox-kind-chip ${KIND_CHIP_CLASS[entry.kind]}`}>
-            {entry.kind === "action" && <ShieldCheck size={10} />}
-            {entry.kind === "decision" && <CheckSquare size={10} />}
-            {entry.kind === "ping" && <Bell size={10} />}
-            {entry.kind === "error" && <AlertCircle size={10} />}
-            {entry.kind === "quota" && <Clock size={10} />}
-            {entry.badgeLabel}
+  const jumpable = Boolean(entry.topicId);
+  const content = (
+    <>
+      <div className="inbox-item-top">
+        {agent && !isOtherHost ? (
+          <AgentAvatar agent={agent} size={AVATAR_SIZE.inline} />
+        ) : (
+          <span className={`inbox-avatar-fallback${entry.kind === "error" ? " is-error" : entry.kind === "quota" ? " is-quota" : ""}`}>
+            {entry.kind === "error" ? (
+              <AlertCircle size={11} />
+            ) : entry.kind === "quota" ? (
+              <Clock size={11} />
+            ) : isOtherHost ? (
+              entry.hostId === LOCAL_HOST_ID ? <Laptop size={11} /> : <Monitor size={11} />
+            ) : (
+              <Bell size={11} />
+            )}
           </span>
-          <span className="inbox-item-topic">{entry.topicTitle}</span>
-        </div>
-      </button>
+        )}
+        <span className="inbox-item-title">{entry.title}</span>
+        <span className="inbox-item-time">{formatRelativeTime(entry.timestamp, resolvedLocale)}</span>
+      </div>
+      <div className="inbox-item-meta">
+        {showHostBadge && (
+          <span className={`inbox-host-chip${isOtherHost ? " is-remote" : ""}`}>
+            {entry.hostId === LOCAL_HOST_ID ? <Laptop size={9.5} /> : <Monitor size={9.5} />}
+            <span>{entry.hostName}</span>
+          </span>
+        )}
+        <span className={`inbox-kind-chip ${KIND_CHIP_CLASS[entry.kind]}`}>
+          {entry.kind === "action" && <ShieldCheck size={10} />}
+          {entry.kind === "decision" && <CheckSquare size={10} />}
+          {entry.kind === "ping" && <Bell size={10} />}
+          {entry.kind === "error" && <AlertCircle size={10} />}
+          {entry.kind === "quota" && <Clock size={10} />}
+          {entry.badgeLabel}
+        </span>
+        <span className="inbox-item-topic">{entry.topicTitle}</span>
+      </div>
+    </>
+  );
+  return (
+    <div className={`inbox-item${isSelected ? " is-selected" : ""}${jumpable ? "" : " is-static"}`}>
+      {jumpable ? (
+        <button
+          type="button"
+          className="inbox-item-jump"
+          onClick={() => {
+            onSelectEntry({
+              key: entry.key,
+              topicId: entry.topicId,
+              focusMessageId: entry.focusMessageId,
+              hostId: entry.hostId,
+              hostName: entry.hostName,
+            });
+          }}
+        >
+          {content}
+        </button>
+      ) : (
+        <div className="inbox-item-jump is-static">{content}</div>
+      )}
       {(entry.kind === "ping" || entry.kind === "error") && (
         <button
           type="button"
@@ -480,11 +489,12 @@ function useInboxDrawerItems(params: {
 
   const counts = useMemo(() => {
     if (tab === "pending") {
+      const actionable = pendingEntries.filter((e) => !isPureQuotaStatusEntry(e));
       return {
-        all: pendingEntries.length,
-        action: pendingEntries.filter((e) => e.kind === "action").length,
-        decision: pendingEntries.filter((e) => e.kind === "decision").length,
-        attention: pendingEntries.filter((e) => e.kind === "ping" || e.kind === "error" || e.kind === "quota").length,
+        all: actionable.length,
+        action: actionable.filter((e) => e.kind === "action").length,
+        decision: actionable.filter((e) => e.kind === "decision").length,
+        attention: actionable.filter((e) => e.kind === "ping" || e.kind === "error" || e.kind === "quota").length,
       };
     }
     return {

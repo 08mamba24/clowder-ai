@@ -124,3 +124,51 @@ func TestUsageMonitorCardCoversCodebuddyButNotBrokenCards(t *testing.T) {
 		t.Fatalf("um-codebuddy exhaustion must not leak onto qoder-cn members")
 	}
 }
+
+func TestRuntimeResetAtOverrideClearsAfterHealthyCardRefreshAndLagWindow(t *testing.T) {
+	t.Parallel()
+	qs := usage.NewQuotaService(nil)
+	t.Cleanup(qs.Close)
+	srv := &Server{quotas: qs}
+	agent := store.Agent{ID: "lupo", Name: "lupo", DisplayName: "露珀", Adapter: "qoder-cn", Model: "qfmodel", Available: true}
+
+	recordedAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	resetAt := recordedAt.Add(21 * 24 * time.Hour)
+	exhaustions := map[agentQuotaFailureKey]agentQuotaExhaustion{
+		memberQuotaFailureKey(agent): {
+			recordedAt: recordedAt,
+			expiresAt:  resetAt,
+			resetAt:    &resetAt,
+		},
+	}
+	healthy := func(used float64) usage.QuotaCard {
+		return usage.QuotaCard{
+			Provider: "um-qoder", Name: "Qoder", Account: "usage-monitor",
+			Windows: []usage.QuotaWindow{{Name: "积分", UsedPercent: used}},
+		}
+	}
+
+	// A healthy mirror read before the runtime failure is stale inside the lag window,
+	// so the explicit upstream resetAt still wins for that brief window.
+	qs.SeedDirectCard(healthy(20), recordedAt.Add(-2*time.Minute))
+	got := srv.evaluateSingleAgentQuota(agent, i18n.LocaleZhCN, recordedAt.Add(5*time.Minute), exhaustions)
+	if !got.QuotaExhausted || got.QuotaResetAt == nil || !got.QuotaResetAt.Equal(resetAt) {
+		t.Fatalf("expected runtime resetAt to override stale healthy card inside lag window, got %+v", got)
+	}
+
+	// A healthy card refreshed after the failure (e.g. vendor top-up) clears exhaustion
+	// immediately even though the parsed resetAt is weeks away.
+	qs.SeedDirectCard(healthy(15), recordedAt.Add(2*time.Minute))
+	got = srv.evaluateSingleAgentQuota(agent, i18n.LocaleZhCN, recordedAt.Add(3*time.Minute), exhaustions)
+	if got.QuotaExhausted || got.QuotaResetAt != nil {
+		t.Fatalf("expected refreshed healthy card to clear runtime exhaustion, got %+v", got)
+	}
+
+	// Even when a stale healthy snapshot is never refreshed, the runtime override is
+	// capped to the lag window and must not mask the healthy card for the whole resetAt.
+	qs.SeedDirectCard(healthy(15), recordedAt.Add(-5*time.Minute))
+	got = srv.evaluateSingleAgentQuota(agent, i18n.LocaleZhCN, recordedAt.Add(16*time.Minute), exhaustions)
+	if got.QuotaExhausted || got.QuotaResetAt != nil {
+		t.Fatalf("expected runtime override to expire after card lag window, got %+v", got)
+	}
+}

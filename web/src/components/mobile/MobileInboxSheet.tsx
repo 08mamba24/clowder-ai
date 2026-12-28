@@ -116,26 +116,36 @@ function MobileInboxPendingList({
       {entries.map((entry) => {
         const apr = entry.approval;
         const pending = apr?.status === "pending";
+        const jumpable = Boolean(entry.topicId);
         const jumpToEntry = () => {
           if (!entry.topicId) return;
           onSelectTopic(entry.topicId, entry.hostId, entry.focusMessageId);
         };
+        const topContent = (
+          <>
+            <span className="m-inbox-host">
+              {entry.hostName} · {entry.topicTitle}
+            </span>
+            <span
+              className={
+                pending
+                  ? "m-inbox-topic-link"
+                  : `m-inbox-kind${entry.kind === "error" ? " is-err" : ""}`
+              }
+            >
+              {pending ? L("进入话题 ›", "Open topic ›") : entry.badgeLabel}
+            </span>
+          </>
+        );
         return (
-          <div key={`${entry.hostId}:${entry.key}`} className="m-inbox-card">
-            <button type="button" className="m-inbox-card-top" disabled={!entry.topicId} onClick={jumpToEntry}>
-              <span className="m-inbox-host">
-                {entry.hostName} · {entry.topicTitle}
-              </span>
-              <span
-                className={
-                  pending
-                    ? "m-inbox-topic-link"
-                    : `m-inbox-kind${entry.kind === "error" ? " is-err" : ""}`
-                }
-              >
-                {pending ? L("进入话题 ›", "Open topic ›") : entry.badgeLabel}
-              </span>
-            </button>
+          <div key={`${entry.hostId}:${entry.key}`} className={`m-inbox-card${jumpable ? "" : " is-static"}`}>
+            {jumpable ? (
+              <button type="button" className="m-inbox-card-top" onClick={jumpToEntry}>
+                {topContent}
+              </button>
+            ) : (
+              <div className="m-inbox-card-top is-static">{topContent}</div>
+            )}
             {pending ? (
               <InlineApprovalCard
                 hostId={entry.hostId}
@@ -144,10 +154,12 @@ function MobileInboxPendingList({
                 agents={entry.hostId === activeHostId ? agents : []}
                 onResolve={(_, body) => onResolve(entry, body)}
               />
-            ) : (
-              <button type="button" className="m-inbox-card-title" disabled={!entry.topicId} onClick={jumpToEntry}>
+            ) : jumpable ? (
+              <button type="button" className="m-inbox-card-title" onClick={jumpToEntry}>
                 {entry.title}
               </button>
+            ) : (
+              <div className="m-inbox-card-title is-static">{entry.title}</div>
             )}
           </div>
         );

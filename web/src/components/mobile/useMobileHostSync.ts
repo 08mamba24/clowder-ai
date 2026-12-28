@@ -28,7 +28,7 @@ import {
   syncDocumentLang,
   writeCachedLocale,
 } from "../../lib/i18n";
-import { buildInboxPendingEntries } from "../../lib/inbox";
+import { buildInboxPendingEntries, countActionableInboxEntries } from "../../lib/inbox";
 import { applyGroupWorkingUpdate } from "../../lib/mobileFriends";
 import { loadMobileHostAppearance } from "../../lib/mobileHostAppearance";
 import { MobileStartupStream } from "../../lib/mobileStartupStream";
@@ -651,7 +651,7 @@ export function useMobileHostSync({
   const readyAgents = useMemo(() => agents.filter((a) => isAgentReady(a)), [agents]);
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const totalPendingCount = useMemo(
-    () => Object.values(pendingByHost).reduce((acc, arr) => acc + arr.length, 0),
+    () => Object.values(pendingByHost).reduce((acc, arr) => acc + countActionableInboxEntries(arr), 0),
     [pendingByHost],
   );
 

@@ -318,6 +318,61 @@ func (e *Engine) takeDeferredOutbox(ctx context.Context, id string) (DeferredOut
 	return found, true
 }
 
+func (e *Engine) purgeDeferredOutboxForTopic(ctx context.Context, topicID string) {
+	if e == nil || e.store == nil {
+		return
+	}
+	topicID = strings.TrimSpace(topicID)
+	if topicID == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.deferredOutboxMu.Lock()
+	entries, err := e.loadDeferredOutboxLocked(ctx)
+	if err != nil {
+		e.deferredOutboxMu.Unlock()
+		return
+	}
+	kept := make([]DeferredOutboxEntry, 0, len(entries))
+	removed := make([]DeferredOutboxEntry, 0)
+	for _, entry := range entries {
+		if entry.TopicID == topicID {
+			removed = append(removed, entry)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if len(removed) == 0 {
+		e.deferredOutboxMu.Unlock()
+		return
+	}
+	if err := e.saveDeferredOutboxLocked(ctx, kept); err != nil {
+		e.deferredOutboxMu.Unlock()
+		applog.Warn("engine", "quota_outbox.purge_failed", "topic", applog.ShortID(topicID), "err", err)
+		return
+	}
+	for _, entry := range removed {
+		if timer := e.deferredOutboxTimers[entry.ID]; timer != nil {
+			timer.Stop()
+			delete(e.deferredOutboxTimers, entry.ID)
+		}
+	}
+	e.deferredOutboxMu.Unlock()
+	applog.Info("engine", "quota_outbox.purged", "topic", applog.ShortID(topicID), "count", len(removed), "reason", "topic stopped")
+}
+
+func (e *Engine) purgeDeferredStateForStoppedTopic(topicID string) {
+	topicID = strings.TrimSpace(topicID)
+	if e == nil || topicID == "" {
+		return
+	}
+	ctx := context.Background()
+	e.purgeDeferredOutboxForTopic(ctx, topicID)
+	e.purgeQuotaParkedTurnsForTopic(ctx, topicID)
+}
+
 // ListDeferredOutbox returns the current deferred delivery queue snapshot.
 func (e *Engine) ListDeferredOutbox(ctx context.Context) []DeferredOutboxEntry {
 	if e == nil || e.store == nil {

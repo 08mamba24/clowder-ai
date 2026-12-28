@@ -9,8 +9,10 @@ import {
 } from "../src/lib/desktopBridge.ts";
 import {
   buildInboxPendingEntries,
+  countActionableInboxEntries,
   countUnreadBadgeTopics,
   formatDocumentTitleWithBadge,
+  isPureQuotaStatusEntry,
   resolveTopicAttentionTargets,
   resolveTopicPrimaryAttentionMessageId,
   topicNeedsReadSync,
@@ -86,6 +88,42 @@ test("buildInboxPendingEntries aggregates quota pools into one quota card per po
   assert.equal(entries[0].badgeLabel, "额度");
   assert.equal(entries[1].topicId, "");
   assert.equal(entries[1].quotaPool?.label, "智谱 GLM");
+  assert.equal(isPureQuotaStatusEntry(entries[0]), false);
+  assert.equal(isPureQuotaStatusEntry(entries[1]), true);
+  assert.equal(countActionableInboxEntries(entries), 2);
+});
+
+test("pure quota status cards stay listed but do not keep unread badges lit", () => {
+  const purePool = {
+    pool: "zai",
+    label: "智谱 GLM",
+    memberCount: 1,
+    exhaustedCount: 1,
+    deferredCount: 0,
+    members: [{ agentId: "c", agentName: "素狸", exhausted: true }],
+    summary: "1/1 位成员额度耗尽",
+    updatedAt: "2026-12-28T09:00:00Z",
+  };
+  const deferredPool = {
+    pool: "um-qianwen",
+    label: "千问 QTP",
+    memberCount: 2,
+    exhaustedCount: 2,
+    deferredCount: 1,
+    members: [
+      { agentId: "a", agentName: "云墨", exhausted: true },
+      { agentId: "b", agentName: "银珀", exhausted: true },
+    ],
+    summary: "2/2 位成员额度耗尽 · 1 项任务已顺延自动送达",
+    topicId: "t-quota",
+    updatedAt: "2026-12-28T10:00:00Z",
+  };
+
+  const entries = buildInboxPendingEntries([], [], [purePool, deferredPool]);
+  assert.deepEqual(entries.map((e) => e.key), ["quota:um-qianwen", "quota:zai"]);
+  assert.equal(countUnreadBadgeTopics([], [], { quotaPools: [purePool] }), 0);
+  assert.equal(countUnreadBadgeTopics([], [], { quotaPools: [deferredPool] }), 1);
+  assert.equal(countUnreadBadgeTopics([], [], { quotaPools: [purePool, deferredPool] }), 1);
 });
 
 test("resolveTopicAttentionTargets prioritizes newest pending approvals, attentionMessageId, and timeline fallbacks", () => {

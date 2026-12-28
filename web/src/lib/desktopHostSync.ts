@@ -1,5 +1,9 @@
 import type { Approval, InboxQuotaPool, InboxSnapshot, Topic } from "./api.ts";
-import { buildInboxPendingEntries, type InboxPendingEntry } from "./inbox.ts";
+import {
+  buildInboxPendingEntries,
+  countActionableInboxEntries,
+  type InboxPendingEntry,
+} from "./inbox.ts";
 import { relayClient, type RelayHostState } from "./relayClient.ts";
 
 export const LOCAL_HOST_ID = "";
@@ -149,15 +153,16 @@ export function mergeCrossHostPendingEntries(params: {
   }));
 
   const countByHost: Record<string, number> = {
-    [activeHostId]: activeEntries.length,
+    [activeHostId]: countActionableInboxEntries(activeEntries),
   };
   let otherHostsCount = 0;
   const combined: CrossHostInboxEntry[] = [...activeEntries];
 
   for (const [hostId, list] of Object.entries(otherHostsEntries)) {
     if (hostId === activeHostId) continue;
-    countByHost[hostId] = list.length;
-    otherHostsCount += list.length;
+    const actionableCount = countActionableInboxEntries(list);
+    countByHost[hostId] = actionableCount;
+    otherHostsCount += actionableCount;
     combined.push(...list);
   }
 
@@ -169,7 +174,7 @@ export function mergeCrossHostPendingEntries(params: {
   return {
     entries: filtered,
     countByHost,
-    totalCount: combined.length,
+    totalCount: countActionableInboxEntries(combined),
     otherHostsCount,
   };
 }

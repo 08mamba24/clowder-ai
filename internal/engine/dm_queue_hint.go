@@ -61,6 +61,20 @@ func (e *Engine) noteDMQueueFull(topicID, targetAgentID, fromAgentName, sourceMs
 	)
 }
 
+func (e *Engine) dmQueueTargetLabel(targetAgentID string) string {
+	if e == nil || e.store == nil || targetAgentID == "" {
+		return targetAgentID
+	}
+	ag, err := e.store.GetAgent(context.Background(), targetAgentID)
+	if err != nil {
+		return targetAgentID
+	}
+	if name := strings.TrimSpace(ag.DisplayName); name != "" {
+		return name
+	}
+	return targetAgentID
+}
+
 func (e *Engine) flushDMQueueHint(topicID string) {
 	e.dmQueueHintMu.Lock()
 	st := e.dmQueueHints[topicID]
@@ -79,7 +93,7 @@ func (e *Engine) flushDMQueueHint(topicID string) {
 	sort.Strings(targetKeys)
 	targetParts := make([]string, 0, len(targetKeys))
 	for _, k := range targetKeys {
-		targetParts = append(targetParts, fmt.Sprintf("@%s×%d", k, st.targets[k]))
+		targetParts = append(targetParts, fmt.Sprintf("@%s×%d", e.dmQueueTargetLabel(k), st.targets[k]))
 	}
 	senderKeys := make([]string, 0, len(st.senders))
 	for k := range st.senders {

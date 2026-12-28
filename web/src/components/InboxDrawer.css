@@ -109,6 +109,12 @@
   background: var(--hover);
 }
 
+.inbox-item.is-static,
+.inbox-item.is-static:hover {
+  background: transparent;
+  cursor: default;
+}
+
 .inbox-item.is-selected {
   background: var(--selected);
 }

@@ -763,6 +763,11 @@
   text-align: left;
 }
 
+.m-inbox-card-top.is-static,
+.m-inbox-card-title.is-static {
+  cursor: default;
+}
+
 .m-inbox-host {
   font-size: 0.82143rem;
   color: var(--ink-3);

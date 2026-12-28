@@ -311,13 +311,9 @@ func (e *Engine) cancelSlots(topicID, agentID string) {
 		}
 	}
 	e.mu.Unlock()
-}
-
-func (e *Engine) bumpStopEpochLocked(topicID string) {
-	if e.slotCoord.topicStopEpoch == nil {
-		e.slotCoord.topicStopEpoch = map[string]uint64{}
+	if agentID == "" && topicID != "" {
+		e.purgeDeferredStateForStoppedTopic(topicID)
 	}
-	e.slotCoord.topicStopEpoch[topicID]++
 }
 
 func (e *Engine) interruptQueueLocked(s *agentSlot) {
@@ -665,6 +661,7 @@ func (e *Engine) stopRunning(topicID, agentID string, keepQueue bool) error {
 	}
 	remote := map[bridgeTarget]bool{}
 	disable := map[string]bool{}
+	stoppedTopics := map[string]bool{}
 	runs := e.runningLocked()
 	// An explicit stop also fences queue materialization before a slot exists.
 	if topicID != "" && runs[topicID] == nil {
@@ -679,6 +676,7 @@ func (e *Engine) stopRunning(topicID, agentID string, keepQueue bool) error {
 		waitingLead := lead && targetChannel == "" && run.Waiting
 		if agentID == "" {
 			e.bumpStopEpochLocked(id)
+			stoppedTopics[id] = true
 		} else if targetChannel == "" && !waitingLead {
 			continue
 		}
@@ -719,6 +717,9 @@ func (e *Engine) stopRunning(topicID, agentID string, keepQueue bool) error {
 		}
 	}
 	e.mu.Unlock()
+	for id := range stoppedTopics {
+		e.purgeDeferredStateForStoppedTopic(id)
+	}
 	var err error
 	// Slot drain settles active runs. Never write a snapshot's status over a later turn.
 	for _, id := range pause {

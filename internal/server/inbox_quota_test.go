@@ -78,3 +78,56 @@ func TestInboxQuotaPoolsAggregateMembersDeferredAndReset(t *testing.T) {
 		t.Fatalf("unexpected members: %+v", pool.Members)
 	}
 }
+
+func TestInboxQuotaPoolUpdatedAtUsesLatestDeferredAndSkipsNonCallable(t *testing.T) {
+	t.Parallel()
+	srv, st, _, _ := newTestServer(t,
+		store.Agent{ID: "q-on", Name: "q-on", DisplayName: "QOn", Adapter: "deepseek", Model: "deepseek-chat", Available: true},
+		store.Agent{ID: "q-off", Name: "q-off", DisplayName: "QOff", Adapter: "deepseek", Model: "deepseek-chat", Available: false},
+	)
+	ctx := context.Background()
+	t1 := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	t2 := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	manifest, err := json.Marshal(map[string]any{
+		"version": 1,
+		"entries": []map[string]any{
+			{
+				"id": "obx-old", "kind": "dm", "targetAgentId": "q-on",
+				"targetAgentName": "QOn", "topicId": "topic-old",
+				"nextAttemptAt": t1.Format(time.RFC3339),
+				"createdAt":     t1.Format(time.RFC3339),
+			},
+			{
+				"id": "obx-new", "kind": "dm", "targetAgentId": "q-on",
+				"targetAgentName": "QOn", "topicId": "topic-new",
+				"nextAttemptAt": t2.Format(time.RFC3339),
+				"createdAt":     t2.Format(time.RFC3339),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(ctx, engine.DeferredOutboxSettingKey, string(manifest)); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doReq(t, srv.Handler(), http.MethodGet, "/api/v1/inbox", nil, withLocal)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var snap struct {
+		QuotaPools []InboxQuotaPool `json:"quotaPools"`
+	}
+	mustDecodeJSON(t, rec.Body.Bytes(), &snap)
+	if len(snap.QuotaPools) != 1 {
+		t.Fatalf("expected one active quota pool, got %+v", snap.QuotaPools)
+	}
+	pool := snap.QuotaPools[0]
+	if pool.MemberCount != 1 || pool.DeferredCount != 2 || len(pool.Members) != 1 || pool.Members[0].AgentID != "q-on" {
+		t.Fatalf("disabled members must be excluded from pool denominator/members: %+v", pool)
+	}
+	if !pool.UpdatedAt.Equal(t2) {
+		t.Fatalf("pool UpdatedAt=%v want latest deferred createdAt %v (not member CreatedAt)", pool.UpdatedAt, t2)
+	}
+}

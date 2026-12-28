@@ -88,6 +88,70 @@ test("mergeCrossHostPendingEntries merges active and remote pending entries, cou
   assert.equal(onlyWin.totalCount, 3);
 });
 
+test("mergeCrossHostPendingEntries keeps pure quota cards visible without counting them as pending actions", () => {
+  const purePool = {
+    pool: "zai",
+    label: "智谱 GLM",
+    memberCount: 1,
+    exhaustedCount: 1,
+    deferredCount: 0,
+    members: [{ agentId: "c", agentName: "素狸", exhausted: true }],
+    summary: "1/1 位成员额度耗尽",
+    updatedAt: "2026-12-28T09:00:00Z",
+  };
+  const deferredPool = {
+    pool: "um-qianwen",
+    label: "千问 QTP",
+    memberCount: 1,
+    exhaustedCount: 1,
+    deferredCount: 1,
+    members: [{ agentId: "a", agentName: "云墨", exhausted: true }],
+    summary: "1/1 位成员额度耗尽 · 1 项任务已顺延自动送达",
+    topicId: "t-quota",
+    updatedAt: "2026-12-28T10:00:00Z",
+  };
+  const remotePure: CrossHostInboxEntry = {
+    key: "quota:remote-zai",
+    kind: "quota",
+    topicId: "",
+    topicTitle: "智谱 GLM",
+    title: "1/1 位成员额度耗尽",
+    badgeLabel: "Quota",
+    timestamp: "2026-12-28T08:00:00Z",
+    quotaPool: purePool,
+    hostId: "win-dev-1",
+    hostName: "fnos-win11",
+  };
+  const remoteAction: CrossHostInboxEntry = {
+    key: "ping:remote-t1",
+    kind: "ping",
+    topicId: "remote-t1",
+    topicTitle: "Remote topic",
+    title: "Needs reply",
+    badgeLabel: "@ Me",
+    timestamp: "2026-12-28T11:00:00Z",
+    hostId: "win-dev-1",
+    hostName: "fnos-win11",
+  };
+
+  const merged = mergeCrossHostPendingEntries({
+    activeHostId: LOCAL_HOST_ID,
+    activeHostName: "Mac Mini",
+    activePendingApprovals: [],
+    activeTopics: [],
+    activeQuotaPools: [purePool, deferredPool],
+    otherHostsEntries: { "win-dev-1": [remotePure, remoteAction] },
+  });
+
+  assert.deepEqual(
+    merged.entries.map((e) => e.key).sort(),
+    ["ping:remote-t1", "quota:remote-zai", "quota:um-qianwen", "quota:zai"],
+  );
+  assert.equal(merged.totalCount, 2);
+  assert.equal(merged.otherHostsCount, 1);
+  assert.deepEqual(merged.countByHost, { [LOCAL_HOST_ID]: 1, "win-dev-1": 1 });
+});
+
 test("pickNextDesktopHostId cycles local and online hosts while skipping offline hosts", () => {
   const hosts = [
     { deviceId: "win-1", online: true },

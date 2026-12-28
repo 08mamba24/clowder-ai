@@ -9,7 +9,10 @@ import (
 
 var (
 	quotaResetDateTimeRe = regexp.MustCompile(
-		`(\d{4}[-/]\d{1,2}[-/]\d{1,2}[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)`,
+		`(?i)(\d{4}[-/]\d{1,2}[-/]\d{1,2}[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*(?:UTC|GMT|Z|[+-]\d{2}:?\d{2}))?)`,
+	)
+	quotaResetTrailingZoneRe = regexp.MustCompile(
+		`(?i)\s*(UTC|GMT|Z|[+-]\d{2}:?\d{2})\s*$`,
 	)
 	quotaResetMonthDayRe = regexp.MustCompile(
 		`(\d{1,2})月(\d{1,2})日?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?`,
@@ -134,28 +137,22 @@ func parseQuotaResetDateTime(raw string, loc *time.Location) (time.Time, bool) {
 	if len(s) < 16 {
 		return time.Time{}, false
 	}
-	if strings.ContainsAny(s, "Zz") || strings.Contains(s, "+") || (strings.Contains(s, "-") && len(s) > 19 && strings.ContainsAny(s[19:], "+-")) {
-		// Normalize "YYYY-MM-DD HH:MM:SS+0800" to RFC3339-friendly form.
-		norm := strings.Replace(s, " ", "T", 1)
-		if re := regexp.MustCompile(`([+-]\d{2})(\d{2})$`); re.MatchString(norm) {
-			norm = re.ReplaceAllString(norm, "$1:$2")
-		}
-		norm = strings.Replace(strings.Replace(norm, "z", "Z", 1), "t", "T", 1)
-		if t, err := time.Parse(time.RFC3339Nano, norm); err == nil {
-			return t, true
-		}
-		if t, err := time.Parse(time.RFC3339, norm); err == nil {
-			return t, true
+	zone := loc
+	wall := s
+	if m := quotaResetTrailingZoneRe.FindStringSubmatchIndex(s); len(m) >= 4 {
+		if z, ok := quotaResetZone(s[m[2]:m[3]], loc); ok {
+			zone = z
+			wall = strings.TrimSpace(s[:m[0]])
 		}
 	}
-	norm := strings.Replace(s, "T", " ", 1)
+	norm := strings.Replace(strings.Replace(wall, "T", " ", 1), "t", " ", 1)
 	layouts := []string{
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05",
 		"2006-01-02 15:04",
 	}
 	for _, layout := range layouts {
-		if t, err := time.ParseInLocation(layout, norm, loc); err == nil {
+		if t, err := time.ParseInLocation(layout, norm, zone); err == nil {
 			return t, true
 		}
 	}

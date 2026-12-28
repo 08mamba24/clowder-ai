@@ -390,3 +390,174 @@ func TestDMQueueFullHintMergesBurst(t *testing.T) {
 		t.Fatalf("expected exactly one merged DM queue notice, got %d", noticeCount)
 	}
 }
+
+func TestMixedParallelHandoffDoesNotWakeCoordinatorTwice(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	var mu sync.Mutex
+	claudeCalls := 0
+	geminiCalls := 0
+	var topicID string
+	var exhausted atomic.Bool
+	exhausted.Store(true)
+	eng, st := setupEngineWithSelf(t, func(eng *Engine, _ context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		switch req.AgentID {
+		case "claude":
+			mu.Lock()
+			claudeCalls++
+			call := claudeCalls
+			mu.Unlock()
+			if call == 1 {
+				if _, err := eng.QueueHandoff(ctx, QueueHandoffInput{
+					TopicID: topicID, FromAgentID: "claude", Targets: []string{"codex", "gemini"},
+					Goal: "各自核验", ThenNotify: "claude", Parallel: true,
+				}); err != nil {
+					t.Errorf("QueueHandoff mixed parallel failed: %v", err)
+				}
+			}
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "已收口"})
+		case "codex":
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "codex ok"})
+		case "gemini":
+			mu.Lock()
+			geminiCalls++
+			mu.Unlock()
+			emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "gemini ok"})
+		}
+	})
+	t.Cleanup(eng.stopDeferredOutboxTimers)
+	eng.SetAgentReadinessResolver(func(_ context.Context, agents []store.Agent) []store.Agent {
+		out := append([]store.Agent(nil), agents...)
+		if exhausted.Load() {
+			for i := range out {
+				if out[i].ID == "gemini" {
+					out[i].QuotaExhausted = true
+					out[i].QuotaExhaustedReason = "额度已耗尽"
+				}
+			}
+		}
+		return out
+	})
+	tp := mustTopic(t, st, store.Topic{Title: "mixed-parallel-then", LeadAgentID: "claude"})
+	topicID = tp.ID
+
+	mustPostWait(t, eng, tp.ID, "@claude 开始并行")
+	waitUntil(t, 3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return claudeCalls == 2
+	}, "coordinator wake after available target")
+	eng.Wait()
+	entries := eng.ListDeferredOutbox(ctx)
+	if len(entries) != 1 || entries[0].TargetAgentID != "gemini" {
+		t.Fatalf("expected deferred gemini entry, got %+v", entries)
+	}
+	if entries[0].ThenNotify != "" {
+		t.Fatalf("mixed parallel deferred target must drop ThenNotify to avoid duplicate wake, got %q", entries[0].ThenNotify)
+	}
+
+	exhausted.Store(false)
+	eng.FlushDeferredOutboxForAgent(ctx, "gemini")
+	waitUntil(t, 3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return geminiCalls == 1 && len(eng.ListDeferredOutbox(ctx)) == 0
+	}, "deferred gemini delivery")
+	eng.Wait()
+	mu.Lock()
+	claudeFinal := claudeCalls
+	mu.Unlock()
+	if claudeFinal != 2 {
+		t.Fatalf("coordinator must not be woken again by deferred target, got %d calls", claudeFinal)
+	}
+}
+
+func TestTopicStopPurgesDeferredOutboxAndParkedTurnsImmediately(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	eng, st := setupTestEngineWithAgents(t, func(context.Context, runtime.RunRequest, func(runtime.Event)) {},
+		store.Agent{ID: "sender", Name: "sender", DisplayName: "Sender", Adapter: "mock", Available: true},
+		store.Agent{ID: "worker", Name: "worker", DisplayName: "Worker", Adapter: "mock", Available: true},
+	)
+	t.Cleanup(eng.stopDeferredOutboxTimers)
+	t.Cleanup(eng.stopQuotaParkTimers)
+	eng.SetAgentReadinessResolver(func(_ context.Context, agents []store.Agent) []store.Agent {
+		out := append([]store.Agent(nil), agents...)
+		for i := range out {
+			if out[i].ID == "worker" {
+				out[i].QuotaExhausted = true
+				out[i].QuotaExhaustedReason = "额度已耗尽"
+			}
+		}
+		return out
+	})
+
+	seedTopicState := func(title string) store.Topic {
+		tp := mustTopic(t, st, store.Topic{Title: title})
+		if _, err := eng.SendPeerDM(ctx, PeerDMInput{TopicID: tp.ID, FromAgentID: "sender", ToAgentID: "worker", Content: "顺延消息 " + title}); err != nil {
+			t.Fatal(err)
+		}
+		interrupted := createInterruptedPublicMessage(t, st, tp.ID)
+		turn := QuotaParkedTurn{
+			TopicID:              tp.ID,
+			AgentID:              "worker",
+			InterruptedMessageID: interrupted.ID,
+			ResetAt:              time.Now().UTC().Add(21 * 24 * time.Hour),
+			CreatedAt:            time.Now().UTC(),
+		}
+		if err := eng.enqueueQuotaParkedTurn(ctx, turn); err != nil {
+			t.Fatal(err)
+		}
+		return tp
+	}
+
+	stopped := seedTopicState("stop-purge")
+	archived := seedTopicState("archive-purge")
+	if got := len(eng.ListDeferredOutbox(ctx)); got != 2 {
+		t.Fatalf("expected two deferred entries before stop, got %d", got)
+	}
+
+	eng.Cancel(stopped.ID, "")
+	if got := len(eng.ListDeferredOutbox(ctx)); got != 1 || eng.ListDeferredOutbox(ctx)[0].TopicID != archived.ID {
+		t.Fatalf("Cancel must purge only stopped topic deferred entries, got %+v", eng.ListDeferredOutbox(ctx))
+	}
+	turns, err := eng.loadQuotaParkedTurnsLocked(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 || turns[0].TopicID != archived.ID {
+		t.Fatalf("Cancel must purge only stopped topic parked turns, got %+v", turns)
+	}
+
+	if _, err := eng.ArchiveTopic(ctx, archived.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(eng.ListDeferredOutbox(ctx)); got != 0 {
+		t.Fatalf("ArchiveTopic must purge deferred entries immediately, got %+v", eng.ListDeferredOutbox(ctx))
+	}
+	turns, err = eng.loadQuotaParkedTurnsLocked(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 0 {
+		t.Fatalf("ArchiveTopic must purge parked turns immediately, got %+v", turns)
+	}
+}
+
+func TestDMQueueFullHintUsesMemberDisplayName(t *testing.T) {
+	t.Parallel()
+	eng, st := setupTestEngineWithAgents(t, func(context.Context, runtime.RunRequest, func(runtime.Event)) {},
+		store.Agent{ID: "worker", Name: "worker", DisplayName: "墨橘", Adapter: "mock", Available: true},
+	)
+	tp := mustTopic(t, st, store.Topic{Title: "dm-hint-display-name"})
+	eng.noteDMQueueFull(tp.ID, "worker", "Sender", "m1")
+	waitUntil(t, 2*time.Second, func() bool {
+		msgs, _ := st.ListMessages(context.Background(), tp.ID, 0)
+		for _, m := range msgs {
+			if m.SenderType == store.SenderSystem && strings.Contains(m.Content, "@墨橘×1") {
+				return true
+			}
+		}
+		return false
+	}, "DM queue full notice uses display name")
+}

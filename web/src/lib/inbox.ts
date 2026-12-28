@@ -20,6 +20,27 @@ export interface InboxPendingEntry {
 }
 
 /**
+ * Quota pool cards with no deferred/actionable work are informational status
+ * only: they should remain visible in the inbox list but never keep unread or
+ * dock badges lit until the pool recovers.
+ */
+export function isPureQuotaStatusEntry(
+  entry: Pick<InboxPendingEntry, "kind" | "quotaPool">,
+): boolean {
+  return entry.kind === "quota" && (entry.quotaPool?.deferredCount ?? 0) <= 0;
+}
+
+export function countActionableInboxEntries(
+  entries: readonly Pick<InboxPendingEntry, "kind" | "quotaPool">[],
+): number {
+  let count = 0;
+  for (const entry of entries) {
+    if (!isPureQuotaStatusEntry(entry)) count += 1;
+  }
+  return count;
+}
+
+/**
  * Merges pending structured approvals with non-archived, non-group `needs_reply` / `error` topics.
  * Cat-group attention (`@me` pings / errors) stays in the sidebar Cat Groups section rather than
  * cluttering Inbox, while structured `approve` / `ask` cards raised inside a group still surface
@@ -211,6 +232,7 @@ export function countUnreadBadgeTopics(
 ): number {
   const keys = new Set<string>();
   for (const entry of buildInboxPendingEntries(pendingApprovals, topics, opts?.quotaPools ?? [])) {
+    if (isPureQuotaStatusEntry(entry)) continue;
     keys.add(entry.topicId || entry.key);
   }
   const activeViewed = opts?.activeViewedTopicId ?? null;

@@ -704,6 +704,13 @@ func (e *Engine) dequeueSlotTask(key slotKey, s *agentSlot) (queuedTask, context
 	return task, runCtx, cancel, true
 }
 
+func (e *Engine) bumpStopEpochLocked(topicID string) {
+	if e.slotCoord.topicStopEpoch == nil {
+		e.slotCoord.topicStopEpoch = map[string]uint64{}
+	}
+	e.slotCoord.topicStopEpoch[topicID]++
+}
+
 func (e *Engine) waitForPredecessorSlots(runCtx context.Context, key slotKey) bool {
 	for {
 		waitCh := e.remoteSlotDone(key)

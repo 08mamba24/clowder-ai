@@ -64,6 +64,39 @@ func TestParseQuotaResetAtAbsoluteRelativeAndTimezone(t *testing.T) {
 		}
 	})
 
+	t.Run("full date with space UTC timezone", func(t *testing.T) {
+		got, ok := ParseQuotaResetAt("quota exhausted; resets at 2027-01-18 16:00:00 UTC", now)
+		if !ok {
+			t.Fatal("expected parse success")
+		}
+		want := time.Date(2027, 1, 18, 16, 0, 0, 0, time.UTC)
+		if !got.Equal(want) {
+			t.Fatalf("got %v want %v (local +08 misread would be 08:00 UTC)", got, want)
+		}
+	})
+
+	t.Run("full date with space GMT timezone", func(t *testing.T) {
+		got, ok := ParseQuotaResetAt("quota exhausted; resets at 2027-01-18 16:00 GMT", now)
+		if !ok {
+			t.Fatal("expected parse success")
+		}
+		want := time.Date(2027, 1, 18, 16, 0, 0, 0, time.UTC)
+		if !got.Equal(want) {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	})
+
+	t.Run("full date with space offset timezone", func(t *testing.T) {
+		got, ok := ParseQuotaResetAt("quota exhausted; resets at 2027-01-18 16:00:00 +08:00", now)
+		if !ok {
+			t.Fatal("expected parse success")
+		}
+		want := time.Date(2027, 1, 18, 16, 0, 0, 0, time.FixedZone("+08:00", 8*3600))
+		if !got.Equal(want) {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	})
+
 	t.Run("month-day without year with UTC timezone", func(t *testing.T) {
 		got, ok := ParseQuotaResetAt("429 Your token-plan 1-month quota has been exhausted. The quota will reset at 01-18 16:00:00 UTC.", now)
 		if !ok {

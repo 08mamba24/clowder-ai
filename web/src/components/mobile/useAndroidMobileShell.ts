@@ -12,6 +12,7 @@ import {
   type AndroidNativeEvent,
   type AndroidSharePayload,
 } from "../../lib/androidBridge";
+import { countActionableInboxEntries } from "../../lib/inbox";
 import { relayClient, type RelayHostState } from "../../lib/relayClient";
 import { getTopicDisplayTitle } from "../../lib/topicTitle";
 import type {
@@ -146,7 +147,10 @@ function useAndroidAlertsAndKeepAlive(opts: UseAndroidMobileShellOptions) {
   useEffect(() => {
     if (!isAndroidApp()) return;
     const host = opts.activeHost;
-    const totalPending = Object.values(opts.pendingByHost).reduce((n, arr) => n + arr.length, 0);
+    const totalPending = Object.values(opts.pendingByHost).reduce(
+      (n, arr) => n + countActionableInboxEntries(arr),
+      0,
+    );
     if (!host) {
       updateAndroidKeepAliveStatus(
         opts.L("猫咖", "Clowder"),

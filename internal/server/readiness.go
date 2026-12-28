@@ -20,6 +20,11 @@ const (
 	// on probe-less adapters (e.g. delegated/plugin CLIs) escalate their short cooldown
 	// before resetting back to the initial probe window.
 	unverifiableQuotaBackoffWindow = 15 * time.Minute
+	// quotaRuntimeCardLagWindow caps how long a runtime parsed resetAt may override a
+	// readable healthy mirror card. Usage cards lag probes by a few minutes, but a parsed
+	// resetAt can be weeks out; beyond this window a healthy card (recharge/top-up)
+	// must clear the runtime exhaustion instead of staying masked until resetAt.
+	quotaRuntimeCardLagWindow = 15 * time.Minute
 )
 
 var defaultUnverifiableQuotaBackoff = []time.Duration{
@@ -153,8 +158,9 @@ func (s *Server) evaluateSingleAgentQuota(
 	// probe/backoff paths below. A readable card stays authoritative and
 	// short-circuits the remaining paths — the precedence the zai path always had.
 	cardReadable := false
+	var cardSnapshotAt time.Time
 	if card := accounts.UsageCardProviderForAgent(adapter, a.Model); card != "" && s.quotas != nil {
-		if exhausted, resetAt, ok := s.quotas.DirectCardExhaustion(card, now); ok {
+		if exhausted, resetAt, snapshotAt, ok := s.quotas.DirectCardExhaustionSnapshot(card, now); ok {
 			if exhausted {
 				a.QuotaExhausted = true
 				a.QuotaResetAt = resetAt
@@ -162,16 +168,23 @@ func (s *Server) evaluateSingleAgentQuota(
 				return a
 			}
 			cardReadable = true
+			cardSnapshotAt = snapshotAt
 		}
 	}
 	// A runtime failure that carried an explicit upstream reset time is fresher than a
 	// mirror quota card (usage cards lag 5-10 minutes), so it must not be masked by a
-	// still-readable card.
+	// still-readable card. The override is bounded to that lag window and never applies
+	// once a healthy card snapshot is newer than the failure (e.g. vendor top-up), so a
+	// long resetAt cannot keep an otherwise healthy member exhausted for weeks.
 	if cardReadable {
 		if rec, ok := runtimeExhaustions[memberQuotaFailureKey(a)]; ok && now.Before(rec.expiresAt) && !rec.provisional && rec.resetAt != nil && rec.resetAt.After(now) {
-			a.QuotaExhausted = true
-			a.QuotaResetAt = rec.resetAt
-			a.QuotaExhaustedReason = formatQuotaExhaustedReason(loc, rec.resetAt, now)
+			snapshotStale := cardSnapshotAt.IsZero() || !cardSnapshotAt.After(rec.recordedAt)
+			withinLag := !rec.recordedAt.IsZero() && !now.After(rec.recordedAt.Add(quotaRuntimeCardLagWindow))
+			if snapshotStale && withinLag {
+				a.QuotaExhausted = true
+				a.QuotaResetAt = rec.resetAt
+				a.QuotaExhaustedReason = formatQuotaExhaustedReason(loc, rec.resetAt, now)
+			}
 		}
 		return a
 	}

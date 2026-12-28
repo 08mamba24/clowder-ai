@@ -83,10 +83,14 @@ func (s *Server) buildInboxQuotaPools(ctx context.Context) ([]InboxQuotaPool, er
 	}
 	deferredByAgent := map[string]int{}
 	deferredTopicByAgent := map[string]string{}
+	deferredUpdatedByAgent := map[string]time.Time{}
 	for _, entry := range deferred {
 		deferredByAgent[entry.TargetAgentID]++
 		if _, ok := deferredTopicByAgent[entry.TargetAgentID]; !ok && strings.TrimSpace(entry.TopicID) != "" {
 			deferredTopicByAgent[entry.TargetAgentID] = entry.TopicID
+		}
+		if entry.CreatedAt.After(deferredUpdatedByAgent[entry.TargetAgentID]) {
+			deferredUpdatedByAgent[entry.TargetAgentID] = entry.CreatedAt
 		}
 	}
 
@@ -95,10 +99,14 @@ func (s *Server) buildInboxQuotaPools(ctx context.Context) ([]InboxQuotaPool, er
 		loc = s.store.GetResolvedLocale(ctx)
 	}
 	now := time.Now().UTC()
+	runtimeExhaustions := s.snapshotQuotaExhaustions(now)
 	poolOrder := []string{}
 	pools := map[string]*InboxQuotaPool{}
 
 	for _, ag := range evaluated {
+		if !ag.IsCallable() {
+			continue
+		}
 		key, label := inboxQuotaPoolIdentity(ag)
 		p, ok := pools[key]
 		if !ok {
@@ -131,8 +139,17 @@ func (s *Server) buildInboxQuotaPools(ctx context.Context) ([]InboxQuotaPool, er
 				p.TopicID = deferredTopicByAgent[ag.ID]
 			}
 		}
-		if !ag.CreatedAt.IsZero() && ag.CreatedAt.After(p.UpdatedAt) {
-			p.UpdatedAt = ag.CreatedAt
+		if ag.QuotaExhausted {
+			eventAt := now
+			if rec, ok := runtimeExhaustions[memberQuotaFailureKey(ag)]; ok && !rec.recordedAt.IsZero() {
+				eventAt = rec.recordedAt.UTC()
+			}
+			if eventAt.After(p.UpdatedAt) {
+				p.UpdatedAt = eventAt
+			}
+		}
+		if deferredAt := deferredUpdatedByAgent[ag.ID]; deferredAt.After(p.UpdatedAt) {
+			p.UpdatedAt = deferredAt.UTC()
 		}
 	}
 

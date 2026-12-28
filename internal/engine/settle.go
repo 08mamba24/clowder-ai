@@ -304,8 +304,15 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 			e.resetEndlessNoToolStreak(topicID)
 			available, exhausted := e.splitExhaustedTargets(context.Background(), reply.Action.Targets)
 			if len(exhausted) > 0 {
+				// Available targets already wake `then` when they finish (single return or
+				// parallel barrier). Deferred targets must not carry ThenNotify too, or the
+				// coordinator would be woken a second time when recovery delivers them.
+				deferredThen := then
+				if len(available) > 0 {
+					deferredThen = ""
+				}
 				for _, target := range exhausted {
-					if _, dErr := e.deferHandoffTarget(context.Background(), topicID, speaker, reply, *reply.Action, target, ModeIdeate, then, reply.HopDepth+1); dErr != nil {
+					if _, dErr := e.deferHandoffTarget(context.Background(), topicID, speaker, reply, *reply.Action, target, ModeIdeate, deferredThen, reply.HopDepth+1); dErr != nil {
 						e.reportDeliveryFailure(topicID, fmt.Sprintf("顺延交接 @%s 失败", target.ID), dErr, speaker.ID)
 					}
 				}

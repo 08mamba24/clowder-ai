@@ -9,6 +9,7 @@ import {
 } from "../lib/desktopBridge";
 import {
   buildInboxPendingEntries,
+  countActionableInboxEntries,
   countUnreadBadgeTopics,
   formatDocumentTitleWithBadge,
 } from "../lib/inbox";
@@ -181,7 +182,7 @@ export function useDesktopWindowAndBadges({
   const { windowFocused, windowFocusedRef } = useWindowFocusAndShortcuts(onToggleSearch);
 
   const inboxPendingCount = useMemo(
-    () => buildInboxPendingEntries(pendingApprovals, topics, quotaPools).length,
+    () => countActionableInboxEntries(buildInboxPendingEntries(pendingApprovals, topics, quotaPools)),
     [pendingApprovals, topics, quotaPools],
   );
   const activeViewedTopicId = windowFocused && viewingActiveChat ? activeTopicId : null;

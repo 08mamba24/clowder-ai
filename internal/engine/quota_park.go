@@ -195,6 +195,52 @@ func (e *Engine) removeQuotaParkedTurn(ctx context.Context, key slotKey) {
 	_ = e.saveQuotaParkedTurnsLocked(ctx, out)
 }
 
+func (e *Engine) purgeQuotaParkedTurnsForTopic(ctx context.Context, topicID string) {
+	if e == nil || e.store == nil {
+		return
+	}
+	topicID = strings.TrimSpace(topicID)
+	if topicID == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.quotaParkMu.Lock()
+	turns, err := e.loadQuotaParkedTurnsLocked(ctx)
+	if err != nil {
+		e.quotaParkMu.Unlock()
+		return
+	}
+	kept := make([]QuotaParkedTurn, 0, len(turns))
+	removed := make([]QuotaParkedTurn, 0)
+	for _, turn := range turns {
+		if turn.TopicID == topicID {
+			removed = append(removed, turn)
+			continue
+		}
+		kept = append(kept, turn)
+	}
+	if len(removed) == 0 {
+		e.quotaParkMu.Unlock()
+		return
+	}
+	if err := e.saveQuotaParkedTurnsLocked(ctx, kept); err != nil {
+		e.quotaParkMu.Unlock()
+		applog.Warn("engine", "quota_park.purge_failed", "topic", applog.ShortID(topicID), "err", err)
+		return
+	}
+	for _, turn := range removed {
+		key := quotaParkedKey(turn)
+		if timer := e.quotaParkTimers[key]; timer != nil {
+			timer.Stop()
+			delete(e.quotaParkTimers, key)
+		}
+	}
+	e.quotaParkMu.Unlock()
+	applog.Info("engine", "quota_park.purged", "topic", applog.ShortID(topicID), "count", len(removed), "reason", "topic stopped")
+}
+
 // RecoverQuotaParkedTurns reloads persisted parked turns after a restart and
 // schedules each to resume at its reset time (overdue entries resume promptly).
 func (e *Engine) RecoverQuotaParkedTurns(ctx context.Context) int {
