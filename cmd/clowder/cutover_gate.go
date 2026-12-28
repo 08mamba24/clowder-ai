@@ -27,8 +27,8 @@ import (
 //
 // 边界（2026-12-28 独立 review）：门禁身份锚定 CLOWDER_TOPIC_ID 环境变量，属防误用
 // 护栏而非对抗边界——进程可自清该变量，clowder start / service restart 亦可等效重启；
-// 策略路径锚定 UserHomeDir，未来启用账号隔离 HOME（Agent HOME 与数据目录不同源）时
-// 需改锚或同步放置策略文件，门禁对隔离 HOME 的 Agent 静默不启用。
+// 策略锚定 CLOWDER_DATA_PATH 目录（与 clowder.db 同目录，隔离 HOME 亦生效）；
+// 无该 env 时回退用户主目录 ~/.clowder-l/cutover.json。
 
 type cutoverPolicy struct {
 	AllowTopics []string `json:"allow_topics"`
@@ -48,7 +48,14 @@ func isCutoverGatedCommand(sub string) bool {
 	return false
 }
 
+// defaultCutoverPolicyPath 解析策略路径：CLOWDER_DATA_PATH 非空时锚定其所在目录
+// （与 clowder.db 同目录，猫 shell 必注入、人类终端没有，与 CLOWDER_TOPIC_ID 同一套
+// 身份信号，隔离 HOME 亦生效）；未注入时回退用户主目录。不读 --data flag：门禁判
+// 「谁在调」不判「调哪个库」。
 func defaultCutoverPolicyPath() (string, error) {
+	if v := strings.TrimSpace(os.Getenv("CLOWDER_DATA_PATH")); v != "" {
+		return filepath.Join(filepath.Dir(v), "cutover.json"), nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err

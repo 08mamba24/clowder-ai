@@ -131,6 +131,7 @@ func TestCutoverGateDefaultPathDisabledWithoutPolicy(t *testing.T) {
 		t.Skip("HOME override test is unix-specific")
 	}
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLOWDER_DATA_PATH", "") // 隔离宿主注入：本测须走 HOME 回退锚
 	t.Setenv("CLOWDER_TOPIC_ID", "cccccccc-3333")
 	if rej := cutoverGateRejection("update"); rej != nil {
 		t.Fatalf("expected allow when default policy file absent, got:\n%s", rej.message)
@@ -150,6 +151,7 @@ func TestCutoverGateEnvEntryAllowsSpawnChildInheritingEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	t.Setenv("CLOWDER_DATA_PATH", filepath.Join(home, ".clowder-l", "clowder.db")) // 锚定临时数据目录，与 HOME 回退同策略文件
 	// 模拟 spawn 子进程（spawnWaitIdleRestartHelper / restartUpdatedServerCold）
 	// 原样继承父进程 env 后重新走 dispatch：env 内白名单话题 → 放行。
 	t.Setenv("CLOWDER_TOPIC_ID", "dddddddd-4444")
@@ -168,6 +170,7 @@ func TestCutoverGateFailsClosedWithoutHomeDir(t *testing.T) {
 		t.Skip("HOME override test is unix-specific")
 	}
 	t.Setenv("HOME", "")
+	t.Setenv("CLOWDER_DATA_PATH", "") // 须清空：否则 env 锚短路，HOME 失败路径测不到
 	t.Setenv("CLOWDER_TOPIC_ID", "")
 	if rej := cutoverGateRejection("stop"); rej == nil {
 		t.Fatal("expected fail-closed rejection when home dir is unavailable")
@@ -277,5 +280,49 @@ func TestCutoverGateAllBlankAllowListBehavesAsEmpty(t *testing.T) {
 	}
 	if !strings.Contains(rej.message, "allow_topics 为空") {
 		t.Fatalf("all-blank list must fall into empty-allowlist message:\n%s", rej.message)
+	}
+}
+
+func TestCutoverPolicyPathPrefersDataDirAnchor(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "nested")
+	t.Setenv("CLOWDER_DATA_PATH", filepath.Join(dataDir, "clowder.db"))
+	path, err := defaultCutoverPolicyPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dataDir, "cutover.json"); path != want {
+		t.Fatalf("policy should sit next to clowder.db: want %q, got %q", want, path)
+	}
+	// 方向验证：DATA_PATH 目录下的策略经默认入口生效（放行/拒绝各一次）。
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	policy := filepath.Join(dataDir, "cutover.json")
+	if err := os.WriteFile(policy, []byte(`{"allow_topics":["dddddddd-4444"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLOWDER_TOPIC_ID", "dddddddd-4444")
+	if rej := cutoverGateRejection("reload"); rej != nil {
+		t.Fatalf("expected allow via data-dir policy, got:\n%s", rej.message)
+	}
+	t.Setenv("CLOWDER_TOPIC_ID", "eeeeeeee-5555")
+	if rej := cutoverGateRejection("reload"); rej == nil {
+		t.Fatal("expected rejection via data-dir policy for foreign topic")
+	}
+}
+
+func TestCutoverPolicyPathFallsBackToHomeWithoutEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("HOME override test is unix-specific")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLOWDER_DATA_PATH", "") // 显式清空宿主注入：须回退主目录锚
+	path, err := defaultCutoverPolicyPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(home, ".clowder-l", "cutover.json"); path != want {
+		t.Fatalf("expected home fallback %q, got %q", want, path)
 	}
 }
