@@ -405,13 +405,14 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 					dispatchByTarget[dispatch.Target] = dispatch
 				}
 				for _, target := range available {
-					routed, _, routeErr := e.resolveHandoffTargetTopic(context.Background(), topicID, target)
+					routed, handoffGuest, routeErr := e.resolveHandoffTargetTopic(context.Background(), topicID, target)
 					if routeErr != nil {
 						e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", target), routeErr, speaker.ID)
+						allSameTopic = false
 						continue
 					}
 					routedTopics[target] = routed
-					if routed != topicID {
+					if routed != topicID || handoffGuest {
 						allSameTopic = false
 					}
 				}

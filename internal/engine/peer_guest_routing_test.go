@@ -157,12 +157,20 @@ func TestHandoffFallbackIsMarkedGuest(t *testing.T) {
 	if err != nil || routed != home.ID || guest {
 		t.Fatalf("unlead handoff did not route home: routed=%q guest=%v err=%v", routed, guest, err)
 	}
+	openMissing := mustTopicTitle(t, st, "handoff 无 lead 且无主话题")
+	if _, _, err := eng.resolveHandoffTargetTopic(ctx, openMissing.ID, "codex"); err == nil || !strings.Contains(err.Error(), "无法解析") {
+		t.Fatalf("unlead handoff without home must fail explicitly, err=%v", err)
+	}
 }
 
 func TestHandoffAppendQueueDoesNotInferGuestFromAction(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	eng, st := setupTestEngine(t, nil)
+	runReq := make(chan runtime.RunRequest, 1)
+	eng, st := setupTestEngine(t, func(_ context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		runReq <- req
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "追加完成"})
+	})
 	eng.SetMainTopicResolver(func(string) string { return "" })
 	topic := mustTopicTitle(t, st, "追加 handoff 恢复")
 	topic.LeadAgentID = "claude"
@@ -182,6 +190,57 @@ func TestHandoffAppendQueueDoesNotInferGuestFromAction(t *testing.T) {
 	eng.mu.Lock()
 	delete(eng.slots, slotKey{topicID: topic.ID, agentID: "codex"})
 	eng.mu.Unlock()
+	eng.tryDrainTopic(topic.ID)
+	eng.Wait()
+	select {
+	case req := <-runReq:
+		if req.Env["CLOWDER_GUEST"] != "" || req.ReasoningEffort != "high" {
+			t.Fatalf("recovered append handoff changed turn metadata: guest=%q effort=%q", req.Env["CLOWDER_GUEST"], req.ReasoningEffort)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recovered append handoff")
+	}
+}
+
+func TestParallelSameTopicFallbackIsGuest(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	guestEnv := make(chan string, 2)
+	eng, st := setupTestEngine(t, func(_ context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		guestEnv <- req.Env["CLOWDER_GUEST"]
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "只读完成"})
+	})
+	eng.SetCLIEnv("http://127.0.0.1:3030", "clowder", "")
+	eng.SetMainTopicResolver(func(string) string { return "" })
+	topic := mustTopicTitle(t, st, "并行 handoff 回落")
+	topic.LeadAgentID = "claude"
+	topic, _ = st.UpdateTopic(ctx, topic)
+	speaker, err := st.GetAgent(ctx, "claude")
+	if err != nil {
+		t.Fatalf("load speaker: %v", err)
+	}
+	agents, err := st.ListAgents(ctx)
+	if err != nil {
+		t.Fatalf("list agents: %v", err)
+	}
+	reply := store.Message{
+		TopicID: topic.ID, SenderType: store.SenderAgent, AgentID: speaker.ID, Content: "并行交给 codex",
+		Action: &store.ActionIntent{
+			Action: "parallel", Targets: []string{"codex"},
+			ThenNotify: "human",
+			Dispatches: []store.ActionDispatch{{Target: "codex", Goal: "只读验收", Effort: "high"}},
+		}, Status: store.StatusComplete,
+	}
+	eng.handlePostCompletionWithReturn(topic.ID, speaker, reply, agents, "", false)
+	select {
+	case got := <-guestEnv:
+		if got != "1" {
+			t.Fatalf("parallel fallback was not guest, env=%q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for parallel fallback turn")
+	}
+	eng.Wait()
 }
 
 func TestScheduleAndEventWakeNonLeadAsGuest(t *testing.T) {
