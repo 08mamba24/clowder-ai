@@ -12,6 +12,9 @@ const MODEL_CASES: ReadonlyArray<readonly [string, string]> = [
   ["glm-5.3-flash", "glm"],
   ["zhipuai-coding-plan/glm-5.3", "glm"],
   ["custom_provider:provider-bf746e/qwen4-max", "qwen"],
+  ["qfmodel", "qwen"],
+  ["qmodel_latest", "qwen"],
+  ["qmodel_38max", "qwen"],
   ["minimax/MiniMax-M4", "minimax"],
   ["minimax/MiniMax-M3#none-thinking", "minimax"],
   ["minimax/MiniMax-M3.1-Flash", "minimax"],
@@ -33,8 +36,15 @@ test("resolveModelBrand maps real agent model ids to vendor brands", () => {
   for (const [model, expected] of MODEL_CASES) {
     assert.equal(resolveModelBrand(model), expected, model);
   }
-  for (const unknown of ["", "   ", "qfmodel", "space-bunny", "minimax/space-bunny"]) {
+  for (const unknown of ["", "   ", "space-bunny", "minimax/space-bunny"]) {
     assert.equal(resolveModelBrand(unknown), null, JSON.stringify(unknown));
+  }
+});
+
+test("non-Qwen qoder-cn short names stay unmapped", () => {
+  for (const model of ["gmodel", "kmodel", "dmodel"]) {
+    assert.equal(resolveModelBrand(model), null, model);
+    assert.equal(resolveAvatarCornerBrand("qoder-cn", model), "qoder", `qoder-cn ${model}`);
   }
 });
 
@@ -44,7 +54,7 @@ test("resolveAvatarCornerBrand prefers model vendor and falls back to CLI channe
   assert.equal(resolveAvatarCornerBrand("mcode", "custom_provider:provider-bf746e/qwen4-max"), "qwen");
   assert.equal(resolveAvatarCornerBrand("codex", "gpt-6.2-sol"), "openai");
   assert.equal(resolveAvatarCornerBrand("codebuddy", "kimi-k3.2-flash"), "kimi");
-  for (const model of ["", "qfmodel", "space-bunny"]) {
+  for (const model of ["", "space-bunny"]) {
     assert.equal(resolveAvatarCornerBrand("codebuddy", model), "codebuddy", `codebuddy ${model}`);
     assert.equal(resolveAvatarCornerBrand("qoder-cn", model), "qoder", `qoder-cn ${model}`);
     assert.equal(resolveAvatarCornerBrand("gpt-pro", model), "openai", `gpt-pro ${model}`);

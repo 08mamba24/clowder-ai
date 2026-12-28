@@ -17,7 +17,7 @@ export type AvatarCornerBrand = ModelBrand | "qoder" | "codebuddy" | "harness";
 const MODEL_BRAND_RULES: ReadonlyArray<readonly [ModelBrand, RegExp]> = [
   ["deepseek", /deepseek/],
   ["glm", /glm|zhipu/],
-  ["qwen", /qwen|qianwen/],
+  ["qwen", /qwen|qianwen|^q(f)?model/], // ^q(f)?model = Qoder CN short-name family, all Qwen: qfmodel=Qwen3.8-Flash, qmodel_latest=Qwen4-Max, qmodel_38max=Qwen3.8-Max
   ["minimax", /minimax|abab/],
   ["kimi", /kimi|moonshot/],
   ["hunyuan", /hunyuan|^hy[0-9.]/],
