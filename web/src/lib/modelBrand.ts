@@ -15,11 +15,11 @@ export type AvatarCornerBrand = ModelBrand | "qoder" | "codebuddy" | "harness";
 
 /** Order matters: check specific vendor tokens before broader families. */
 const MODEL_BRAND_RULES: ReadonlyArray<readonly [ModelBrand, RegExp]> = [
-  ["deepseek", /deepseek/],
+  ["deepseek", /deepseek|^dfmodel/], // ^dfmodel = Qoder short name for DeepSeek-Flash
   ["glm", /glm|zhipu/],
   ["qwen", /qwen|qianwen|^q(f)?model/], // ^q(f)?model = Qoder CN short-name family, all Qwen: qfmodel=Qwen3.8-Flash, qmodel_latest=Qwen4-Max, qmodel_38max=Qwen3.8-Max
   ["minimax", /minimax|abab/],
-  ["kimi", /kimi|moonshot/],
+  ["kimi", /kimi|moonshot|^kmodel/], // ^kmodel = Qoder short name for Kimi
   ["hunyuan", /hunyuan|^hy[0-9.]/],
   ["claude", /claude|anthropic/],
   ["gemini", /gemini/],
@@ -54,7 +54,7 @@ export function resolveAvatarCornerBrand(adapter?: string, model?: string): Avat
   const brand = resolveModelBrand(model);
   if (brand) return brand;
   const channel = (adapter ?? "").trim().toLowerCase();
-  if (channel === "qoder-cn") return "qoder";
+  if (channel === "qoder" || channel === "qoder-cn") return "qoder";
   if (channel === "codebuddy") return "codebuddy";
   if (channel === "gpt-pro") return "openai";
   return "harness";

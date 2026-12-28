@@ -19,6 +19,8 @@ const MODEL_CASES: ReadonlyArray<readonly [string, string]> = [
   ["minimax/MiniMax-M3#none-thinking", "minimax"],
   ["minimax/MiniMax-M3.1-Flash", "minimax"],
   ["kimi-k3.2-flash", "kimi"],
+  ["kmodel", "kimi"],
+  ["dfmodel", "deepseek"],
   ["hy4flash-free", "hunyuan"],
   ["hy4.1-flash", "hunyuan"],
   ["hy4std", "hunyuan"],
@@ -41,10 +43,11 @@ test("resolveModelBrand maps real agent model ids to vendor brands", () => {
   }
 });
 
-test("non-Qwen qoder-cn short names stay unmapped", () => {
-  for (const model of ["gmodel", "kmodel", "dmodel"]) {
+test("other unknown Qoder short names fall back to the channel Qoder brand", () => {
+  for (const model of ["gmodel", "dmodel"]) {
     assert.equal(resolveModelBrand(model), null, model);
     assert.equal(resolveAvatarCornerBrand("qoder-cn", model), "qoder", `qoder-cn ${model}`);
+    assert.equal(resolveAvatarCornerBrand("qoder", model), "qoder", `qoder ${model}`);
   }
 });
 
@@ -57,6 +60,7 @@ test("resolveAvatarCornerBrand prefers model vendor and falls back to CLI channe
   for (const model of ["", "space-bunny"]) {
     assert.equal(resolveAvatarCornerBrand("codebuddy", model), "codebuddy", `codebuddy ${model}`);
     assert.equal(resolveAvatarCornerBrand("qoder-cn", model), "qoder", `qoder-cn ${model}`);
+    assert.equal(resolveAvatarCornerBrand("qoder", model), "qoder", `qoder ${model}`);
     assert.equal(resolveAvatarCornerBrand("gpt-pro", model), "openai", `gpt-pro ${model}`);
     assert.equal(resolveAvatarCornerBrand("mcode", model), "harness", `mcode ${model}`);
   }
