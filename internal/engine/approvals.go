@@ -164,6 +164,11 @@ func (e *Engine) CreateApproval(ctx context.Context, in CreateApprovalInput) (st
 	if err != nil {
 		return store.Approval{}, err
 	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(in.ActionType)), "schedule.") && fromID != "" {
+		if dispatchErr := e.dispatchToolError(ctx, topicID, fromID, "schedule propose"); dispatchErr != nil {
+			return store.Approval{}, dispatchErr
+		}
+	}
 
 	record, err := e.buildApprovalRecord(ctx, tp, in, fromID, fromName, sourceMsgID)
 	if err != nil {

@@ -216,6 +216,71 @@ func (e *Engine) publishDeferredHandoffNotice(topicID string, exhausted []store.
 	return receipt
 }
 
+func (e *Engine) resolveHandoffTargetTopic(ctx context.Context, topicID, targetID string) (string, error) {
+	topic, err := e.store.GetTopic(ctx, topicID)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(topic.LeadAgentID) == "" || topic.LeadAgentID == targetID || e.isAgentActive(topicID, targetID) {
+		return topicID, nil
+	}
+	home, err := e.resolveMainTopic(ctx, targetID)
+	if err != nil {
+		// Handoff keeps the pre-existing same-topic delivery when a legacy topic
+		// has no resolvable home. Peer-send remains fail-closed because it has no
+		// public handoff fallback and would otherwise create a hidden guest turn.
+		return topicID, nil
+	}
+	return home, nil
+}
+
+func (e *Engine) dispatchHandoffToTarget(topicID, targetID string, reply store.Message, goal, effort, thenNotify string, hop int, mode RoutingMode) error {
+	targetTopicID, err := e.resolveHandoffTargetTopic(context.Background(), topicID, targetID)
+	if err != nil {
+		return err
+	}
+	if targetTopicID == topicID {
+		paused, qErr := e.store.IsTopicQueuePaused(context.Background(), topicID)
+		if qErr != nil {
+			return fmt.Errorf("read target topic queue state: %w", qErr)
+		}
+		if e.isAgentActive(topicID, targetID) || paused {
+			summary := strings.TrimSpace(goal)
+			if summary == "" {
+				summary = summarizeSteerPreview(reply.Content, nil)
+			}
+			if _, qErr := e.enqueuePersistentEntry(context.Background(), store.QueueEntry{
+				TopicID: topicID, SourceType: store.QueueSourceHandoff,
+				SourceMessageID: reply.ID, SenderName: reply.SenderName,
+				Content: summary, PendingTargets: []string{targetID},
+				Mode: string(mode), HandoffGoal: goal, HopDepth: hop,
+			}); qErr != nil {
+				return fmt.Errorf("enqueue handoff to %s: %w", targetID, qErr)
+			}
+			return nil
+		}
+		return e.dispatchTargetsWithOptions(topicID, []string{targetID}, mode, reply, false, goal, effort, "", hop, thenNotify, nil)
+	}
+	paused, qErr := e.store.IsTopicQueuePaused(context.Background(), targetTopicID)
+	if qErr != nil {
+		return fmt.Errorf("read target topic queue state: %w", qErr)
+	}
+	if e.isAgentActive(targetTopicID, targetID) || paused {
+		if _, qErr := e.enqueuePersistentEntry(context.Background(), store.QueueEntry{
+			TopicID: targetTopicID, SourceType: store.QueueSourceHandoff,
+			SenderName: reply.SenderName, Content: goal,
+			PendingTargets: []string{targetID}, Mode: string(mode),
+			HandoffGoal: goal, HopDepth: hop,
+		}); qErr != nil {
+			return fmt.Errorf("enqueue routed handoff to %s: %w", targetID, qErr)
+		}
+		return nil
+	}
+	trigger := reply
+	trigger.TopicID = targetTopicID
+	return e.dispatchTargetsWithOptions(targetTopicID, []string{targetID}, mode, trigger, false, goal, effort, "", hop, "", nil)
+}
+
 func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Agent, reply store.Message, agents []store.Agent, returnToAgentID string, suppressReturn bool) {
 	// A same-topic DM reply must never become the trigger of a public handoff turn:
 	// external members can only read the public timeline back. Swap in a materialized
@@ -256,32 +321,7 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 				e.settleAfterDeferredAction(topicID, speaker.ID, reply, receipt.Note)
 				return
 			}
-			paused, qErr := e.store.IsTopicQueuePaused(context.Background(), topicID)
-			if qErr != nil {
-				e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", handoffTarget), fmt.Errorf("read topic queue state: %w", qErr), speaker.ID)
-				return
-			}
-			if e.isAgentActive(topicID, handoffTarget) || paused {
-				summary := strings.TrimSpace(reply.Action.Goal)
-				if summary == "" {
-					summary = summarizeSteerPreview(reply.Content, nil)
-				}
-				if _, err := e.enqueuePersistentEntry(context.Background(), store.QueueEntry{
-					TopicID:         topicID,
-					SourceType:      store.QueueSourceHandoff,
-					SourceMessageID: reply.ID,
-					SenderName:      speaker.DisplayName,
-					Content:         summary,
-					PendingTargets:  []string{handoffTarget},
-					Mode:            string(ModeExecute),
-					HandoffGoal:     reply.Action.Goal,
-					HopDepth:        reply.HopDepth + 1,
-				}); err != nil {
-					e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", handoffTarget), fmt.Errorf("enqueue handoff to %s: %w", handoffTarget, err), speaker.ID)
-				}
-				return
-			}
-			if err := e.dispatchTargetsWithOptions(topicID, reply.Action.Targets[:1], ModeExecute, reply, false, reply.Action.Goal, reply.Action.Effort, "", reply.HopDepth+1, reply.Action.ThenNotify, nil); err != nil {
+			if err := e.dispatchHandoffToTarget(topicID, handoffTarget, reply, reply.Action.Goal, reply.Action.Effort, reply.Action.ThenNotify, reply.HopDepth+1, ModeExecute); err != nil {
 				e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", handoffTarget), err, speaker.ID)
 			}
 			return
@@ -323,19 +363,46 @@ func (e *Engine) handlePostCompletionWithReturn(topicID string, speaker store.Ag
 				}
 			}
 			if len(available) > 0 {
-				var dispatches []store.ActionDispatch
-				if len(reply.Action.Dispatches) > 0 {
-					availSet := make(map[string]struct{}, len(available))
-					for _, id := range available {
-						availSet[id] = struct{}{}
+				routedTopics := make(map[string]string, len(available))
+				allSameTopic := true
+				for _, target := range available {
+					routed, routeErr := e.resolveHandoffTargetTopic(context.Background(), topicID, target)
+					if routeErr != nil {
+						e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", target), routeErr, speaker.ID)
+						continue
 					}
-					for _, d := range reply.Action.Dispatches {
-						if _, ok := availSet[d.Target]; ok {
-							dispatches = append(dispatches, d)
-						}
+					routedTopics[target] = routed
+					if routed != topicID {
+						allSameTopic = false
 					}
 				}
-				_ = e.dispatchTargetsWithDispatches(topicID, available, ModeIdeate, reply, false, reply.Action.Goal, reply.Action.Effort, "", reply.HopDepth+1, then, nil, dispatches)
+				if allSameTopic {
+					var dispatches []store.ActionDispatch
+					if len(reply.Action.Dispatches) > 0 {
+						availableSet := make(map[string]struct{}, len(available))
+						for _, id := range available {
+							availableSet[id] = struct{}{}
+						}
+						for _, d := range reply.Action.Dispatches {
+							if _, ok := availableSet[d.Target]; ok {
+								dispatches = append(dispatches, d)
+							}
+						}
+					}
+					if err := e.dispatchTargetsWithDispatches(topicID, available, ModeIdeate, reply, false, reply.Action.Goal, reply.Action.Effort, "", reply.HopDepth+1, then, nil, dispatches); err != nil {
+						e.reportDeliveryFailure(topicID, "并行交接失败", err, speaker.ID)
+					}
+					return
+				}
+				for _, target := range available {
+					if routedTopics[target] == "" {
+						continue
+					}
+					goal, effort := reply.Action.DispatchFor(target)
+					if err := e.dispatchHandoffToTarget(topicID, target, reply, goal, effort, then, reply.HopDepth+1, ModeIdeate); err != nil {
+						e.reportDeliveryFailure(topicID, fmt.Sprintf("交接 @%s 失败", target), err, speaker.ID)
+					}
+				}
 			}
 			return
 		}

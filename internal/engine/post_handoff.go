@@ -41,6 +41,9 @@ func (e *Engine) QueueHandoff(ctx context.Context, in QueueHandoffInput) (QueueH
 	if fromID == "" {
 		return QueueHandoffResult{}, fmt.Errorf("unknown sender agent %q", in.FromAgentID)
 	}
+	if dispatchErr := e.dispatchToolError(ctx, tp.ID, fromID, "handoff"); dispatchErr != nil {
+		return QueueHandoffResult{}, dispatchErr
+	}
 
 	var rawTargets []string
 	for _, item := range in.Targets {

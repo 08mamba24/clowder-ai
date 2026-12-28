@@ -19,6 +19,7 @@ type remoteSlot struct {
 	channel    store.MessageChannel
 	client     *handoff.BridgeClient
 	done       chan struct{}
+	guest      bool
 	doneOnce   sync.Once
 }
 
@@ -58,6 +59,7 @@ func (e *Engine) localActiveSlotsLocked() []handoff.ActiveSlot {
 				AgentID:   k.agentID,
 				MessageID: s.activeMsgID,
 				Channel:   string(normalizeChannel(channel)),
+				Guest:     s.activeGuest,
 			})
 		}
 	}
@@ -85,6 +87,7 @@ func (e *Engine) activeSlotsLocked() []handoff.ActiveSlot {
 				AgentID:   k.agentID,
 				MessageID: rs.messageID,
 				Channel:   string(normalizeChannel(rs.channel)),
+				Guest:     rs.guest,
 			})
 		}
 	}
@@ -116,6 +119,7 @@ func (e *Engine) SnapshotHandover() ([]handoff.ActiveSlot, []handoff.UpstreamBri
 				AgentID:   k.agentID,
 				MessageID: rs.messageID,
 				Channel:   string(normalizeChannel(rs.channel)),
+				Guest:     rs.guest,
 			})
 		}
 		if len(slots) == 0 {

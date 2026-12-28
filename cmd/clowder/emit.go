@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -115,6 +116,8 @@ func parseEmitCLIArgs(args []string, defaultDB string, stdin io.Reader, out io.W
 			"projectPath": projectPath, "eventType": strings.TrimSpace(*eventTypeFlag),
 			"title": title, "body": body, "url": strings.TrimSpace(*urlFlag),
 			"idempotencyKey": dedup, "targets": targets, "mode": strings.TrimSpace(*modeFlag),
+			"actorTopicId": strings.TrimSpace(os.Getenv("CLOWDER_TOPIC_ID")),
+			"actorAgentId": strings.TrimSpace(os.Getenv("CLOWDER_AGENT_ID")),
 		},
 	}, nil
 }

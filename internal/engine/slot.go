@@ -43,6 +43,7 @@ type queuedTask struct {
 	endlessEpoch        uint64
 	endlessTimerID      uint64
 	resumedSourceMsgID  string
+	guest               bool
 	done                chan store.MessageStatus
 }
 
@@ -104,6 +105,7 @@ type agentSlot struct {
 	activeFriendThreadID string
 	activeDeviceID       string
 	activeDeviceThreadID string
+	activeGuest          bool
 	dmSentTargets        map[slotKey]bool
 	pingReason           string
 	pendingAction        *store.ActionIntent
@@ -528,6 +530,13 @@ func (e *Engine) finishParallelGroup(g *parallelGroup) {
 
 func (e *Engine) enqueue(task queuedTask) error {
 	key := slotKey{topicID: task.topicID, agentID: task.agentID}
+	// Guest admission is decided before the new task owns its slot. Once a
+	// guest task is active, queued follow-ups for that same instance retain the
+	// marker. Lead turns and agents already holding a slot remain unrestricted.
+	var topic store.Topic
+	if got, err := e.store.GetTopic(context.Background(), task.topicID); err == nil {
+		topic = got
+	}
 
 	var expired bool
 	defer func() {
@@ -555,6 +564,7 @@ func (e *Engine) enqueue(task queuedTask) error {
 		return context.Canceled
 	}
 	s := e.slots[key]
+	e.markTaskGuestLocked(&task, topic, s)
 	if s == nil {
 		s = &agentSlot{}
 		e.slots[key] = s
@@ -652,6 +662,7 @@ func (e *Engine) dequeueSlotTask(key slotKey, s *agentSlot) (queuedTask, context
 		s.activeFriendThreadID = ""
 		s.activeDeviceID = ""
 		s.activeDeviceThreadID = ""
+		s.activeGuest = false
 		onDrained := e.handover.onSlotDrained
 		delete(e.slots, key)
 		stillBusy := e.topicHasBusyLocked(key.topicID, "")
@@ -685,6 +696,7 @@ func (e *Engine) dequeueSlotTask(key slotKey, s *agentSlot) (queuedTask, context
 	s.activeReturnTo = task.returnToAgentID
 	s.activeFriendDeviceID, s.activeFriendThreadID = extractFriendTriggerContext(task.trigger)
 	s.activeDeviceID, s.activeDeviceThreadID = extractDeviceTriggerContext(task.trigger)
+	s.activeGuest = task.guest
 	s.dmSentTargets = map[slotKey]bool{}
 	s.pingReason = ""
 	s.pendingAction = nil
@@ -746,6 +758,7 @@ func (e *Engine) resetSlotAfterTurn(s *agentSlot, task queuedTask, status store.
 	s.activeFriendThreadID = ""
 	s.activeDeviceID = ""
 	s.activeDeviceThreadID = ""
+	s.activeGuest = false
 	s.dmSentTargets = nil
 	s.pingReason = ""
 	s.pendingAction = nil

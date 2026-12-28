@@ -129,6 +129,11 @@ func (e *Engine) SpawnSubtopic(ctx context.Context, req SpawnSubtopicRequest) (S
 	if err != nil {
 		return SpawnSubtopicResult{}, err
 	}
+	if req.FromAgent && strings.TrimSpace(req.FromAgentID) != "" {
+		if dispatchErr := e.dispatchToolError(ctx, src.ID, strings.TrimSpace(req.FromAgentID), "topic spawn"); dispatchErr != nil {
+			return SpawnSubtopicResult{}, dispatchErr
+		}
+	}
 
 	rawTitle := strings.TrimSpace(req.Title)
 	if err := store.CheckMaxRunes("title", rawTitle, store.MaxTitleRunes); err != nil {

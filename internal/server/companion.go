@@ -47,6 +47,7 @@ func (s *Server) setCompanionManagerLocked(mgr *companion.Manager) {
 	}
 	if s.engine != nil {
 		s.engine.SetCompanionPromptResolver(mgr.BuildPromptContext)
+		s.engine.SetMainTopicResolver(func(string) string { return mgr.CompanionTopicID() })
 	}
 	if s.browserState.relay != nil {
 		s.browserState.relay.SetCaptureHandler(func(ctx context.Context, payload browser.CapturePayload) (browser.CaptureResult, error) {

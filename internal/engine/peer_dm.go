@@ -30,6 +30,17 @@ func (e *Engine) SendPeerDM(ctx context.Context, in PeerDMInput) (PeerDMResult, 
 	if err != nil {
 		return PeerDMResult{}, err
 	}
+	if dispatchErr := e.dispatchToolError(ctx, fromTopic.ID, fromAgent.ID, "peer send"); dispatchErr != nil {
+		return PeerDMResult{}, dispatchErr
+	}
+	originalTargetTopic := toTopic
+	if routed, changed, routeErr := e.routePeerTarget(ctx, toTopic, toAgent.ID); routeErr != nil {
+		return PeerDMResult{}, routeErr
+	} else if changed {
+		toTopic = routed
+		isCrossTopic = true
+		content = prependPeerSourceReference(originalTargetTopic, content)
+	}
 
 	// Record that the sender actively sent a DM to (toTopic, toID) during this turn so we don't duplicate on turn end.
 	e.mu.Lock()

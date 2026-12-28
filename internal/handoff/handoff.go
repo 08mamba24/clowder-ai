@@ -46,6 +46,7 @@ type ActiveSlot struct {
 	AgentID   string `json:"agentId"`
 	MessageID string `json:"messageId,omitempty"`
 	Channel   string `json:"channel,omitempty"`
+	Guest     bool   `json:"guest,omitempty"`
 }
 
 // UpstreamBridge identifies a draining predecessor's Unix bridge socket and the

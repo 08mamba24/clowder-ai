@@ -226,6 +226,12 @@ func (tr *turnRunner) prepare() bool {
 	tr.dataPath = dataPath
 
 	turnLocale := e.resolvedLocale(ctx)
+	// task.guest is assigned at queue admission, before this slot becomes active.
+	// Keeping it on the task prevents the current guest slot from making itself
+	// look like an ordinary lead/slot turn during authorization checks.
+	if task.guest {
+		tr.task.guest = true
+	}
 	sysPrompt, commonsSchema, compCtx, fallbackInstr, lineage := tr.buildTurnSystemPrompt(agent, tp, allAgents, apiURL, dataPath, turnLocale)
 	var concurrentPeers []ConcurrentPeerHint
 	if apiURL != "" {
@@ -330,6 +336,14 @@ func (tr *turnRunner) buildTurnSystemPrompt(
 	if ph.groupPrompt != nil && store.IsGroupTopicExternalKey(tp.ExternalKey) {
 		if grpCtx := strings.TrimSpace(ph.groupPrompt(tp.ID, turnLocale)); grpCtx != "" {
 			sysPrompt += "\n\n" + grpCtx
+		}
+	}
+	if tr.task.guest {
+		homeID, err := e.resolveMainTopic(ctx, agent.ID)
+		if err != nil || homeID == "" {
+			sysPrompt += "\n\n[Guest turn · read-only fallback]\n当前回合是 guest。只读工具可用，所有派单类工具（topic spawn、handoff、schedule propose、emit 到其它话题、peer send）均被拒绝。主话题暂时无法解析，请不要派单。"
+		} else {
+			sysPrompt += fmt.Sprintf("\n\n[Guest turn · read-only fallback]\n当前回合是 guest。只读工具可用，所有派单类工具（topic spawn、handoff、schedule propose、emit 到其它话题、peer send）均被拒绝。请回主话题 %s 后再派单。", homeID)
 		}
 	}
 	return sysPrompt, commonsSchema, compCtx, fallbackInstr, lineage
@@ -496,6 +510,9 @@ func (tr *turnRunner) createMessageAndPrepareEnv() (store.Message, bool) {
 			"CLOWDER_BIN":        binPath,
 			"CLOWDER_DATA_PATH":  dataPath,
 			"CLOWDER_LOCALE":     string(tr.turnLocale),
+		}
+		if tr.task.guest {
+			tr.runEnv["CLOWDER_GUEST"] = "1"
 		}
 	}
 	if friendDeviceID, friendThreadID := extractFriendTriggerContext(task.trigger); friendDeviceID != "" && friendThreadID != "" {

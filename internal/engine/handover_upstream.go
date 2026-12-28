@@ -70,6 +70,7 @@ func (e *Engine) attachBridge(ctx context.Context, slots []handoff.ActiveSlot, s
 			channel:    normalizeChannel(store.MessageChannel(sl.Channel)),
 			client:     client,
 			done:       make(chan struct{}),
+			guest:      sl.Guest,
 		}
 		up.slots[key] = rs
 		e.remoteSlots[key] = append(e.remoteSlots[key], rs)

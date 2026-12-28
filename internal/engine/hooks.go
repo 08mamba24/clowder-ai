@@ -17,6 +17,7 @@ const defaultGroupWorkingHeartbeat = 45 * time.Second
 type promptHooks struct {
 	fallbackInstructions func(adapter string) string
 	companionPrompt      func(agentID, topicID string) string
+	mainTopic            func(agentID string) string
 	friendsPrompt        func(loc i18n.Locale) string
 	devicesPrompt        func(loc i18n.Locale) string
 	groupPrompt          func(topicID string, loc i18n.Locale) string
@@ -98,6 +99,15 @@ func (e *Engine) SetFallbackInstructionsResolver(fn func(adapter string) string)
 func (e *Engine) SetCompanionPromptResolver(fn func(agentID, topicID string) string) {
 	e.hooks.mu.Lock()
 	e.hooks.prompts.companionPrompt = fn
+	e.hooks.mu.Unlock()
+}
+
+// SetMainTopicResolver registers the composition-root callback used to identify
+// the configured companion topic for an agent. The engine still validates that
+// the returned topic is active and led by that agent before using it.
+func (e *Engine) SetMainTopicResolver(fn func(agentID string) string) {
+	e.hooks.mu.Lock()
+	e.hooks.prompts.mainTopic = fn
 	e.hooks.mu.Unlock()
 }
 

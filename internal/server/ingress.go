@@ -129,6 +129,8 @@ type ingestPayload struct {
 	ExternalID     string          `json:"externalId,omitempty"`
 	Targets        []string        `json:"targets,omitempty"`
 	Mode           store.EventMode `json:"mode,omitempty"`
+	ActorTopicID   string          `json:"actorTopicId,omitempty"`
+	ActorAgentID   string          `json:"actorAgentId,omitempty"`
 }
 
 func readLimitedBody(r *http.Request, limit int64) ([]byte, bool, error) {
@@ -232,6 +234,8 @@ func (s *Server) handleIngestEvent(w http.ResponseWriter, r *http.Request) {
 		DefaultProjectID: src.DefaultProjectID,
 		DefaultTopicID:   src.DefaultTopicID,
 		DefaultTargets:   src.DefaultTargets,
+		ActorTopicID:     p.ActorTopicID,
+		ActorAgentID:     p.ActorAgentID,
 	})
 	if err != nil {
 		writeErrOrNotFound(w, http.StatusBadRequest, err)
@@ -293,6 +297,8 @@ func (s *Server) handleLocalEvent(w http.ResponseWriter, r *http.Request) {
 		ProjectPath:    p.ProjectPath,
 		Targets:        p.Targets,
 		Mode:           p.Mode,
+		ActorTopicID:   p.ActorTopicID,
+		ActorAgentID:   p.ActorAgentID,
 	}
 
 	// If a matching configured source exists, inherit any unspecified defaults seamlessly.

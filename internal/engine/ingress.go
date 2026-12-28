@@ -36,6 +36,8 @@ type EventInput struct {
 	DefaultProjectID string          `json:"-"`
 	DefaultTopicID   string          `json:"-"`
 	DefaultTargets   []string        `json:"-"`
+	ActorTopicID     string          `json:"actorTopicId,omitempty"`
+	ActorAgentID     string          `json:"actorAgentId,omitempty"`
 }
 
 type EventResult struct {
@@ -183,6 +185,16 @@ func matchesExplicitNameOrAlias(tok string, a store.Agent) bool {
 }
 
 func (e *Engine) IngestEvent(ctx context.Context, in EventInput) (EventResult, error) {
+	actorTopicID := strings.TrimSpace(in.ActorTopicID)
+	actorAgentID := strings.TrimSpace(in.ActorAgentID)
+	if actorTopicID != "" && actorAgentID != "" {
+		if dispatchErr := e.dispatchToolError(ctx, actorTopicID, actorAgentID, "emit"); dispatchErr != nil {
+			targetTopicID := strings.TrimSpace(in.TopicID)
+			if targetTopicID == "" || targetTopicID != actorTopicID {
+				return EventResult{}, dispatchErr
+			}
+		}
+	}
 	sourceID, err := store.NormalizeIngressSourceID(in.SourceID)
 	if err != nil {
 		return EventResult{}, err
