@@ -311,6 +311,7 @@ func (s *Server) handleIncomingGroupMessage(ctx context.Context, mgr *friends.Gr
 			// Explicitly allow any group member to wake local cats.
 		case store.GroupWakeFriends:
 			if !mgr.IsFriend(ev.SenderDeviceID) {
+				needConfirm = true
 				allowedWake = nil
 			}
 		default:
@@ -440,6 +441,7 @@ func (s *Server) handlePostGroupTopicMessage(
 			writeErr(w, http.StatusBadRequest, uerr)
 			return
 		}
+		ref.IsSticker = att.IsSticker && ref.IsImage
 		fileRefs = append(fileRefs, ref)
 	}
 
@@ -652,7 +654,10 @@ func (s *Server) handleSendGroupMessageCLI(w http.ResponseWriter, r *http.Reques
 	}
 
 	isExplicitHuman := body.DirectHuman && aid == "" && !isAgentOrCLIRequest(r)
-	needApproval := !isExplicitHuman && g.WakePolicy == store.GroupWakeConfirm
+	needApproval := false
+	if !isExplicitHuman {
+		needApproval, _ = s.authorizeGroupAutoSend(r.Context(), g.ID)
+	}
 	approvalTopicID := strings.TrimSpace(body.TopicID)
 	if needApproval && approvalTopicID == "" {
 		approvalTopicID = g.TopicID
@@ -711,8 +716,12 @@ func (s *Server) handleSendGroupMessageCLI(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	seq, _, serr := s.sendStagedFilesToGroupWithOpts(r.Context(), g, body.Text, stagedFiles, aid, false)
+	seq, _, serr := s.sendStagedFilesToGroupWithOpts(r.Context(), g, body.Text, stagedFiles, aid, groupSendOpts{isExplicitHuman: isExplicitHuman})
 	if serr != nil {
+		if errors.Is(serr, errGroupSendApprovalRequired) {
+			s.downgradeGroupSendToApproval(w, r, g, body.Text, stagedFiles, body.TopicID, aid)
+			return
+		}
 		writeErr(w, groupSendHTTPStatus(serr), serr)
 		return
 	}

@@ -42,6 +42,7 @@ type queuedTask struct {
 	stopEpoch           uint64
 	endlessEpoch        uint64
 	endlessTimerID      uint64
+	resumedSourceMsgID  string
 	done                chan store.MessageStatus
 }
 
@@ -101,11 +102,14 @@ type agentSlot struct {
 	activeReturnTo       string
 	activeFriendDeviceID string
 	activeFriendThreadID string
+	activeDeviceID       string
+	activeDeviceThreadID string
 	dmSentTargets        map[slotKey]bool
 	pingReason           string
 	pendingAction        *store.ActionIntent
 	pendingThenExplicit  bool
 	proposedApproval     bool
+	finalizing           bool
 	cancelReason         string
 	cancelTopicNote      string
 	startedAt            time.Time
@@ -303,9 +307,11 @@ func (e *Engine) dispatchSequentialTargets(
 	hopDepth int,
 	prioritizeIDs map[string]bool,
 ) {
-	e.wg.Add(1)
+	if !e.startTask() {
+		return
+	}
 	go func() {
-		defer e.wg.Done()
+		defer e.finishTask()
 		for _, agentID := range targets {
 			done := make(chan store.MessageStatus, 1)
 			if err := e.enqueue(queuedTask{
@@ -382,7 +388,7 @@ func (e *Engine) finalizeParallelLocked(g *parallelGroup) {
 	}
 	g.finalized = true
 	e.slotCoord.pendingParallelFinals[g.topicID]++
-	e.wg.Add(1)
+	e.trackTaskLocked()
 	go e.finishParallelGroup(g)
 }
 
@@ -405,7 +411,7 @@ func (e *Engine) releaseParallelTopic(topicID string) {
 }
 
 func (e *Engine) finishParallelGroup(g *parallelGroup) {
-	defer e.wg.Done()
+	defer e.finishTask()
 	topicID := g.topicID
 	ctx := context.Background()
 	var summaryMsg *store.Message
@@ -554,7 +560,7 @@ func (e *Engine) enqueue(task queuedTask) error {
 	shouldStart := !s.busy
 	if shouldStart {
 		s.busy = true
-		e.wg.Add(1)
+		e.trackTaskLocked()
 	}
 	e.mu.Unlock()
 
@@ -596,7 +602,7 @@ func (e *Engine) ActiveMessageID(topicID, agentID string) string {
 }
 
 func (e *Engine) drainSlot(key slotKey, s *agentSlot) {
-	defer e.wg.Done()
+	defer e.finishTask()
 
 	for {
 		task, runCtx, cancel, ok := e.dequeueSlotTask(key, s)
@@ -633,6 +639,8 @@ func (e *Engine) dequeueSlotTask(key slotKey, s *agentSlot) (queuedTask, context
 		s.activeReturnTo = ""
 		s.activeFriendDeviceID = ""
 		s.activeFriendThreadID = ""
+		s.activeDeviceID = ""
+		s.activeDeviceThreadID = ""
 		onDrained := e.handover.onSlotDrained
 		delete(e.slots, key)
 		stillBusy := e.topicHasBusyLocked(key.topicID, "")
@@ -665,11 +673,13 @@ func (e *Engine) dequeueSlotTask(key slotKey, s *agentSlot) (queuedTask, context
 	s.activeParallel = task.parallel
 	s.activeReturnTo = task.returnToAgentID
 	s.activeFriendDeviceID, s.activeFriendThreadID = extractFriendTriggerContext(task.trigger)
+	s.activeDeviceID, s.activeDeviceThreadID = extractDeviceTriggerContext(task.trigger)
 	s.dmSentTargets = map[slotKey]bool{}
 	s.pingReason = ""
 	s.pendingAction = nil
 	s.pendingThenExplicit = false
 	s.proposedApproval = false
+	s.finalizing = false
 	s.cancelReason = ""
 	s.cancelTopicNote = ""
 	s.startedAt = time.Now().UTC()
@@ -716,11 +726,14 @@ func (e *Engine) resetSlotAfterTurn(s *agentSlot, task queuedTask, status store.
 	s.activeReturnTo = ""
 	s.activeFriendDeviceID = ""
 	s.activeFriendThreadID = ""
+	s.activeDeviceID = ""
+	s.activeDeviceThreadID = ""
 	s.dmSentTargets = nil
 	s.pingReason = ""
 	s.pendingAction = nil
 	s.pendingThenExplicit = false
 	s.proposedApproval = false
+	s.finalizing = false
 	s.lastEventAt = time.Time{}
 	s.lastActivity = ""
 	s.recentTools = nil

@@ -90,6 +90,10 @@ type Manager struct {
 	onProviderChange     func(string)
 	opencodeAuthPathFn   func() string
 	piAgentDirFn         func() string
+	copilotHomeFn        func() string
+	cursorConfigDirFn    func() string
+	qwenHomeFn           func() string
+	codebuddyConfigDirFn func() string
 	magpieLoginsPathFn   func() string
 	allowKeychain        bool
 	devinLiveSwapForTest bool
@@ -173,6 +177,10 @@ func NewManager(vaultPath string) *Manager {
 		dshHomeFn:            defaultDSHHome,
 		opencodeAuthPathFn:   defaultOpenCodeAuthPath,
 		piAgentDirFn:         defaultPiAgentDir,
+		copilotHomeFn:        defaultCopilotHome,
+		cursorConfigDirFn:    defaultCursorConfigDir,
+		qwenHomeFn:           defaultQwenHome,
+		codebuddyConfigDirFn: defaultCodeBuddyConfigDir,
 		magpieLoginsPathFn:   defaultMagpieLoginsPath,
 		allowKeychain:        flag.Lookup("test.v") == nil,
 		runCmdFn:             runCmdDefault,
@@ -274,9 +282,20 @@ func (m *Manager) Capabilities() []AdapterCapability {
 	}
 	m.mu.Unlock()
 
+	installed := make([]bool, len(specs))
+	var wg sync.WaitGroup
+	for i, sp := range specs {
+		wg.Add(1)
+		go func(idx int, spec clowderruntime.AdapterSpec) {
+			defer wg.Done()
+			installed[idx] = isHarnessInstalled(spec)
+		}(i, sp)
+	}
+	wg.Wait()
+
 	out := make([]AdapterCapability, 0, len(specs))
-	for _, sp := range specs {
-		inst := isHarnessInstalled(sp)
+	for i, sp := range specs {
+		inst := installed[i]
 		if d, ok := m.Driver(sp.ID); ok {
 			out = append(out, d.Capability(sp, inst))
 		} else {

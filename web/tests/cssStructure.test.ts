@@ -565,3 +565,18 @@ test("CSS guard: companion main-cat menu scrolls when the roster outgrows the vi
   const row = css.match(/\.comp-maincat-pop-row\s*\{([^}]+)\}/);
   assert.ok(row && /\bflex-shrink\s*:\s*0\b/.test(row[1]), "main-cat rows must not shrink inside the scroll column");
 });
+
+test("CSS guard: safe-area insets flow through --safe-top/--safe-bottom tokens in tokens.css", () => {
+  const violations: string[] = [];
+  for (const file of walkFiles(SRC_DIR, [".css"])) {
+    const rel = relSrc(file);
+    if (rel === "styles/tokens.css") continue;
+    const css = stripCssComments(readCached(file));
+    if (/\benv\(\s*safe-area-inset-(?:top|bottom)\b/.test(css)) {
+      violations.push(
+        `${rel}: use var(--safe-top) / var(--safe-bottom) from tokens.css instead of bare env(safe-area-inset-*) so Android --clowder-inset-* is honored`,
+      );
+    }
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});

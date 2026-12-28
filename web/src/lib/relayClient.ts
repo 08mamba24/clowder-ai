@@ -4,6 +4,7 @@ import { RelayMediaPool } from "./relayMediaPool.ts";
 
 import {
   b64uDecode,
+  clearStoredClientIdentity,
   deletePairedHost,
   formatFingerprint,
   loadOrCreateClientIdentity,
@@ -14,22 +15,43 @@ import {
   type PairedHost,
 } from "./relayCrypto.ts";
 import { tr } from "./i18n.ts";
+import { clearViewCache } from "./viewCache.ts";
 import {
-  ACTIVE_HOST_STORAGE_KEY,
-  encodeTunnelFrameWithinBudget,
+  discoverRemoteOwnedNodes,
+  establishDirectLanSession,
+  fetchLocalOwnedDevices,
+  makeVoucherAwareHandshake,
+  mergeOwnedNodesIntoHostMap,
+  signLocalDeviceHandshake,
+  type OwnedNodeView,
+} from "./relayLanTunnel.ts";
+import {
   buildHandshakeInitBundle,
+  buildHostStateFromPaired,
+  buildPendingHostStateFromPairing,
   buildRelaySnapshot,
-  decodeTunneledHttpResponse,
+  detectRelayOrigin,
+  dispatchTunneledHttpFrame,
+  encodeTunnelFrameWithinBudget,
   encodeTunnelRequestPayload,
   formatRelayDropReason,
   formatRelayHandshakeError,
-  parseSSEChunks,
+  parseTunneledMediaResponse,
   randomId,
+  readStoredActiveHostId,
+  routeDecryptedTunnelFrame,
+  shouldAttemptDirectLan,
+  shouldSkipHiddenIdleProbe,
+  teardownLiveSession,
   toPairedHostRecord,
   toRelayClientWSURL,
   verifyHandshakeRespAndDerive,
+  webCryptoHandshakeSigner,
+  writeStoredActiveHostId,
+  type HandshakeClientOptions,
   type HandshakeResp,
   type LiveSession,
+  type PairPayloadOptions,
   type PendingHandshake,
   type RelayClientSnapshot,
   type RelayHostState,
@@ -41,6 +63,7 @@ import {
 export {
   guessPhoneNameFromUA,
   resolvePhoneName,
+  type PairPayloadOptions,
   type PhoneNameNavigatorLike,
   type RelayClientSnapshot,
   type RelayHostState,
@@ -48,12 +71,15 @@ export {
 } from "./relayClientHelpers.ts";
 
 class RelayClientManager {
-  private remoteMode = false;
+  private relayShell = false;
+  private remoteDisabled = false;
+  private desktopClientName = "";
   private identity: ClientIdentity | null = null;
   private hosts = new Map<string, RelayHostState>();
   private activeHostId = "";
   private listeners = new Set<() => void>();
   private snapshot: RelayClientSnapshot = {
+    relayShell: false,
     remoteMode: false,
     hosts: [],
     activeHostId: "",
@@ -75,14 +101,63 @@ class RelayClientManager {
   private connectingHost = new Map<string, Promise<LiveSession>>();
   private media = new RelayMediaPool();
 
-  isRemoteMode(): boolean { return this.remoteMode; }
+  isRelayShell(): boolean { return this.relayShell; }
+  isRemoteMode(): boolean { return this.relayShell || this.activeHostId !== ""; }
   getActiveHostId(): string { return this.activeHostId; }
   getSnapshot(): RelayClientSnapshot { return this.snapshot; }
 
+  private ownedRevision = 0;
+
+  async refreshOwnedNodes() {
+    if (this.relayShell) return;
+    const revision = ++this.ownedRevision;
+    const snap = await fetchLocalOwnedDevices();
+    if (!snap || revision !== this.ownedRevision) return;
+    this.desktopClientName = snap.localDeviceName;
+    const disabled = Boolean(snap.remoteDisabled) || snap.enabled === false;
+    const changed = this.remoteDisabled !== disabled;
+    if (changed) {
+      this.remoteDisabled = disabled;
+      if (disabled) {
+        this.setActiveHost("");
+        for (const id of this.sessions.keys()) this.dropSession(id, "session_closed");
+        for (const ws of this.sockets.values()) ws.close();
+      }
+      this.emit();
+    }
+    await this.syncOwnedNodes(snap.nodes, snap.relayUrl);
+    if (changed && !this.remoteDisabled) this.ensureSocketsForAllHosts();
+    if (revision === this.ownedRevision) return snap;
+  }
+
+  async refreshRemoteOwnedNodes(sourceDeviceId?: string): Promise<void> {
+    if (!this.relayShell || this.remoteDisabled) return;
+    const srcId = sourceDeviceId || this.activeHostId;
+    const changed = await discoverRemoteOwnedNodes({
+      sourceDeviceId: srcId, hosts: this.hosts,
+      request: (p, init, id) => this.request(p, init, id), remove: (id) => this.removeHost(id),
+    });
+    if (changed) {
+      this.ensureSocketsForAllHosts();
+      this.sendWatchOnAllSockets();
+      this.emit();
+    }
+  }
+
+  async syncOwnedNodes(nodes: readonly OwnedNodeView[], fallbackRelayUrl = ""): Promise<void> {
+    if (this.relayShell) return;
+    if (await mergeOwnedNodesIntoHostMap(this.hosts, nodes, fallbackRelayUrl, (id) => this.removeHost(id))) {
+      this.installWakeListeners();
+      this.ensureSocketsForAllHosts();
+      this.emit();
+    }
+  }
+
   private buildSnapshot(): RelayClientSnapshot {
     return buildRelaySnapshot({
-      remoteMode: this.remoteMode,
-      hosts: this.hosts.values(),
+      relayShell: this.relayShell,
+      remoteMode: this.isRemoteMode(),
+      hosts: this.remoteDisabled ? [] : this.hosts.values(),
       activeHostId: this.activeHostId,
       sockets: this.sockets.values(),
       hasEverConnected: this.hasEverConnected,
@@ -101,124 +176,115 @@ class RelayClientManager {
     }
   }
 
-  /** Called once at app boot. Detects if served from `clowder relay` or opened with `#pair=`. */
-  async bootstrap(): Promise<{ remoteMode: boolean; pairError?: string }> {
+  private async hydrateSavedHosts(loadBrowserIdentity: boolean): Promise<PairedHost[]> {
+    const saved = await loadPairedHosts();
+    if (loadBrowserIdentity) {
+      this.identity = await loadOrCreateClientIdentity();
+    }
+    for (const h of saved) {
+      this.hosts.set(h.deviceId, buildHostStateFromPaired(h));
+    }
+    return saved;
+  }
+
+  /** Called once at app boot. Detects relay shell vs local desktop and hydrates paired hosts lazily. */
+  async bootstrap(): Promise<{ remoteMode: boolean; relayShell: boolean; pairError?: string }> {
     const rawHash = typeof window !== "undefined" ? window.location.hash : "";
     const hashPayload = rawHash.includes("pair=") ? parsePairingInput(rawHash) : null;
-
-    let isRelayOrigin = Boolean(hashPayload);
-    if (!isRelayOrigin && typeof fetch === "function") {
-      try {
-        const res = await fetch("/api/v1/health", { cache: "no-store" });
-        if (res.ok) {
-          const data = (await res.json()) as { mode?: string };
-          if (data.mode === "relay") {
-            isRelayOrigin = true;
-          }
-        }
-      } catch {
-        // Ignore network errors on boot
-      }
-    }
+    const isRelayOrigin = await detectRelayOrigin(Boolean(hashPayload));
 
     if (!isRelayOrigin) {
-      this.remoteMode = false;
-      return { remoteMode: false };
+      this.relayShell = false;
+      this.activeHostId = "";
+      void clearStoredClientIdentity();
+      try {
+        const saved = await this.hydrateSavedHosts(false);
+        if (saved.length > 0) {
+          await this.refreshOwnedNodes();
+          this.installWakeListeners();
+          this.ensureSocketsForAllHosts();
+          this.emit();
+        }
+      } catch {
+        // IndexedDB unavailable in restricted environments — keep pure local mode
+      }
+      return { remoteMode: false, relayShell: false };
     }
 
-    this.remoteMode = true;
+    this.relayShell = true;
     this.installWakeListeners();
-    this.identity = await loadOrCreateClientIdentity();
-    const saved = await loadPairedHosts();
-    for (const h of saved) {
-      this.hosts.set(h.deviceId, { ...h, online: false, statusKnown: false, sessionReady: false });
-    }
-
-    const storedActive =
-      typeof localStorage !== "undefined" ? localStorage.getItem(ACTIVE_HOST_STORAGE_KEY) ?? "" : "";
-    if (storedActive && this.hosts.has(storedActive)) {
-      this.activeHostId = storedActive;
-    } else if (saved.length > 0) {
-      this.activeHostId = saved[0].deviceId;
-    }
-
+    const saved = await this.hydrateSavedHosts(true);
+    const storedActive = readStoredActiveHostId();
+    this.activeHostId = storedActive && this.hosts.has(storedActive) ? storedActive : (saved[0]?.deviceId ?? "");
     this.ensureSocketsForAllHosts();
     this.emit();
 
     let pairError: string | undefined;
     if (hashPayload) {
-      // Immediately scrub pairing secret from address bar & history.
-      try {
-        window.history.replaceState(null, "", window.location.pathname + window.location.search);
-      } catch {
-        // ignore
-      }
-      try {
-        await this.pairFromPayload(rawHash);
-      } catch (err) {
-        pairError = err instanceof Error ? err.message : String(err);
-      }
+      try { window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch { /* ignore */ }
+      try { await this.pairFromPayload(rawHash); } catch (err) { pairError = err instanceof Error ? err.message : String(err); }
     } else if (this.activeHostId) {
-      // Best-effort warm up active host session
       void this.ensureSession(this.activeHostId).catch(() => {});
     }
-
-    return { remoteMode: true, pairError };
+    return { remoteMode: true, relayShell: true, pairError };
   }
 
   setActiveHost(deviceId: string): void {
-    if (!this.hosts.has(deviceId)) return;
-    if (this.activeHostId === deviceId) return;
-    this.activeHostId = deviceId;
-    try {
-      localStorage.setItem(ACTIVE_HOST_STORAGE_KEY, deviceId);
-    } catch {
-      // ignore
+    const nextId = deviceId.trim();
+    if (nextId === "") {
+      if (this.relayShell || this.activeHostId === "") return;
+      this.activeHostId = "";
+      clearViewCache();
+      this.emit();
+      return;
     }
+    if (this.remoteDisabled || !this.hosts.has(nextId) || this.activeHostId === nextId) return;
+    this.activeHostId = nextId;
+    clearViewCache();
+    if (this.relayShell) writeStoredActiveHostId(nextId);
     this.emit();
-    void this.ensureSession(deviceId).catch(() => {});
+    void this.ensureSession(nextId).catch(() => {});
+  }
+
+  async renameHost(deviceId: string, name: string): Promise<void> {
+    const host = this.hosts.get(deviceId);
+    const trimmed = name.trim();
+    if (!host || !trimmed) return;
+    host.deviceName = trimmed;
+    await savePairedHost(toPairedHostRecord(host));
+    this.emit();
   }
 
   async removeHost(deviceId: string): Promise<void> {
     this.dropSession(deviceId, "removed");
     this.hosts.delete(deviceId);
-    await deletePairedHost(deviceId);
+    const deleted = deletePairedHost(deviceId);
     if (this.activeHostId === deviceId) {
-      const next = Array.from(this.hosts.keys())[0] ?? "";
-      this.activeHostId = next;
-      try {
-        if (next) localStorage.setItem(ACTIVE_HOST_STORAGE_KEY, next);
-        else localStorage.removeItem(ACTIVE_HOST_STORAGE_KEY);
-      } catch {
-        // ignore
-      }
+      this.activeHostId = this.relayShell ? (Array.from(this.hosts.keys())[0] ?? "") : "";
+      clearViewCache();
+      if (this.relayShell) writeStoredActiveHostId(this.activeHostId);
     }
     this.sendWatchOnAllSockets();
     this.emit();
+    await deleted;
   }
 
-  async pairFromPayload(rawInput: string): Promise<RelayHostState> {
+  async pairFromPayload(rawInput: string, opts?: PairPayloadOptions): Promise<RelayHostState> {
+    if (this.remoteDisabled) throw new Error(tr("请先启用本机远程互联", "Enable remote access first"));
     const parsed = parsePairingInput(rawInput);
-    if (!parsed) {
-      throw new Error(tr("无效的配对链接或二维码内容", "Invalid pairing link or QR code"));
+    if (!parsed) throw new Error(tr("无效的配对链接或二维码内容", "Invalid pairing link or QR code"));
+    if (opts?.localDeviceId && parsed.deviceId === opts.localDeviceId) {
+      throw new Error(tr("不能配对本机自己，请粘贴另一台电脑的配对链接", "Cannot pair with this computer itself — paste a pairing link from another computer"));
     }
-    if (!this.identity) {
-      this.identity = await loadOrCreateClientIdentity();
-    }
-    const now = new Date().toISOString();
-    const hostState: RelayHostState = {
-      deviceId: parsed.deviceId,
-      deviceName: parsed.deviceName,
-      relayUrl: parsed.relay,
-      token: parsed.token,
-      signPubB64: parsed.signPub,
-      fingerprint: formatFingerprint(parsed.deviceId),
-      pairedAt: now,
-      lastConnectedAt: now,
-      online: true,
-      statusKnown: true,
-      sessionReady: false,
+    if (this.relayShell && !this.identity) this.identity = await loadOrCreateClientIdentity();
+    if (opts?.clientName?.trim()) this.desktopClientName = opts.clientName.trim();
+    const handshakeOpts: HandshakeClientOptions = {
+      clientName: opts?.clientName?.trim() || (!this.relayShell ? this.desktopClientName || undefined : undefined),
+      clientKind: opts?.clientKind ?? (this.relayShell ? "mobile" : "desktop"),
     };
+
+    const now = new Date().toISOString();
+    const hostState = buildPendingHostStateFromPairing(parsed, formatFingerprint(parsed.deviceId), now);
     const prevHost = this.hosts.get(parsed.deviceId);
     this.hosts.set(parsed.deviceId, hostState);
     this.emit();
@@ -226,39 +292,25 @@ class RelayClientManager {
     let sess: LiveSession;
     try {
       const ws = await this.openOrGetSocket(parsed.relay, parsed.token);
-      const pairSecret = b64uDecode(parsed.pairSecret);
-      sess = await this.performHandshake(ws, hostState, pairSecret);
+      sess = await this.performHandshake(ws, hostState, b64uDecode(parsed.pairSecret), handshakeOpts);
     } catch (err) {
-      if (prevHost) {
-        this.hosts.set(parsed.deviceId, prevHost);
-      } else {
-        this.hosts.delete(parsed.deviceId);
-      }
+      if (prevHost) this.hosts.set(parsed.deviceId, prevHost);
+      else this.hosts.delete(parsed.deviceId);
       this.emit();
       throw err;
     }
     this.sessions.set(hostState.deviceId, sess);
     this.sessionById.set(sess.sessionId, sess);
-
-    const savedHost: PairedHost = {
-      deviceId: hostState.deviceId,
-      deviceName: hostState.deviceName,
-      relayUrl: hostState.relayUrl,
-      token: hostState.token,
-      signPubB64: hostState.signPubB64,
-      fingerprint: hostState.fingerprint,
-      pairedAt: now,
-      lastConnectedAt: now,
-    };
-    await savePairedHost(savedHost);
-    this.activeHostId = hostState.deviceId;
-    try {
-      localStorage.setItem(ACTIVE_HOST_STORAGE_KEY, hostState.deviceId);
-    } catch {
-      // ignore
+    await savePairedHost(toPairedHostRecord(hostState));
+    this.installWakeListeners();
+    if (opts?.activate ?? this.relayShell) {
+      this.activeHostId = hostState.deviceId;
+      clearViewCache();
+      if (this.relayShell) writeStoredActiveHostId(hostState.deviceId);
     }
     this.sendWatchOnAllSockets();
     this.emit();
+    if (this.relayShell) void this.refreshRemoteOwnedNodes(hostState.deviceId);
     return hostState;
   }
 
@@ -273,75 +325,56 @@ class RelayClientManager {
     window.addEventListener("focus", onWake);
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onWake);
     window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      this.probeIdleSessions();
+      if (!shouldSkipHiddenIdleProbe()) this.probeIdleSessions();
     }, 25000);
   }
 
   private probeIdleSessions(): void {
-    if (!this.remoteMode || !this.activeHostId) return;
     const sess = this.sessions.get(this.activeHostId);
+    if (sess) void this.probeSessionOrReset(sess, true);
+  }
+
+  handleNetworkChange(transport: string): void {
     const host = this.hosts.get(this.activeHostId);
-    if (!sess || !host) return;
-    const key = this.socketKey(host.relayUrl, host.token);
-    const ws = this.sockets.get(key);
-    const last = this.lastActivity.get(key) ?? 0;
-    if (ws && ws.readyState === WebSocket.OPEN && Date.now() - last > 30000) {
-      void this.probeSessionOrReset(sess, key, ws);
+    if (transport === "wifi" && host?.lanAddrs?.length && this.sessions.get(this.activeHostId)?.via === "relay") {
+      this.dropSession(host.deviceId, "session_closed");
+      this.emit();
+      void this.ensureSession(host.deviceId).catch(() => {});
+      return;
     }
+    this.wakeAndVerify();
   }
 
-  /** Immediately resumes relay sockets after mobile sleep/backgrounding and checks half-open tunnels. */
   wakeAndVerify(): void {
-    if (!this.remoteMode || this.hosts.size === 0) return;
-    for (const timer of this.reconnectTimers.values()) {
-      clearTimeout(timer);
-    }
+    for (const timer of this.reconnectTimers.values()) clearTimeout(timer);
     this.reconnectTimers.clear();
-
-    const seen = new Set<string>();
-    for (const h of this.hosts.values()) {
-      const key = this.socketKey(h.relayUrl, h.token);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const ws = this.sockets.get(key);
-      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-        this.reconnectAttempts.set(key, 0);
-        void this.openOrGetSocket(h.relayUrl, h.token).catch(() => {
-          this.scheduleSocketReconnect(h.relayUrl, h.token);
-        });
-      } else if (ws.readyState === WebSocket.OPEN) {
-        this.sendWatchForSocket(key, ws);
-        // Probe active host's E2EE tunnel to catch silently dead sockets after phone sleep.
-        const activeSess = this.activeHostId ? this.sessions.get(this.activeHostId) : undefined;
-        if (activeSess && this.socketKey(h.relayUrl, h.token) === key) {
-          void this.probeSessionOrReset(activeSess, key, ws);
-        }
-      }
-    }
+    const active = this.sessions.get(this.activeHostId);
+    if (active) void this.probeSessionOrReset(active);
+    this.ensureSocketsForAllHosts();
   }
 
-  private async probeSessionOrReset(sess: LiveSession, key: string, ws: WebSocket): Promise<void> {
+  private async probeSessionOrReset(sess: LiveSession, idleOnly = false): Promise<void> {
+    const host = this.hosts.get(sess.deviceId);
+    if (!host || this.sessions.get(sess.deviceId) !== sess) return;
+    const key = this.socketKey(host.relayUrl, host.token);
+    if (idleOnly && !sess.directWs && Date.now() - (this.lastActivity.get(key) ?? 0) <= 30000) return;
+    const ws = sess.directWs ?? this.sockets.get(key);
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const pingId = randomId("p");
     const ok = await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        this.pendingPings.delete(pingId);
-        resolve(false);
-      }, 4000);
-      this.pendingPings.set(pingId, {
-        resolve: () => {
-          clearTimeout(timer);
-          resolve(true);
-        },
-        timer,
-      });
+      const timer = setTimeout(() => { this.pendingPings.delete(pingId); resolve(false); }, 4000);
+      this.pendingPings.set(pingId, { resolve: () => { clearTimeout(timer); resolve(true); }, timer });
       void this.sendEncrypted(sess, { t: "ping", id: pingId }).catch(() => {
         clearTimeout(timer);
         this.pendingPings.delete(pingId);
         resolve(false);
       });
     });
-    if (!ok && this.sockets.get(key) === ws) {
+    if (ok || this.sessions.get(sess.deviceId) !== sess) return;
+    if (sess.directWs) {
+      this.dropSession(sess.deviceId, "session_closed");
+      this.emit();
+    } else if (this.sockets.get(key) === ws) {
       try { ws.close(); } catch { /* ignore */ }
     }
   }
@@ -351,16 +384,24 @@ class RelayClientManager {
   }
 
   private ensureSocketsForAllHosts(): void {
+    if (this.remoteDisabled) return;
     const seen = new Set<string>();
     for (const h of this.hosts.values()) {
+      if (!h.relayUrl) continue;
       const key = this.socketKey(h.relayUrl, h.token);
       if (seen.has(key)) continue;
       seen.add(key);
-      void this.openOrGetSocket(h.relayUrl, h.token).catch(() => {});
+      const ws = this.sockets.get(key);
+      if (ws?.readyState === WebSocket.OPEN) this.sendWatchForSocket(key, ws);
+      else if (ws?.readyState !== WebSocket.CONNECTING) {
+        this.reconnectAttempts.set(key, 0);
+        void this.openOrGetSocket(h.relayUrl, h.token).catch(() => this.scheduleSocketReconnect(h.relayUrl, h.token));
+      }
     }
   }
 
   private openOrGetSocket(relayUrl: string, token?: string): Promise<WebSocket> {
+    if (this.remoteDisabled) return Promise.reject(new Error(formatRelayDropReason("session_closed")));
     const key = this.socketKey(relayUrl, token);
     const existing = this.sockets.get(key);
     if (existing && existing.readyState === WebSocket.OPEN) return Promise.resolve(existing);
@@ -403,62 +444,45 @@ class RelayClientManager {
       });
 
       ws.addEventListener("close", (ev) => {
-        if (this.sockets.get(key) === ws) {
-          this.sockets.delete(key);
-        }
-        // Mark sessions dropped & status unknown while relay socket reconnects (avoid false "offline" screen).
+        if (this.sockets.get(key) === ws) this.sockets.delete(key);
         for (const h of this.hosts.values()) {
-          if (this.socketKey(h.relayUrl, h.token) === key) {
-            h.statusKnown = false;
-            h.sessionReady = false;
-            this.dropSession(h.deviceId, "relay_disconnected");
-          }
+          if (this.socketKey(h.relayUrl, h.token) !== key) continue;
+          const active = this.sessions.get(h.deviceId);
+          if (active?.directWs && active.directWs.readyState === WebSocket.OPEN) continue;
+          h.statusKnown = false;
+          h.sessionReady = false;
+          this.dropSession(h.deviceId, "relay_disconnected");
         }
         this.emit();
-        if (!settled) {
-          settled = true;
-          reject(new Error(tr("中继连接已断开", "Relay connection closed")));
-        }
-        // Schedule reconnect if hosts still use this relay; planned relay restarts (1001) use jittered quick reconnect.
+        if (!settled) { settled = true; reject(new Error(tr("中继连接已断开", "Relay connection closed"))); }
         this.scheduleSocketReconnect(relayUrl, token, ev.code === 1001);
       });
 
       ws.addEventListener("error", () => {
-        if (!settled) {
-          settled = true;
-          reject(new Error(tr("无法连接到中继服务器", "Cannot connect to relay server")));
-        }
+        if (!settled) { settled = true; reject(new Error(tr("无法连接到中继服务器", "Cannot connect to relay server"))); }
       });
     });
   }
 
   private scheduleSocketReconnect(relayUrl: string, token?: string, plannedRestart = false): void {
     const key = this.socketKey(relayUrl, token);
-    if (this.reconnectTimers.has(key)) return;
-    const stillUsed = Array.from(this.hosts.values()).some(
-      (h) => this.socketKey(h.relayUrl, h.token) === key,
-    );
-    if (!stillUsed) return;
+    if (this.remoteDisabled || this.reconnectTimers.has(key)) return;
+    if (!Array.from(this.hosts.values()).some((h) => this.socketKey(h.relayUrl, h.token) === key)) return;
     const attempt = plannedRestart ? 0 : (this.reconnectAttempts.get(key) ?? 0);
     const delays = [600, 1200, 2500, 5000];
-    const delay = plannedRestart
-      ? 300 + Math.floor(Math.random() * 600)
-      : delays[Math.min(attempt, delays.length - 1)];
+    const delay = plannedRestart ? 300 + Math.floor(Math.random() * 600) : delays[Math.min(attempt, delays.length - 1)];
     this.reconnectAttempts.set(key, attempt + 1);
     const timer = setTimeout(() => {
       this.reconnectTimers.delete(key);
-      void this.openOrGetSocket(relayUrl, token).catch(() => {
-        this.scheduleSocketReconnect(relayUrl, token);
-      });
+      if (this.remoteDisabled) return;
+      void this.openOrGetSocket(relayUrl, token).catch(() => this.scheduleSocketReconnect(relayUrl, token));
     }, delay);
     this.reconnectTimers.set(key, timer);
   }
 
   private sendWatchOnAllSockets(): void {
     for (const [key, ws] of this.sockets.entries()) {
-      if (ws.readyState === WebSocket.OPEN) {
-        this.sendWatchForSocket(key, ws);
-      }
+      if (ws.readyState === WebSocket.OPEN) this.sendWatchForSocket(key, ws);
     }
   }
 
@@ -473,14 +497,20 @@ class RelayClientManager {
     ws: WebSocket,
     host: RelayHostState,
     pairSecret?: Uint8Array,
+    clientOpts?: HandshakeClientOptions,
   ): Promise<LiveSession> {
-    if (!this.identity) {
-      this.identity = await loadOrCreateClientIdentity();
-    }
-    const { sessionId, ephPriv, ephPubB64, nonceB64, payload } = await buildHandshakeInitBundle(
-      this.identity,
+    const signer = this.relayShell
+      ? webCryptoHandshakeSigner((this.identity ??= await loadOrCreateClientIdentity()))
+      : signLocalDeviceHandshake;
+    const resolvedOpts: HandshakeClientOptions = clientOpts ?? {
+      clientName: !this.relayShell ? this.desktopClientName || undefined : undefined,
+      clientKind: this.relayShell ? "mobile" : "desktop",
+    };
+    const { sessionId, clientId, ephPriv, ephPubB64, nonceB64, payload } = await buildHandshakeInitBundle(
+      signer,
       host.deviceId,
       pairSecret,
+      resolvedOpts,
     );
 
     return new Promise<LiveSession>((resolve, reject) => {
@@ -491,12 +521,17 @@ class RelayClientManager {
 
       this.handshakes.set(sessionId, {
         deviceId: host.deviceId,
+        clientId,
         sessionId,
         clientEphPriv: ephPriv,
         clientEphPubB64: ephPubB64,
         clientNonceB64: nonceB64,
         daemonSignPub: b64uDecode(host.signPubB64),
         resolve: (sess, resp) => {
+          if (this.remoteDisabled || this.hosts.get(host.deviceId) !== host) {
+            reject(new Error(formatRelayDropReason("removed")));
+            return;
+          }
           host.deviceName = resp.deviceName || host.deviceName;
           host.daemonVersion = resp.daemonVersion;
           host.online = true;
@@ -517,14 +552,7 @@ class RelayClientManager {
         timer,
       });
 
-      ws.send(
-        JSON.stringify({
-          op: "hs_init",
-          deviceId: host.deviceId,
-          sessionId,
-          payload,
-        }),
-      );
+      ws.send(JSON.stringify({ op: "hs_init", deviceId: host.deviceId, sessionId, payload }));
     });
   }
 
@@ -533,19 +561,42 @@ class RelayClientManager {
     if (!targetId) throw new Error(tr("尚未配对任何电脑", "No computer paired yet"));
     const existing = this.sessions.get(targetId);
     if (existing) return existing;
-
     const inFlight = this.connectingHost.get(targetId);
     if (inFlight) return inFlight;
-
     const host = this.hosts.get(targetId);
-    if (!host) throw new Error(tr("未找到目标电脑", "Target computer not found"));
+    if (this.remoteDisabled || !host) throw new Error(tr("未找到目标电脑", "Target computer not found"));
+
+    const hs = makeVoucherAwareHandshake({
+      relayShell: this.relayShell, hosts: this.hosts, sessions: this.sessions,
+      performHandshake: (s, target, voucher) =>
+        this.performHandshake(s, target, undefined, voucher ? { clientKind: "mobile", voucher } : undefined),
+      request: (p, init, devId) => this.request(p, init, devId),
+    });
 
     const promise = (async () => {
       try {
+        const lanSess = shouldAttemptDirectLan(this.relayShell) ? await establishDirectLanSession({
+          host,
+          performHandshake: hs,
+          onEnvelope: (env) => void this.handleEnvelope(env),
+          onSessionClosed: (s) => {
+            if (this.sessionById.get(s.sessionId) === s) { this.dropSession(host.deviceId, "session_closed"); this.emit(); }
+          },
+        }) : null;
+        if (lanSess) {
+          this.sessions.set(targetId, lanSess);
+          this.sessionById.set(lanSess.sessionId, lanSess);
+          this.emit();
+          return lanSess;
+        }
+        if (this.remoteDisabled || this.hosts.get(targetId) !== host) throw new Error(formatRelayDropReason("removed"));
         const ws = await this.openOrGetSocket(host.relayUrl, host.token);
-        const sess = await this.performHandshake(ws, host);
+        const sess = await hs(ws, host);
+        sess.via = "relay";
+        host.via = "relay";
         this.sessions.set(targetId, sess);
         this.sessionById.set(sess.sessionId, sess);
+        this.emit();
         return sess;
       } finally {
         this.connectingHost.delete(targetId);
@@ -560,20 +611,9 @@ class RelayClientManager {
     if (!sess) return;
     this.sessions.delete(deviceId);
     this.sessionById.delete(sess.sessionId);
-    const errMsg = formatRelayDropReason(reason);
-    for (const p of sess.pendingHttp.values()) {
-      clearTimeout(p.timer);
-      p.reject(new Error(errMsg));
-    }
-    sess.pendingHttp.clear();
-    for (const s of sess.sseStreams.values()) {
-      s.onClose?.();
-    }
-    sess.sseStreams.clear();
+    teardownLiveSession(sess, reason);
     const h = this.hosts.get(deviceId);
-    if (h) {
-      h.sessionReady = false;
-    }
+    if (h) h.sessionReady = false;
   }
 
   private async handleHandshakeResp(sessionId: string, resp: HandshakeResp): Promise<void> {
@@ -582,8 +622,7 @@ class RelayClientManager {
     this.handshakes.delete(sessionId);
     clearTimeout(hs.timer);
     try {
-      if (!this.identity) throw new Error("missing client identity");
-      hs.resolve(await verifyHandshakeRespAndDerive(this.identity, hs, resp), resp);
+      hs.resolve(await verifyHandshakeRespAndDerive(hs, resp), resp);
     } catch (err) {
       hs.reject(err instanceof Error ? err : new Error(String(err)));
     }
@@ -601,33 +640,17 @@ class RelayClientManager {
       }
       return;
     }
-    if (tf.t === "pong" && tf.id) {
-      const p = this.pendingPings.get(tf.id);
-      if (p) { this.pendingPings.delete(tf.id); p.resolve(); }
-    } else if (tf.t === "http_res" && tf.id) {
-      const pending = sess.pendingHttp.get(tf.id);
-      if (!pending) return;
-      sess.pendingHttp.delete(tf.id);
-      clearTimeout(pending.timer);
-      void decodeTunneledHttpResponse(tf).then(
-        (res) => pending.resolve(res),
-        (err) => pending.reject(err instanceof Error ? err : new Error(String(err))),
-      );
-    } else if (tf.t === "sse_chunk" && tf.id && typeof tf.chunk === "string") {
-      const stream = sess.sseStreams.get(tf.id);
-      if (stream) parseSSEChunks(stream, tf.chunk);
-    } else if (tf.t === "sse_close" && tf.id) {
-      const stream = sess.sseStreams.get(tf.id);
-      if (stream) { sess.sseStreams.delete(tf.id); stream.onClose?.(); }
-    }
+    routeDecryptedTunnelFrame(sess, tf, this.pendingPings);
   }
 
   private async handleEnvelope(env: WireEnvelope): Promise<void> {
     if (env.op === "device_status" && env.deviceId) {
       const h = this.hosts.get(env.deviceId);
       if (h) {
+        const activeSess = this.sessions.get(h.deviceId);
+        const hasDirectLan = Boolean(activeSess?.directWs && activeSess.directWs.readyState === WebSocket.OPEN);
         const wasReady = h.online && h.statusKnown && h.sessionReady;
-        h.online = Boolean(env.online);
+        h.online = Boolean(env.online) || hasDirectLan;
         h.statusKnown = true;
         if (env.deviceName) h.deviceName = env.deviceName;
         if (!h.online) this.dropSession(h.deviceId, "device_offline");
@@ -681,13 +704,13 @@ class RelayClientManager {
       // Pre-check UTF-8 plaintext + outer envelope size BEFORE opening/encrypting so oversized
       // payloads never advance cipher seq or tear down concurrent chat/SSE traffic.
       const pt = encodeTunnelFrameWithinBudget(frame, sess.deviceId, sess.sessionId);
-      const ws = await this.openOrGetSocket(host.relayUrl, host.token);
+      const ws = sess.directWs ?? (await this.openOrGetSocket(host.relayUrl, host.token));
       if (this.sessionById.get(sess.sessionId) !== sess) {
         throw new Error(formatRelayDropReason("session_closed"));
       }
       const { seq, ctB64 } = await sess.cipher.sealBytes(pt);
       if (ws.readyState !== (typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1)) {
-        throw new Error(formatRelayDropReason("relay_disconnected"));
+        throw new Error(formatRelayDropReason(sess.directWs ? "session_closed" : "relay_disconnected"));
       }
       ws.send(JSON.stringify({
         op: "frame", deviceId: sess.deviceId, sessionId: sess.sessionId, seq, ct: ctB64,
@@ -720,25 +743,14 @@ class RelayClientManager {
     deviceId?: string,
   ): Promise<TunneledResponse> {
     const sess = await this.ensureSession(deviceId);
-    const reqId = randomId("r");
-    return new Promise<TunneledResponse>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        sess.pendingHttp.delete(reqId);
-        const h = this.hosts.get(sess.deviceId);
-        if (h) {
-          const key = this.socketKey(h.relayUrl, h.token);
-          const ws = this.sockets.get(key);
-          if (ws && ws.readyState === WebSocket.OPEN) void this.probeSessionOrReset(sess, key, ws);
-        }
-        reject(new Error(tr("远程请求超时", "Remote request timed out")));
-      }, timeoutMs);
-      sess.pendingHttp.set(reqId, { resolve, reject, timer });
-      void this.sendEncrypted(sess, { t: "http_req", id: reqId, method: payload.method, path, headers: payload.headers, bodyB64: payload.bodyB64 }).catch((err) => {
-        clearTimeout(timer);
-        sess.pendingHttp.delete(reqId);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      });
-    });
+    return dispatchTunneledHttpFrame(
+      sess,
+      path,
+      payload,
+      timeoutMs,
+      (s, frame) => this.sendEncrypted(s, frame),
+      (s) => void this.probeSessionOrReset(s),
+    );
   }
 
   openSSE(
@@ -756,24 +768,10 @@ class RelayClientManager {
       .then(async (sess) => {
         if (closed) return;
         activeSess = sess;
-        sess.sseStreams.set(sseId, {
-          id: sseId,
-          path,
-          buffer: "",
-          onEvent,
-          onClose: () => {
-            if (!closed) onClose?.();
-          },
-        });
-        await this.sendEncrypted(sess, {
-          t: "sse_open",
-          id: sseId,
-          path,
-        });
+        sess.sseStreams.set(sseId, { id: sseId, path, buffer: "", onEvent, onClose: () => { if (!closed) onClose?.(); } });
+        await this.sendEncrypted(sess, { t: "sse_open", id: sseId, path });
       })
-      .catch(() => {
-        if (!closed) onClose?.();
-      });
+      .catch(() => { if (!closed) onClose?.(); });
 
     return () => {
       if (closed) return;
@@ -786,13 +784,15 @@ class RelayClientManager {
   }
 
   acquireBlobUrl(path: string, deviceId = this.activeHostId, retry = 0) {
-    return this.media.acquire(deviceId + "|" + path, retry, () => this.fetchBlob(path, deviceId));
+    return this.media.acquire(deviceId + "|" + path, retry, () => this.fetchMedia(path, deviceId));
+  }
+
+  async fetchMedia(path: string, deviceId?: string) {
+    return parseTunneledMediaResponse(await this.request(path, { method: "GET" }, deviceId));
   }
 
   async fetchBlob(path: string, deviceId?: string): Promise<Blob> {
-    const res = await this.request(path, { method: "GET" }, deviceId);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return new Blob([res.bytes.slice()], { type: res.headers["Content-Type"] || "application/octet-stream" });
+    return (await this.fetchMedia(path, deviceId)).blob;
   }
 }
 

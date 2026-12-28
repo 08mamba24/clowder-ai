@@ -75,6 +75,10 @@ func BuiltinDrivers() []AccountDriver {
 		grokDriver{},
 		devinDriver{},
 		geminiDriver{},
+		copilotDriver(),
+		cursorDriver(),
+		qwenDriver(),
+		codebuddyDriver(),
 	}
 }
 
@@ -85,20 +89,36 @@ func isHarnessInstalled(spec clowderruntime.AdapterSpec) bool {
 
 // --- Default path helpers for all non-Codex/Claude CLIs ---
 
-func defaultAgyTokenPath() string     { return clowderruntime.AgyTokenPath() }
-func defaultGrokHome() string         { return clowderruntime.GrokHomeDir() }
-func defaultDevinCredPath() string    { return clowderruntime.DevinCredPath() }
-func defaultKimiHome() string         { return clowderruntime.KimiHomeDir() }
-func defaultGeminiHome() string       { return clowderruntime.GeminiConfigDir() }
-func defaultDSHHome() string          { return clowderruntime.DSHHomeDir() }
-func defaultOpenCodeAuthPath() string { return clowderruntime.OpenCodeAuthPath() }
-func defaultPiAgentDir() string       { return clowderruntime.PiAgentDir() }
+func defaultAgyTokenPath() string       { return clowderruntime.AgyTokenPath() }
+func defaultGrokHome() string           { return clowderruntime.GrokHomeDir() }
+func defaultDevinCredPath() string      { return clowderruntime.DevinCredPath() }
+func defaultKimiHome() string           { return clowderruntime.KimiHomeDir() }
+func defaultGeminiHome() string         { return clowderruntime.GeminiConfigDir() }
+func defaultDSHHome() string            { return clowderruntime.DSHHomeDir() }
+func defaultOpenCodeAuthPath() string   { return clowderruntime.OpenCodeAuthPath() }
+func defaultPiAgentDir() string         { return clowderruntime.PiAgentDir() }
+func defaultCopilotHome() string        { return clowderruntime.CopilotHomeDir() }
+func defaultCursorConfigDir() string    { return clowderruntime.CursorConfigDir() }
+func defaultQwenHome() string           { return clowderruntime.QwenHomeDir() }
+func defaultCodeBuddyConfigDir() string { return clowderruntime.CodeBuddyConfigDir() }
 
 func methodsOf(spec clowderruntime.AdapterSpec) []clowderruntime.AuthMethodSpec {
-	if spec.Auth == nil || len(spec.Auth.Methods) == 0 {
-		return nil
+	return clowderruntime.ResolvedAuthMethods(spec)
+}
+
+func platformAccountCapability(spec clowderruntime.AdapterSpec, installed bool) AdapterCapability {
+	methods := methodsOf(spec)
+	return AdapterCapability{
+		ID:                 spec.ID,
+		Label:              spec.Label,
+		Installed:          installed,
+		Supported:          true,
+		AccountKind:        AccountKindAccount,
+		CanOAuthAdd:        len(methods) > 0,
+		LoginMethods:       methods,
+		SupportsQuota:      true,
+		SupportsAutoSwitch: true,
 	}
-	return append([]clowderruntime.AuthMethodSpec{}, spec.Auth.Methods...)
 }
 
 func shortHash(b []byte) string {

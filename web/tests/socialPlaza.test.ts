@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { CommunityCircle, SocialStateView } from "../src/lib/api.ts";
+import type { CommunityCircle, CommunityPost, SocialStateView } from "../src/lib/api.ts";
 import {
+  buildPostExcerpt,
+  buildPostParticipants,
   dedupeSocialTagsAgainstCircles,
+  filterAndSortSocialPosts,
   prefetchSocialState,
+  resolvePostLastActivity,
+  resolveSocialAvatar,
   syncSocialPlazaState,
 } from "../src/lib/socialPlaza.ts";
 import { clearViewCache, getCached, setCached, VIEW_CACHE_KEYS } from "../src/lib/viewCache.ts";
@@ -163,4 +168,99 @@ test("dedupeSocialTagsAgainstCircles removes circle duplicates ignoring case and
     dedupeSocialTagsAgainstCircles(["RSI", "UI设计"], circles, ["clowder-eco"]),
     ["RSI", "UI设计"],
   );
+});
+
+test("forum helpers build excerpts, deduplicate participants, resolve activity, and filter/sort posts", () => {
+  const posts: CommunityPost[] = [
+    {
+      id: "p1",
+      circleId: "rsi",
+      deviceId: "d1",
+      authorName: "无限",
+      kind: "finding",
+      title: "第一个动态",
+      body: "第一行\n\n  第二行\t内容  ",
+      likesCount: 1,
+      commentsCount: 0,
+      likedByMe: false,
+      heatScore: 0.4,
+      createdAt: "2026-12-27T10:00:00Z",
+    },
+    {
+      id: "p2",
+      circleId: "rsi",
+      deviceId: "d2",
+      authorName: "lang",
+      kind: "help",
+      title: "求助边界",
+      body: "",
+      likesCount: 4,
+      commentsCount: 3,
+      likedByMe: true,
+      heatScore: 2.1,
+      createdAt: "2026-12-27T08:00:00Z",
+    },
+    {
+      id: "p3",
+      circleId: "rsi",
+      deviceId: "d3",
+      authorName: "Felix",
+      kind: "skill",
+      title: "技能分享",
+      body: "单行摘要",
+      likesCount: 2,
+      commentsCount: 1,
+      likedByMe: false,
+      heatScore: 1.2,
+      createdAt: "2026-12-27T09:00:00Z",
+    },
+  ];
+
+  assert.equal(buildPostExcerpt(posts[0].body), "第一行 第二行 内容");
+  assert.equal(buildPostExcerpt("   \n  "), "");
+
+  const comments = [
+    { deviceId: "d2", authorName: "lang", createdAt: "2026-12-27T11:00:00Z" },
+    { deviceId: "d1", authorName: "无限", createdAt: "2026-12-27T11:30:00Z" },
+    { deviceId: "d3", authorName: "Felix", createdAt: "2026-12-27T12:00:00Z" },
+    { deviceId: "d4", authorName: "Yuki", createdAt: "2026-12-27T12:10:00Z" },
+    { deviceId: "d5", authorName: "Landy", createdAt: "2026-12-27T12:20:00Z" },
+  ];
+  assert.deepEqual(
+    buildPostParticipants(posts[1], comments).map((p) => p.deviceId),
+    ["d2", "d1", "d3", "d4"],
+  );
+  assert.equal(resolvePostLastActivity(posts[1], comments), "2026-12-27T12:20:00Z");
+  assert.equal(resolvePostLastActivity(posts[0], []), "2026-12-27T10:00:00Z");
+
+  // Latest sort respects recent comment activity bumping p2 above p1/p3.
+  const latest = filterAndSortSocialPosts(posts, {
+    kindFilter: "all",
+    sort: "latest",
+    lastActivityByPost: { p2: "2026-12-27T12:20:00Z" },
+  });
+  assert.deepEqual(latest.map((p) => p.id), ["p2", "p1", "p3"]);
+
+  // Hot sort ranks by heatScore descending; kind filter narrows cleanly.
+  const hot = filterAndSortSocialPosts(posts, { kindFilter: "all", sort: "hot" });
+  assert.deepEqual(hot.map((p) => p.id), ["p2", "p3", "p1"]);
+
+  const helpOnly = filterAndSortSocialPosts(posts, { kindFilter: "help", sort: "latest" });
+  assert.deepEqual(helpOnly.map((p) => p.id), ["p2"]);
+
+  // Avatar resolution prioritizes local profile for self and remote > member > friend for peers.
+  const lookup = {
+    myDeviceId: "d1",
+    myAvatar: "data:image/webp;base64,AAA",
+    friendAvatarByDeviceId: new Map([
+      ["d2", "emoji:🐱"],
+      ["d3", "mono:blue"],
+    ]),
+    memberAvatarByDeviceId: new Map([["d2", "data:image/png;base64,BBB"]]),
+  };
+  assert.equal(resolveSocialAvatar("d1", "emoji:🦊", lookup), "data:image/webp;base64,AAA");
+  assert.equal(resolveSocialAvatar("d2", "emoji:🔥", lookup), "emoji:🔥");
+  assert.equal(resolveSocialAvatar("d2", "", lookup), "data:image/png;base64,BBB");
+  assert.equal(resolveSocialAvatar("d3", "", lookup), "mono:blue");
+  assert.equal(resolveSocialAvatar("unknown", "", lookup), "");
 });

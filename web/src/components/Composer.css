@@ -370,6 +370,16 @@
   transition: background 120ms ease, box-shadow 120ms ease;
 }
 
+.composer-emote-img {
+  display: inline-block;
+  width: 1.44em;
+  height: 1.44em;
+  margin: 0 1px;
+  vertical-align: -0.3em;
+  object-fit: contain;
+  cursor: default;
+}
+
 .composer-pill:is(.is-mention, .is-work, .is-topic, .is-loop) {
   background: color-mix(in srgb, var(--pill-tone) var(--pill-bg-a, 10%), var(--paper));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--pill-tone) var(--pill-ring-a, 24%), transparent);
@@ -645,6 +655,11 @@
 .composer-queue-icon-btn:hover {
   background: var(--hover);
   color: var(--ink-strong);
+}
+
+.composer-tool-btn.is-active {
+  background: var(--selected);
+  color: var(--blue);
 }
 
 .composer-stop-ghost-btn:hover {

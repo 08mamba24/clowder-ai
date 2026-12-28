@@ -20,6 +20,7 @@ import (
 	"github.com/meow-club/clowder-ai-air/internal/browser"
 	"github.com/meow-club/clowder-ai-air/internal/cliupdate"
 	"github.com/meow-club/clowder-ai-air/internal/companion"
+	"github.com/meow-club/clowder-ai-air/internal/elevate"
 	"github.com/meow-club/clowder-ai-air/internal/engine"
 	"github.com/meow-club/clowder-ai-air/internal/friends"
 	"github.com/meow-club/clowder-ai-air/internal/handoff"
@@ -191,15 +192,18 @@ type Server struct {
 	runners       *runtime.Registry
 	mux           *http.ServeMux
 	storage       *storage.Manager
+	companionMu   sync.Mutex
 	companion     *companion.Manager
 	accounts      *accounts.Manager
 	plugins       *plugins.Manager
 	webSearch     *websearch.Service
 	terms         *term.Manager
+	elevate       *elevate.Manager
 	quotas        *usage.QuotaService
 	scheduler     *scheduler.Scheduler
 	fsWatcher     *fsWatcher
 	ingestLimiter *ingestRateLimiter
+	stickersMu    sync.Mutex
 
 	libraryState serverLibraryState
 	remoteState  serverRemoteState
@@ -236,6 +240,7 @@ func New(st *store.Store, eng *engine.Engine, runners *runtime.Registry) *Server
 		runners:       runners,
 		webSearch:     websearch.NewService(),
 		terms:         term.NewManager(),
+		elevate:       elevate.NewManager(),
 		quotas:        usage.NewQuotaService(st),
 		scheduler:     scheduler.New(st, eng),
 		mux:           http.NewServeMux(),
@@ -265,6 +270,7 @@ func New(st *store.Store, eng *engine.Engine, runners *runtime.Registry) *Server
 
 	if eng != nil {
 		s.registerBuiltinApprovalHandlers()
+		s.bindElevateCallbacks()
 		s.quotas.SetOnUpdated(func(resp usage.QuotasResponse) {
 			enriched := usage.LocalizeQuotasResponse(resp, st.GetResolvedLocale(context.Background()))
 			eng.Broker().Publish(engine.GlobalTopicKey, engine.SSEEvent{
@@ -404,6 +410,7 @@ func (s *Server) AttachDefaultServices(ctx context.Context, absData, ver string,
 
 	compMgr := companion.NewManager(companion.DefaultDirForDB(absData), s.store, s.engine, s.runners)
 	compMgr.SetRuntimeInfo(ver, startedAt)
+	compMgr.SetSessionScanDirs(companion.DefaultExternalCLIScanDirs())
 	s.SetCompanionManager(compMgr)
 	_, _ = compMgr.EnsureReady(ctx)
 
@@ -523,8 +530,8 @@ func (s *Server) StartScheduler() {
 	if s.scheduler != nil {
 		s.scheduler.Start()
 	}
-	if s.companion != nil {
-		s.companion.Start()
+	if mgr := s.loadedCompanionMgr(); mgr != nil {
+		mgr.Start()
 	}
 	if s.lifecycle.autoArchiver != nil {
 		s.lifecycle.autoArchiver.Start()
@@ -557,8 +564,8 @@ func (s *Server) StopScheduler() {
 	if s.scheduler != nil {
 		s.scheduler.Stop()
 	}
-	if s.companion != nil {
-		s.companion.Stop()
+	if mgr := s.loadedCompanionMgr(); mgr != nil {
+		mgr.Stop()
 	}
 	if s.lifecycle.autoArchiver != nil {
 		s.lifecycle.autoArchiver.Stop()
@@ -568,13 +575,6 @@ func (s *Server) StopScheduler() {
 	}
 	if s.quotas != nil {
 		s.quotas.StopBackgroundRefresh()
-	}
-}
-
-func (s *Server) closeRemoteServices() {
-	s.PauseFriendsLAN()
-	if s.remoteState.relay != nil {
-		s.remoteState.relay.Close()
 	}
 }
 
@@ -592,8 +592,11 @@ func (s *Server) SetDraining() {
 	if s.terms != nil {
 		s.terms.Close()
 	}
+	if s.elevate != nil {
+		s.elevate.Close()
+	}
 	s.closeMCPRouter()
-	s.closeRemoteServices()
+	s.PauseFriendsLAN()
 }
 
 // StopStreams terminates active SSE streams so clients immediately reconnect to the successor.
@@ -632,8 +635,11 @@ func (s *Server) Close() error {
 	if s.terms != nil {
 		s.terms.Close()
 	}
+	if s.elevate != nil {
+		s.elevate.Close()
+	}
 	s.closeMCPRouter()
-	s.closeRemoteServices()
+	s.PauseFriendsLAN()
 	s.lifecycle.bgWG.Wait()
 	s.commonsState.mu.Lock()
 	cw := s.commonsState.watcher

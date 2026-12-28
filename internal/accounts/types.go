@@ -18,6 +18,10 @@ const (
 	AdapterGrok        = "grok"
 	AdapterDevin       = "devin"
 	AdapterGemini      = "gemini"
+	AdapterCopilot     = "copilot"
+	AdapterCursor      = "cursor"
+	AdapterQwen        = "qwen"
+	AdapterCodeBuddy   = "codebuddy"
 
 	AuthKindOAuth      = "oauth"
 	AuthKindSetupToken = "setup_token"
@@ -53,6 +57,7 @@ type AccountQuota struct {
 	ReadAt      *time.Time      `json:"readAt,omitempty"`
 	Error       string          `json:"error,omitempty"`
 	UpdatedAuth json.RawMessage `json:"-"` // internal: refreshed credential bytes to persist back to vault
+	Renewable   bool            `json:"-"` // internal: access token expired but the CLI can renew it, so the sign-in is still valid
 }
 
 // AdapterCapability describes one built-in CLI harness's multi-account support,

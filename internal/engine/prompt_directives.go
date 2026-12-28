@@ -227,6 +227,15 @@ func formatExternalEventPromptForLocaleWithOpts(m store.Message, loc i18n.Locale
 		}
 		return formatFriendMessagePrompt(m, friendID, friendName, fromCat, via, threadID, m.Channel == store.ChannelDM, src == "human", loc, shareNote)
 	}
+	if m.EventMeta != nil && m.EventMeta.EventType == DeviceEventType {
+		deviceID := strings.TrimPrefix(strings.TrimSpace(m.EventMeta.SourceID), "device:")
+		threadID, via, fromCat, _, _ := parseFriendEventTopicKeyFull(m.EventMeta.TopicKey)
+		deviceName := strings.TrimSpace(m.EventMeta.SourceName)
+		if fromCat != "" && strings.HasSuffix(deviceName, " · "+fromCat) {
+			deviceName = strings.TrimSuffix(deviceName, " · "+fromCat)
+		}
+		return formatDeviceMessagePrompt(m, deviceID, deviceName, fromCat, via, threadID, m.Channel == store.ChannelDM, loc)
+	}
 	if m.EventMeta != nil && m.EventMeta.EventType == GroupEventType {
 		return formatGroupMessagePrompt(m, groupName, loc)
 	}
@@ -268,22 +277,15 @@ func formatEndlessGoalPrefixForTurn(topic store.Topic, self store.Agent, isDM bo
 }
 
 func formatTopicTitleHintForTurn(topic store.Topic, isDM bool, loc i18n.Locale) string {
-	if isDM || topic.TitleSource == store.TitleSourceManual {
+	if isDM || topic.TitleSource == store.TitleSourceManual || !isPlaceholderOrAutoTitle(topic) {
 		return ""
 	}
 	c := turnCopyForLocale(loc)
-	cliCmd := cliCommandForOS(goruntime.GOOS)
 	title := strings.TrimSpace(topic.Title)
-	if isPlaceholderOrAutoTitle(topic) {
-		if title == "" {
-			title = c.newTopicFallback
-		}
-		return fmt.Sprintf(c.titleAutoFmt, title, cliCmd)
-	}
 	if title == "" {
-		return ""
+		title = c.newTopicFallback
 	}
-	return fmt.Sprintf(c.titleNamedFmt, title, cliCmd)
+	return fmt.Sprintf(c.titleAutoFmt, title, cliCommandForOS(goruntime.GOOS))
 }
 
 func formatEndlessContinuationHint(round int, freshSession bool, hasGoal bool, loc i18n.Locale) string {

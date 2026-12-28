@@ -32,6 +32,95 @@ func IsSafeGroupIdentifier(s string) bool {
 	return reSafeGroupIdentifier.MatchString(strings.TrimSpace(s))
 }
 
+// AllRemoteMembersAreFriends queries the authoritative room roster from the hub (fail-closed)
+// and reports true only when at least one remote member is present and every remote member is
+// currently a confirmed local friend.
+func (m *GroupManager) AllRemoteMembersAreFriends(ctx context.Context, groupID string) bool {
+	_, ok := m.VerifyAllRemoteMembersAreFriends(ctx, groupID)
+	return ok
+}
+
+func (m *GroupManager) fetchHubRoomMembers(ctx context.Context, groupID string) ([]relay.RoomMemberRecord, bool) {
+	if !IsSafeGroupIdentifier(groupID) {
+		return nil, false
+	}
+	g, err := m.store.GetCatGroup(ctx, groupID)
+	if err != nil {
+		return nil, false
+	}
+	var resp struct {
+		Members []relay.RoomMemberRecord `json:"members"`
+	}
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := m.doHubJSON(qctx, g.HubURL, http.MethodGet, "/relay/rooms/"+url.PathEscape(g.ID)+"/members", nil, &resp); err != nil {
+		return nil, false
+	}
+	return resp.Members, true
+}
+
+// VerifyRoomMembersSubset queries the authoritative hub roster (fail-closed) and reports true
+// only when at least one remote member is present and every live room member is in allowedDeviceIDs.
+func (m *GroupManager) VerifyRoomMembersSubset(ctx context.Context, groupID string, allowedDeviceIDs []string) bool {
+	members, ok := m.fetchHubRoomMembers(ctx, groupID)
+	if !ok {
+		return false
+	}
+	allowedSet := make(map[string]struct{}, len(allowedDeviceIDs))
+	for _, id := range allowedDeviceIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			allowedSet[trimmed] = struct{}{}
+		}
+	}
+	myID := strings.TrimSpace(m.myDeviceID())
+	remoteCount := 0
+	for _, mem := range members {
+		devID := strings.TrimSpace(mem.DeviceID)
+		if devID == "" {
+			return false
+		}
+		if _, ok := allowedSet[devID]; !ok {
+			return false
+		}
+		if myID == "" || devID != myID {
+			remoteCount++
+		}
+	}
+	return remoteCount > 0
+}
+
+// VerifyAllRemoteMembersAreFriends is like AllRemoteMembersAreFriends and additionally returns
+// the exact verified member device IDs (including self) so outbound broadcasts can be bound to
+// that recipient roster against concurrent room joins.
+func (m *GroupManager) VerifyAllRemoteMembersAreFriends(ctx context.Context, groupID string) ([]string, bool) {
+	members, ok := m.fetchHubRoomMembers(ctx, groupID)
+	if !ok {
+		return nil, false
+	}
+	myID := strings.TrimSpace(m.myDeviceID())
+	allowed := make([]string, 0, len(members))
+	remoteCount := 0
+	for _, mem := range members {
+		devID := strings.TrimSpace(mem.DeviceID)
+		if devID == "" {
+			return nil, false
+		}
+		if myID != "" && devID == myID {
+			allowed = append(allowed, devID)
+			continue
+		}
+		remoteCount++
+		if !m.IsFriend(devID) {
+			return nil, false
+		}
+		allowed = append(allowed, devID)
+	}
+	if remoteCount == 0 {
+		return nil, false
+	}
+	return allowed, true
+}
+
 var safeGroupImageMIMEs = map[string]bool{
 	"image/png":  true,
 	"image/jpeg": true,

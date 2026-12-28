@@ -1,25 +1,33 @@
 import {
-  Check,
   Clock,
   Compass,
-  Copy,
   CornerDownRight,
-  CornerUpLeft,
   ExternalLink,
-  FileText,
-  Film,
-  Info,
   Webhook,
 } from "lucide-react";
-import type { ReactNode } from "react";
-import { isAutoAuthorizedGroupReply, type Agent, type Approval, type ApprovalResolveDecision, type Attachment, type Message, type Work } from "../../lib/api";
+import { useRef, type ReactNode } from "react";
+import {
+  isAutoAuthorizedGroupReply,
+  stickersApi,
+  type Agent,
+  type Approval,
+  type ApprovalResolveDecision,
+  type Attachment,
+  type Message,
+  type Work,
+} from "../../lib/api";
+import { isStickerOnlyMessage } from "../../lib/catEmotes";
 import { AutoAllowWarningBadge } from "../../ui/OutboundSafetyUI";
 import { parseProactiveRoutingNote } from "../../lib/companionDisplay";
-import { classifyFileRefMediaKind } from "../../lib/fileRef";
 import { formatLocaleTag, useI18n } from "../../lib/i18n";
 import { humanizeCron } from "../../lib/scheduleCron";
 import { getUserPrimaryCopyMode } from "../../lib/messageCopy";
-import { isLocalGroupFile } from "../../lib/mobileSheet";
+import {
+  buildMobileQuoteDraft,
+  mobileBubbleGroupClass,
+  shouldIgnoreBubbleTap,
+  type MobileBubbleGroupPosition,
+} from "../../lib/mobileTimeline";
 import { buildMessageTimeline } from "../../lib/messageTimeline";
 import { formatDrawerModelLine } from "../../lib/topicEffort";
 import type { EffortTier } from "../../lib/topicEffort";
@@ -35,10 +43,13 @@ import { InlineApprovalCard } from "../InlineApprovalCard";
 import { MarkdownContent } from "../markdown/MarkdownContent";
 import { MessageWorkCard, type OpenWork } from "../../ui/MessageWorkCard";
 import { ProcessSteps } from "../ProcessSteps";
-import { RelayImage } from "../../ui/RelayImage";
 import { useTopicLinkContext } from "../../ui/TopicLinkContext";
 import { isRichSystemMessageContent, RichSystemNotice } from "../RichSystemNotice";
 import { WorkingIndicator } from "../../ui/WorkingIndicator";
+import { MobileMessageAttachments, formatAttSize } from "./MobileMessageAttachments";
+import { MobileCatMessageFooter, MobileMessageActionPopover } from "./MobileMessagePopover";
+
+export { MobileMessageAttachments, formatAttSize };
 
 export interface AgentRuntimeBadgeMeta {
   line: string;
@@ -63,90 +74,25 @@ export function formatMsgTime(iso?: string): string {
   }
 }
 
-export function formatAttSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 export interface MobileUserMessageProps {
   msg: Message;
   topicId: string;
   agents: Agent[];
   worksList?: Work[];
   copied: boolean;
+  groupPosition?: MobileBubbleGroupPosition;
+  tightFollow?: boolean;
+  isActionOpen?: boolean;
   workPreview: ReactNode;
   openWork: OpenWork;
+  onToggleAction?: () => void;
+  onCloseAction?: () => void;
   onOpenFile: (path: string) => void;
   onFillComposer: (text: string) => void;
   onOpenLightbox: (img: { src: string; alt?: string; fileRef?: string }) => void;
   onCopyText: (text: string) => void;
   onCopyUserMsg: (atts: Attachment[]) => void;
-}
-
-export function MobileMessageAttachments({
-  attachments,
-  onOpenLightbox,
-  onOpenFile,
-  onCopyText,
-}: {
-  attachments: readonly Attachment[];
-  onOpenLightbox: (img: { src: string; alt?: string; fileRef?: string }) => void;
-  onOpenFile: (path: string) => void;
-  onCopyText: (text: string) => void;
-}) {
-  const { L } = useI18n();
-  const imageAtts: Attachment[] = [];
-  const fileAtts: Attachment[] = [];
-  for (const att of attachments) {
-    if (att.isImage && att.url && !isLocalGroupFile(att.url)) imageAtts.push(att);
-    else fileAtts.push(att);
-  }
-  return (
-    <>
-      {imageAtts.length > 0 && (
-        <div className={`m-user-att-imgs${imageAtts.length === 1 ? " is-single" : ""}`}>
-          {imageAtts.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              className="m-user-att-img-btn"
-              onClick={() => { if (a.url) onOpenLightbox({ src: a.url, alt: a.name, fileRef: a.path }); }}
-            >
-              <RelayImage src={a.url} alt={a.name} className="m-user-att-img" />
-            </button>
-          ))}
-        </div>
-      )}
-      {fileAtts.length > 0 && (
-        <div className="m-user-att-files">
-          {fileAtts.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              disabled={isLocalGroupFile(a.url) && !a.path}
-              className="m-user-att-chip"
-              onClick={() => (a.path ? onOpenFile(a.path) : onCopyText(a.name))}
-            >
-              {a.mimeType?.startsWith("video/") || classifyFileRefMediaKind(a.name) === "video" ? (
-                <Film size={12.5} />
-              ) : (
-                <FileText size={12.5} />
-              )}
-              <span className="m-user-att-chip-name">{a.name}</span>
-              <span className="m-user-att-chip-meta">
-                {isLocalGroupFile(a.url) && !a.path
-                  ? L("请在电脑端查看", "View on desktop")
-                  : a.lines && a.lines > 0
-                  ? L(`${a.lines} 行`, `${a.lines} ${a.lines === 1 ? "line" : "lines"}`)
-                  : formatAttSize(a.size)}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-    </>
-  );
+  onToast?: (msg: string) => void;
 }
 
 export function MobileUserMessage({
@@ -155,63 +101,117 @@ export function MobileUserMessage({
   agents,
   worksList,
   copied,
+  groupPosition = "single",
+  tightFollow = false,
+  isActionOpen = false,
   workPreview,
   openWork,
+  onToggleAction,
+  onCloseAction,
   onOpenFile,
   onFillComposer,
   onOpenLightbox,
   onCopyText,
   onCopyUserMsg,
+  onToast,
 }: MobileUserMessageProps) {
-  const { L } = useI18n();
+  const { L, resolvedLocale } = useI18n();
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
   const atts: Attachment[] = msg.attachments ?? [];
   const canCopyUserMessage = getUserPrimaryCopyMode(msg.content, atts) !== "none";
+  const hasText = Boolean(msg.content?.trim());
+  const stickerOnly = isStickerOnlyMessage(msg.content, atts);
+  const firstImageAtt = atts.find((a) => a.isImage && a.url);
+  const timeLabel = formatMsgTime(msg.createdAt);
+  const rowCls = `m-msg-row${tightFollow ? " is-tight-follow" : ""}${isActionOpen ? " is-popover-host" : ""}`;
+  const bubbleCls = `m-msg-user is-tappable${stickerOnly ? " is-sticker-only" : ""}${mobileBubbleGroupClass(groupPosition)}${isActionOpen ? " is-action-open" : ""}`;
 
   return (
-    <div className="m-msg-user-wrap" id={`msg-${msg.id}`}>
-      <div className="m-msg-user">
-        <MobileMessageAttachments
-          attachments={atts}
-          onOpenLightbox={onOpenLightbox}
-          onOpenFile={onOpenFile}
-          onCopyText={onCopyText}
+    <div className={rowCls} id={`msg-${msg.id}`}>
+      <div className="m-msg-user-wrap">
+        <div
+          ref={bubbleRef}
+          className={bubbleCls}
+          onClick={(e) => {
+            if (!onToggleAction || shouldIgnoreBubbleTap(e.target)) return;
+            e.stopPropagation();
+            onToggleAction();
+          }}
+        >
+          <MobileMessageAttachments
+            attachments={atts}
+            onOpenLightbox={onOpenLightbox}
+            onOpenFile={onOpenFile}
+            onCopyText={onCopyText}
+          />
+          {msg.content && (
+            <div className="m-user-md">
+              <MarkdownContent
+                content={msg.content} topicId={topicId} agents={agents} works={worksList}
+                compact onOpenFile={onOpenFile} onOpenWork={openWork} onOpenLightbox={onOpenLightbox}
+              />
+            </div>
+          )}
+        </div>
+        {workPreview}
+        {msg.routingNote && <div className="m-msg-route-note is-user">{msg.routingNote}</div>}
+      </div>
+      {timeLabel && (
+        <span className="m-swipe-time" aria-hidden="true">
+          {timeLabel}
+        </span>
+      )}
+      {isActionOpen && (
+        <MobileMessageActionPopover
+          align="self"
+          timeLabel={timeLabel}
+          copied={copied}
+          canCopy={canCopyUserMessage}
+          anchorRef={bubbleRef}
+          onCopy={() => {
+            onCopyUserMsg(atts);
+            onCloseAction?.();
+          }}
+          onEdit={
+            hasText
+              ? () => {
+                  onFillComposer(msg.content);
+                  onCloseAction?.();
+                  onToast?.(L("已装入输入框", "Loaded into composer"));
+                }
+              : undefined
+          }
+          onQuote={
+            hasText
+              ? () => {
+                  const quote = buildMobileQuoteDraft(L("我", "Me"), msg.content, resolvedLocale);
+                  if (quote) onFillComposer(quote);
+                  onCloseAction?.();
+                  onToast?.(L("已引用到输入框", "Quoted into composer"));
+                }
+              : undefined
+          }
+          onSaveSticker={
+            firstImageAtt?.url
+              ? () => {
+                  onCloseAction?.();
+                  void stickersApi
+                    .saveStickerFromAttachment(firstImageAtt.url!, firstImageAtt.name)
+                    .then((res) =>
+                      onToast?.(
+                        res.duplicate
+                          ? L("该表情已经在收藏里了", "Already in favorites")
+                          : L("已添加到收藏表情", "Added to favorite stickers"),
+                      ),
+                    )
+                    .catch((err) =>
+                      onToast?.(err instanceof Error ? err.message : L("收藏失败", "Save failed")),
+                    );
+                }
+              : undefined
+          }
         />
-        {msg.content && (
-          <div className="m-user-md">
-            <MarkdownContent
-              content={msg.content} topicId={topicId} agents={agents} works={worksList}
-              compact onOpenFile={onOpenFile} onOpenWork={openWork} onOpenLightbox={onOpenLightbox}
-            />
-          </div>
-        )}
-      </div>
-      {workPreview}
-      <div className="m-msg-user-foot">
-        {msg.routingNote && <span className="m-msg-route-note">{msg.routingNote}</span>}
-        <span className="m-msg-user-time">{formatMsgTime(msg.createdAt)}</span>
-        {msg.content && (
-          <button
-            type="button"
-            className="m-msg-foot-btn"
-            title={L("重新编辑", "Edit again")}
-            aria-label={L("重新编辑", "Edit again")}
-            onClick={() => onFillComposer(msg.content)}
-          >
-            <CornerUpLeft size={12} />
-          </button>
-        )}
-        {canCopyUserMessage && (
-          <button
-            type="button"
-            className={`m-msg-foot-btn${copied ? " is-copied" : ""}`}
-            title={L("复制", "Copy")}
-            aria-label={L("复制", "Copy")}
-            onClick={() => onCopyUserMsg(atts)}
-          >
-            {copied ? <Check size={12} /> : <Copy size={12} />}
-          </button>
-        )}
-      </div>
+      )}
     </div>
   );
 }
@@ -441,30 +441,29 @@ interface MobileAgentMessageHeaderProps {
   msg: Message;
   agent?: Agent;
   isLead: boolean;
+  groupWakeTightened?: boolean;
+  onTightenGroupPolicy?: () => Promise<void>;
   msgRuntime: ReturnType<typeof resolveMessageRuntime>;
-  hasMetaInfo: boolean;
-  infoOpen: boolean;
-  copied: boolean;
   showSilenceInHead: boolean;
   silentHint?: string;
-  onToggleInfo: () => void;
-  onCopy: () => void;
 }
 
 function MobileAgentMessageHeader({
   msg,
   agent,
   isLead,
+  groupWakeTightened,
+  onTightenGroupPolicy,
   msgRuntime,
-  hasMetaInfo,
-  infoOpen,
-  copied,
   showSilenceInHead,
   silentHint,
-  onToggleInfo,
-  onCopy,
 }: MobileAgentMessageHeaderProps) {
   const { L } = useI18n();
+  const showAutoWarn = isAutoAuthorizedGroupReply(msg);
+  const showSilent = Boolean(showSilenceInHead && silentHint);
+  const isInterrupted = msg.status === "interrupted";
+  const hasRightStatus = showAutoWarn || showSilent || isInterrupted;
+
   return (
     <div className="m-msg-agent-head">
       <div className="m-msg-agent-who">
@@ -490,35 +489,21 @@ function MobileAgentMessageHeader({
         <AgentRuntimeBadges msgRuntime={msgRuntime} modelClassName="m-msg-model-kbd" />
       </div>
 
-      <div className="m-msg-agent-acts">
-        {isAutoAuthorizedGroupReply(msg) && <AutoAllowWarningBadge kind="group" />}
-        <span className="m-msg-agent-time">{formatMsgTime(msg.createdAt)}</span>
-        {showSilenceInHead && silentHint && <span className="m-msg-agent-time">{silentHint}</span>}
-        {msg.status === "interrupted" && (
-          <span className="m-msg-interrupted">{L("已中断", "Interrupted")}</span>
-        )}
-        {hasMetaInfo && (
-          <button
-            type="button"
-            className={`m-msg-head-btn${infoOpen ? " is-active" : ""}`}
-            aria-label={L("查看模型与用量", "View model & usage")}
-            aria-expanded={infoOpen}
-            onClick={onToggleInfo}
-          >
-            <Info size={12.5} />
-          </button>
-        )}
-        {msg.content?.trim() && (
-          <button
-            type="button"
-            className={`m-msg-head-btn${copied ? " is-copied" : ""}`}
-            aria-label={copied ? L("已复制", "Copied") : L("复制回复", "Copy reply")}
-            onClick={onCopy}
-          >
-            {copied ? <Check size={12.5} /> : <Copy size={12.5} />}
-          </button>
-        )}
-      </div>
+      {hasRightStatus && (
+        <div className="m-msg-agent-acts">
+          {showAutoWarn && (
+            <AutoAllowWarningBadge
+              kind="group"
+              alreadyTightened={groupWakeTightened}
+              onTighten={onTightenGroupPolicy}
+            />
+          )}
+          {showSilent && <span className="m-msg-agent-time">{silentHint}</span>}
+          {isInterrupted && (
+            <span className="m-msg-interrupted">{L("已中断", "Interrupted")}</span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -645,6 +630,8 @@ function resolveAgentRuntimeWithFallback(
 export type MobileAgentMessageProps = MobileMessageSharedProps & {
   agent?: Agent;
   isLead: boolean;
+  groupWakeTightened?: boolean;
+  onTightenGroupPolicy?: () => Promise<void>;
   runtimeMeta?: AgentRuntimeBadgeMeta;
   worksById?: Map<string, Work>;
   approval?: Approval;
@@ -661,7 +648,7 @@ export type MobileAgentMessageProps = MobileMessageSharedProps & {
 
 export function MobileAgentMessage(props: MobileAgentMessageProps) {
   const {
-    msg, agent, isLead, runtimeMeta, topicId, agents, worksById, worksList, approval,
+    msg, agent, isLead, groupWakeTightened, onTightenGroupPolicy, runtimeMeta, topicId, agents, worksById, worksList, approval,
     copied, infoOpen, silentHint, workPreview, openWork, onToggleInfo, onCopyText,
     onResolveApproval, onOpenFile, onFillComposer, onOpenLightbox,
   } = props;
@@ -681,27 +668,18 @@ export function MobileAgentMessage(props: MobileAgentMessageProps) {
   const hasMetaInfo = Boolean(msgRuntime.modelDetails.length || hasUsage);
   const agentWorkRefs = collectMessageWorkRefs(msg);
 
+  const timeLabel = formatMsgTime(msg.createdAt);
+
   return (
     <article className="m-msg-agent" id={`msg-${msg.id}`}>
       <MobileAgentMessageHeader
-        msg={msg} agent={agent} isLead={isLead} msgRuntime={msgRuntime} hasMetaInfo={hasMetaInfo}
-        infoOpen={infoOpen} copied={copied}
+        msg={msg} agent={agent} isLead={isLead}
+        groupWakeTightened={groupWakeTightened}
+        onTightenGroupPolicy={onTightenGroupPolicy}
+        msgRuntime={msgRuntime}
         showSilenceInHead={msg.status === "streaming" && !isWaitingFirstToken && !hasLiveTrailingSteps}
-        silentHint={silentHint} onToggleInfo={onToggleInfo} onCopy={() => onCopyText(msg.content)}
+        silentHint={silentHint}
       />
-      {infoOpen && hasMetaInfo && (
-        <div className="m-msg-info-strip">
-          {msgRuntime.modelDetails.map((detail) => <span key={detail}>{detail}</span>)}
-          {hasUsage && (
-            <span>
-              {L(
-                `输入 ${inTok.toLocaleString()} · 输出 ${outTok.toLocaleString()} tokens`,
-                `In ${inTok.toLocaleString()} · Out ${outTok.toLocaleString()} tokens`,
-              )}
-            </span>
-          )}
-        </div>
-      )}
       {routing.plainNote && <div className="m-msg-route-note">{routing.plainNote}</div>}
       {routing.isProactive && routing.cue && (
         <div className="m-msg-route-note">
@@ -724,6 +702,29 @@ export function MobileAgentMessage(props: MobileAgentMessageProps) {
         openWork={openWork} onOpenFile={onOpenFile} onFillComposer={onFillComposer}
         onOpenLightbox={onOpenLightbox}
       />
+      {infoOpen && hasMetaInfo && (
+        <div className="m-msg-info-strip">
+          {msgRuntime.modelDetails.map((detail) => <span key={detail}>{detail}</span>)}
+          {hasUsage && (
+            <span>
+              {L(
+                `输入 ${inTok.toLocaleString()} · 输出 ${outTok.toLocaleString()} tokens`,
+                `In ${inTok.toLocaleString()} · Out ${outTok.toLocaleString()} tokens`,
+              )}
+            </span>
+          )}
+        </div>
+      )}
+      {msg.status !== "streaming" && (
+        <MobileCatMessageFooter
+          hasCopyableBody={Boolean(msg.content?.trim())}
+          hasMetaInfo={hasMetaInfo}
+          copied={copied}
+          infoOpen={infoOpen}
+          onCopy={() => onCopyText(msg.content)}
+          onToggleInfo={onToggleInfo}
+        />
+      )}
       {workPreview}
       {agentWorkRefs.length > 0 && (
         <div className="msg-work-list">
@@ -746,6 +747,11 @@ export function MobileAgentMessage(props: MobileAgentMessageProps) {
         />
       )}
       {msg.errorText && <div className="msg-error">{msg.errorText}</div>}
+      {timeLabel && (
+        <span className="m-swipe-time is-cat-head" aria-hidden="true">
+          {timeLabel}
+        </span>
+      )}
     </article>
   );
 }

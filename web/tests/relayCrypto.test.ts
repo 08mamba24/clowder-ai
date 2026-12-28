@@ -260,3 +260,101 @@ test("req() in remote mode preserves relay error message instead of desktop loca
     (relayClient as unknown as Record<string, unknown>).request = origRequest;
   }
 });
+
+test("empty owned-device snapshot forgets linked hosts but preserves manual pairings", async () => {
+  const { relayClient } = await import("../src/lib/relayClient.ts");
+  const { loadPairedHosts } = await import("../src/lib/relayCrypto.ts");
+  const { hosts } = relayClient as unknown as { hosts: Map<string, object> };
+  hosts.set("manual", { deviceId: "manual", relayUrl: "", pairedAt: new Date().toISOString() });
+  const node = {
+    deviceId: "linked", name: "Laptop", fingerprint: "fp", signPub: "pub",
+    addedAt: "2026-12-20T00:00:00Z", status: "offline" as const, lanAddrs: [], manualLanAddrs: [],
+  };
+  try {
+    await relayClient.syncOwnedNodes([node]);
+    await relayClient.renameHost("linked", "Renamed");
+    const saved = (await loadPairedHosts()).find((h) => h.deviceId === "linked");
+    assert.ok(saved);
+    hosts.set("linked", saved);
+    await relayClient.syncOwnedNodes([]);
+    assert.deepEqual([...hosts.keys()], ["manual"]);
+    assert.ok(!(await loadPairedHosts()).some((h) => h.deviceId === "linked"));
+  } finally {
+    await relayClient.removeHost("manual");
+    await relayClient.removeHost("linked");
+  }
+});
+
+test("timed-out direct request probes and resets only the direct session", async (t) => {
+  const { relayClient } = await import("../src/lib/relayClient.ts");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const mgr = relayClient as unknown as Record<string, Map<string, unknown>>;
+  const direct = { readyState: 1, send: t.mock.fn(), close: t.mock.fn() };
+  const relay = { ...direct, close: t.mock.fn() };
+  const deviceId = "direct-test";
+  const sess = {
+    deviceId, sessionId: "sid", directWs: direct, sendChain: Promise.resolve(),
+    pendingHttp: new Map(), sseStreams: new Map(), cipher: { sealBytes: async () => ({ seq: 1, ctB64: "x" }) },
+  };
+  mgr.hosts.set(deviceId, { deviceId, relayUrl: "https://test" });
+  mgr.sessions.set(deviceId, sess);
+  mgr.sessionById.set("sid", sess);
+  mgr.sockets.set("https://test|", relay);
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    const timeout = assert.rejects(relayClient.request("/api/v1/health", { timeoutMs: 10 }, deviceId), /超时|timed out/);
+    await flush();
+    t.mock.timers.tick(10);
+    await timeout;
+    await flush();
+    assert.equal(direct.send.mock.callCount(), 2);
+    t.mock.timers.tick(4000);
+    await flush();
+    assert.equal(relay.close.mock.callCount(), 0);
+    assert.equal(direct.close.mock.callCount(), 1);
+    assert.equal(mgr.sessions.has(deviceId), false);
+  } finally {
+    mgr.sockets.delete("https://test|");
+    await relayClient.removeHost(deviceId);
+  }
+});
+
+test("desktop relay handshake signs via local daemon endpoint without WebCrypto identity storage", async () => {
+  const { relayClient } = await import("../src/lib/relayClient.ts");
+  const { buildHandshakeInitBundle } = await import("../src/lib/relayClientHelpers.ts");
+  const { signLocalDeviceHandshake } = await import("../src/lib/relayLanTunnel.ts");
+  const mgr = relayClient as unknown as { relayShell: boolean; identity: unknown };
+  const origFetch = globalThis.fetch;
+  const origShell = mgr.relayShell;
+  const origId = mgr.identity;
+  mgr.relayShell = false;
+  mgr.identity = null;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(String(input), "/api/v1/devices/handshake-sign");
+    const body = JSON.parse(String(init?.body ?? "{}")) as { deviceId: string; clientEphPub: string; clientNonce: string };
+    assert.equal(body.deviceId, "36df64e93f8b57fa");
+    assert.equal(b64uDecode(body.clientEphPub).length, 65);
+    assert.equal(b64uDecode(body.clientNonce).length, 16);
+    return new Response(JSON.stringify({
+      clientId: "a1b2c3d4e5f60718", clientSignPub: "B" + "A".repeat(86), sig: "S".repeat(86),
+    }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const bundle = await buildHandshakeInitBundle(
+      signLocalDeviceHandshake,
+      "36df64e93f8b57fa",
+      new Uint8Array(32).fill(9),
+      { clientName: "MacMini", clientKind: "desktop" },
+    );
+    assert.equal(bundle.clientId, "a1b2c3d4e5f60718");
+    assert.equal(bundle.payload.sig, "S".repeat(86));
+    assert.ok(bundle.payload.pairProof);
+    assert.equal(mgr.identity, null);
+  } finally {
+    globalThis.fetch = origFetch;
+    mgr.relayShell = origShell;
+    mgr.identity = origId;
+  }
+});

@@ -8,6 +8,7 @@ import {
   ListPlus,
   Paperclip,
   RotateCcw,
+  Smile,
   Square,
   Users,
   X,
@@ -144,6 +145,8 @@ export function MobileComposerInlineMentions({
           key={item.id}
           type="button"
           className="m-inline-mention-item"
+          // Keep textarea focus until click. Blur unmounts the list before a tap can select.
+          onMouseDown={(event) => event.preventDefault()}
           onClick={() => onSelect(item)}
         >
           {item.agent ? (
@@ -182,6 +185,8 @@ interface MobileComposerToolbarProps {
   primaryEffortDisplay: PrimaryEffortDisplay | null;
   onOpenEffortSheet: () => void;
   onPickFiles: () => void;
+  emojiOpen?: boolean;
+  onToggleEmoji?: () => void;
   queueAwareBusy: boolean;
   hasContent: boolean;
   canSend: boolean;
@@ -203,6 +208,8 @@ function MobileComposerLeftControls({
   primaryEffortDisplay,
   onOpenEffortSheet,
   onPickFiles,
+  emojiOpen,
+  onToggleEmoji,
 }: Pick<
   MobileComposerToolbarProps,
   | "hasExplicitMention"
@@ -214,6 +221,8 @@ function MobileComposerLeftControls({
   | "primaryEffortDisplay"
   | "onOpenEffortSheet"
   | "onPickFiles"
+  | "emojiOpen"
+  | "onToggleEmoji"
 >) {
   const { L } = useI18n();
   const uploadHint = relayClient.isRemoteMode()
@@ -283,6 +292,18 @@ function MobileComposerLeftControls({
       >
         <Paperclip size={15} />
       </button>
+      {onToggleEmoji && (
+        <button
+          type="button"
+          className={`m-tool-btn${emojiOpen ? " is-active" : ""}`}
+          onClick={onToggleEmoji}
+          title={L("表情与收藏贴纸", "Emotes & Stickers")}
+          aria-label={L("表情与收藏贴纸", "Emotes & Stickers")}
+          aria-expanded={Boolean(emojiOpen)}
+        >
+          <Smile size={15.5} />
+        </button>
+      )}
     </div>
   );
 }
@@ -424,6 +445,8 @@ export function MobileComposerToolbar(props: MobileComposerToolbarProps) {
         primaryEffortDisplay={props.primaryEffortDisplay}
         onOpenEffortSheet={props.onOpenEffortSheet}
         onPickFiles={props.onPickFiles}
+        emojiOpen={props.emojiOpen}
+        onToggleEmoji={props.onToggleEmoji}
       />
       {props.jumpBottomSlot}
       <MobileComposerRightActions

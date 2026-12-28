@@ -98,6 +98,7 @@ func (s *Server) SetFriendsManager(mgr *friends.Manager) {
 				Data: snap,
 			})
 		})
+		s.wireDeviceHooks(mgr)
 		s.engine.SetFriendsPromptResolver(func(loc i18n.Locale) string {
 			if !mgr.HasFriends() {
 				return ""
@@ -116,6 +117,9 @@ func (s *Server) SetFriendsManager(mgr *friends.Manager) {
 // PauseFriendsLAN releases the isolated LAN direct listener and pauses group/friend background
 // writes before hot handover transfers directory ownership to the successor.
 func (s *Server) PauseFriendsLAN() {
+	if s.remoteState.relay != nil {
+		s.remoteState.relay.Close()
+	}
 	if s.remoteState.groups != nil {
 		s.remoteState.groups.Close()
 	}
@@ -126,6 +130,9 @@ func (s *Server) PauseFriendsLAN() {
 
 // ResumeFriendsLAN restarts friends and groups background loops if a hot handover rolls back.
 func (s *Server) ResumeFriendsLAN() {
+	if s.remoteState.relay != nil {
+		s.remoteState.relay.Start()
+	}
 	if fm := s.friendsManager(); fm != nil {
 		fm.Start()
 	}
@@ -223,6 +230,9 @@ func (s *Server) handlePatchFriendsProfile(w http.ResponseWriter, r *http.Reques
 		snap.Profile.Avatar = resolved.Avatar
 		s.publishUserProfileUpdated(resolved)
 		s.broadcastGroupProfileAsync()
+		if cleanAvatarPtr != nil {
+			s.syncPublishedSocialAvatarAsync(resolved.Avatar)
+		}
 	}
 	writeJSON(w, http.StatusOK, snap)
 }
@@ -644,24 +654,9 @@ func (s *Server) handleSendFriendMessage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	rawFiles := make([]string, 0, len(body.FilePaths))
-	for _, fp := range body.FilePaths {
-		if trimmed := strings.TrimSpace(fp); trimmed != "" {
-			rawFiles = append(rawFiles, trimmed)
-		}
-	}
-	rawWorks := make([]string, 0, len(body.WorkRefs))
-	for _, wr := range body.WorkRefs {
-		if trimmed := strings.TrimSpace(wr); trimmed != "" {
-			rawWorks = append(rawWorks, trimmed)
-		}
-	}
-	if len(rawFiles) > friends.MaxFriendFilesPerMessage {
-		writeErr(w, http.StatusBadRequest, friends.ErrTooManyFriendFiles)
-		return
-	}
-	if strings.TrimSpace(body.Text) == "" && len(rawFiles) == 0 && len(rawWorks) == 0 {
-		writeErr(w, http.StatusBadRequest, errors.New("消息内容和附件不能同时为空"))
+	rawFiles, rawWorks, err := parseCrossHostSendMedia(body.FilePaths, body.WorkRefs, body.Text)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 

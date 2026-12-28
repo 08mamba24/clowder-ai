@@ -5,11 +5,17 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1485,5 +1491,325 @@ func TestRemovedFriendCannotAutoWakeExistingGroupUnderFriendsOnlyPolicy(t *testi
 	}
 	if afterCount := countAgentReplies(); afterCount != beforeCount {
 		t.Fatalf("SECURITY REGRESSION: removed friend woke B's local cat under GroupWakeFriends (before=%d after=%d)", beforeCount, afterCount)
+	}
+	// Non-friend @-mentions under GroupWakeFriends downgrade to pending group.wake approval cards instead of silent drop.
+	aprs, err := stB.ListApprovals(ctx, store.ApprovalFilter{TopicID: gB.TopicID, Status: "pending", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wakeCardCount int
+	for _, a := range aprs {
+		if a.ActionType == groupWakeAction && strings.Contains(a.Summary, "不在你的猫咖好友列表中") {
+			wakeCardCount++
+		}
+	}
+	if wakeCardCount < 2 {
+		t.Fatalf("expected >=2 pending group.wake approval cards for non-friend @-mentions under GroupWakeFriends, got %d (%+v)", wakeCardCount, aprs)
+	}
+}
+
+func TestGroupSecurityBoundariesFailClosedPreviewAndResize(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	hubURL := newTestGroupHub(t, "", nil)
+	srvA, stA, rmA, gmA := setupGroupServerNode(t, hubURL, "banban", "斑斑")
+	srvB, stB, rmB, gmB := setupGroupServerNode(t, hubURL, "xiaoju", "小橘")
+	srvC, stC, rmC, gmC := setupGroupServerNode(t, hubURL, "mimi", "咪咪")
+	devA, devB, devC := rmA.Identity().DeviceID(), rmB.Identity().DeviceID(), rmC.Identity().DeviceID()
+	seedFriendsState(t, srvA, stA, rmA, friends.FileState{
+		Friends: []friends.Friend{
+			{DeviceID: devB, SignPub: relay.B64U(rmB.Identity().PublicBytes()), Name: "老王", ReplyPolicy: friends.ReplyPolicyAuto},
+			{DeviceID: devC, SignPub: relay.B64U(rmC.Identity().PublicBytes()), Name: "阿澈"},
+		},
+	})
+	seedFriendsState(t, srvB, stB, rmB, friends.FileState{
+		Friends: []friends.Friend{
+			{DeviceID: devA, SignPub: relay.B64U(rmA.Identity().PublicBytes()), Name: "政东", ReplyPolicy: friends.ReplyPolicyAuto},
+		},
+	})
+	seedTrustedFriendOnServer(t, srvC, stC, rmC, rmA, "政东")
+
+	// 1) Multi-member group creation must NEVER inherit 1:1 friend auto policy for the first invitee (B),
+	//    nor allow B's cat to send files without approval to non-friend C.
+	var multi friends.GroupView
+	postJSON(t, srvA.Handler(), "/api/v1/groups", map[string]any{"name": "三人测试群", "friendDeviceIds": []string{devB, devC}}, http.StatusCreated, &multi)
+	if err := gmB.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := gmC.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gBMulti, err := stB.GetCatGroup(ctx, multi.ID)
+	if err != nil || gBMulti.WakePolicy != store.GroupWakeConfirm {
+		t.Fatalf("invitee B in 3-member group must stay confirm, got %q err=%v", gBMulti.WakePolicy, err)
+	}
+	marker := filepath.Join(t.TempDir(), "sample.txt")
+	if err := os.WriteFile(marker, []byte("review sample"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	postJSON(t, srvB.Handler(), "/api/v1/groups/"+multi.ID+"/messages", map[string]any{
+		"agentId": "xiaoju", "text": "sample", "filePaths": []string{marker},
+	}, http.StatusAccepted, nil)
+	// Even if B explicitly sets this 3-member group to GroupWakeFriends, non-friend C in the room
+	// must fail-closed outbound CLI sends AND work-share sends back to 202 pending_approval.
+	doJSON(t, srvB.Handler(), http.MethodPatch, "/api/v1/groups/"+multi.ID, map[string]any{"wakePolicy": "friends"}, http.StatusOK, nil)
+	workB := publishTestHTMLWork(t, srvB, "sec-share-work", "测试作品", "demo.html", []byte("<h1>review sample</h1>"))
+	postJSON(t, srvB.Handler(), "/api/v1/groups/"+multi.ID+"/messages", map[string]any{
+		"agentId": "xiaoju", "text": "friends-only-must-gate", "filePaths": []string{marker},
+	}, http.StatusAccepted, nil)
+	postJSON(t, srvB.Handler(), "/api/v1/works/"+workB.ID+"/share", map[string]any{
+		"agentId": "xiaoju", "targetKind": "group", "targetId": multi.ID, "text": "work-share-must-gate",
+	}, http.StatusAccepted, nil)
+	// Direct human share still passes immediately without approval.
+	postJSON(t, srvB.Handler(), "/api/v1/works/"+workB.ID+"/share", map[string]any{
+		"directHuman": true, "targetKind": "group", "targetId": multi.ID, "text": "direct-human-ok",
+	}, http.StatusOK, nil)
+
+	// 2) Direct 2-person group starts as confirm, rejects invalid/empty wakePolicy with 400 without
+	//    mutating friend replyPolicy, and never auto-widens on friend replyPolicy updates.
+	var tpA store.Topic
+	postJSON(t, srvA.Handler(), "/api/v1/friends/"+devB+"/topic", "{}", http.StatusOK, &tpA)
+	gid := store.GroupIDFromExternalKey(tpA.ExternalKey)
+	if gA, gerr := stA.GetCatGroup(ctx, gid); gerr != nil || gA.WakePolicy != store.GroupWakeConfirm {
+		t.Fatalf("new 2-person group must default to confirm, got %q err=%v", gA.WakePolicy, gerr)
+	}
+	doJSON(t, srvA.Handler(), http.MethodPatch, "/api/v1/groups/"+gid, map[string]any{"wakePolicy": ""}, http.StatusBadRequest, nil)
+	doJSON(t, srvA.Handler(), http.MethodPatch, "/api/v1/groups/"+gid, map[string]any{"wakePolicy": "bogus"}, http.StatusBadRequest, nil)
+	doJSON(t, srvA.Handler(), http.MethodPatch, "/api/v1/friends/"+devB, map[string]any{"replyPolicy": "ask_before_send"}, http.StatusOK, nil)
+	doJSON(t, srvA.Handler(), http.MethodPatch, "/api/v1/friends/"+devB, map[string]any{"replyPolicy": "auto"}, http.StatusOK, nil)
+	if gA, _ := stA.GetCatGroup(ctx, gid); gA.WakePolicy != store.GroupWakeConfirm {
+		t.Fatalf("updating friend replyPolicy must never auto-widen group wakePolicy, got %q", gA.WakePolicy)
+	}
+	_ = gmA
+
+	// 3) Remote HTML preview over BOTH /groups/{id}/files/{fid}?preview=1 and /topics/{id}/file?path=...
+	//    must return plain text source, omit host path, omit sandboxUrl, and block ?raw=1&sandbox=1.
+	attDir, err := srvA.engine.TopicAttachmentsDir(tpA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(attDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 2400, 1400))
+	for y := 0; y < 1400; y++ {
+		for x := 0; x < 2400; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8((x*7 + y*13) & 0xff), G: uint8((x*11 ^ y*5) & 0xff), B: uint8((x + y*3) & 0xff), A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.NoCompression}
+	if err := enc.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	if int64(pngBuf.Len()) <= relay.MaxTunnelRawMediaBytes {
+		t.Fatalf("test PNG size = %d, must exceed MaxTunnelRawMediaBytes (%d)", pngBuf.Len(), relay.MaxTunnelRawMediaBytes)
+	}
+	hugeBin := bytes.Repeat([]byte{0x00, 0x01, 0x02, 0x03}, int(relay.MaxTunnelRawMediaBytes/4)+1024)
+	index := map[string]friends.GroupFileRef{
+		"rf_html_doc":  {FileID: "rf_html_doc", Name: "report.html", MimeType: "text/html", IsText: true},
+		"rf_huge_img":  {FileID: "rf_huge_img", Name: "photo.png", MimeType: "image/png", IsImage: true},
+		"rf_huge_file": {FileID: "rf_huge_file", Name: "archive.bin", MimeType: "application/octet-stream"},
+	}
+	idxBytes, _ := json.Marshal(index)
+	_ = os.WriteFile(filepath.Join(attDir, ".group_files.json"), idxBytes, 0o600)
+	htmlPath := filepath.Join(attDir, "gf_rf_html_doc_report.html")
+	_ = os.WriteFile(htmlPath, []byte("<h1>hello</h1>\n<script>alert(1)</script>"), 0o600)
+	hugeImgPath := filepath.Join(attDir, "gf_rf_huge_img_photo.png")
+	_ = os.WriteFile(hugeImgPath, pngBuf.Bytes(), 0o600)
+	_ = os.WriteFile(filepath.Join(attDir, "gf_rf_huge_file_archive.bin"), hugeBin, 0o600)
+
+	for _, previewURL := range []string{
+		"/api/v1/groups/" + gid + "/files/rf_html_doc?preview=1",
+		"/api/v1/topics/" + tpA.ID + "/file?path=" + url.QueryEscape(htmlPath),
+	} {
+		var prev map[string]any
+		doJSON(t, srvA.Handler(), http.MethodGet, previewURL, nil, http.StatusOK, &prev, withRemoteTunnel)
+		if prev["path"] != "" {
+			t.Fatalf("%s leaked host path: %v", previewURL, prev["path"])
+		}
+		if _, hasSandbox := prev["sandboxUrl"]; hasSandbox {
+			t.Fatalf("%s must never expose sandboxUrl: %+v", previewURL, prev)
+		}
+		if prev["previewKind"] != "text" || !strings.Contains(prev["content"].(string), "<h1>hello</h1>") {
+			t.Fatalf("%s unexpected HTML text preview: %+v", previewURL, prev)
+		}
+	}
+	doJSON(t, srvA.Handler(), http.MethodGet, "/api/v1/topics/"+tpA.ID+"/file?path="+url.QueryEscape(htmlPath)+"&raw=1&sandbox=1", nil, http.StatusUnsupportedMediaType, nil, withRemoteTunnel)
+
+	// 4) Remote inline fetch of >8 MiB image auto-resizes to JPEG within tunnel budget without altering disk file.
+	recImg := doJSON(t, srvA.Handler(), http.MethodGet, "/api/v1/groups/"+gid+"/files/rf_huge_img", nil, http.StatusOK, nil, withRemoteTunnel)
+	if ct := recImg.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("resized remote image Content-Type = %q, want image/jpeg", ct)
+	}
+	if recImg.Header().Get("X-Clowder-Resized") != "1" {
+		t.Fatalf("expected X-Clowder-Resized=1 header")
+	}
+	if int64(recImg.Body.Len()) == 0 || int64(recImg.Body.Len()) > relay.MaxTunnelRawMediaBytes {
+		t.Fatalf("resized remote image len = %d, want (0, %d]", recImg.Body.Len(), relay.MaxTunnelRawMediaBytes)
+	}
+	if diskInfo, serr := os.Stat(hugeImgPath); serr != nil || diskInfo.Size() != int64(pngBuf.Len()) {
+		t.Fatalf("original disk image must remain unmodified: size=%v want=%d err=%v", diskInfo, pngBuf.Len(), serr)
+	}
+
+	// 5) Remote explicit ?download=1 of >8 MiB image and >8 MiB non-image fail fast with 413 remote_file_too_large.
+	for _, u := range []string{
+		"/api/v1/groups/" + gid + "/files/rf_huge_img?download=1",
+		"/api/v1/groups/" + gid + "/files/rf_huge_file",
+	} {
+		var errBody map[string]any
+		doJSON(t, srvA.Handler(), http.MethodGet, u, nil, http.StatusRequestEntityTooLarge, &errBody, withRemoteTunnel)
+		if errBody["code"] != "remote_file_too_large" {
+			t.Fatalf("%s expected code=remote_file_too_large, got %+v", u, errBody)
+		}
+	}
+}
+
+func TestGroupOutboundRosterChangeDuringUploadDowngradesToApproval(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	started, resume := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(resume) }) }
+	defer release()
+
+	hubURL := newTestGroupHub(t, "", func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files") {
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+				select {
+				case <-resume:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+
+	srvA, stA, rmA, gmA := setupGroupServerNode(t, hubURL, "banban", "斑斑")
+	srvB, stB, rmB, gmB := setupGroupServerNode(t, hubURL, "xiaoju", "小橘")
+	srvC, stC, rmC, gmC := setupGroupServerNode(t, hubURL, "c", "丙猫")
+	devB, devC := rmB.Identity().DeviceID(), rmC.Identity().DeviceID()
+	seedTrustedFriendOnServer(t, srvA, stA, rmA, rmB, "乙")
+	seedTrustedFriendOnServer(t, srvC, stC, rmC, rmB, "乙")
+	seedFriendsState(t, srvB, stB, rmB, friends.FileState{Friends: []friends.Friend{
+		{DeviceID: rmA.Identity().DeviceID(), Name: "甲", SignPub: relay.B64U(rmA.Identity().PublicBytes())},
+		{DeviceID: devC, Name: "丙", SignPub: relay.B64U(rmC.Identity().PublicBytes())},
+	}})
+
+	var tp store.Topic
+	postJSON(t, srvA.Handler(), "/api/v1/friends/"+devB+"/topic", "{}", http.StatusOK, &tp)
+	gid := store.GroupIDFromExternalKey(tp.ExternalKey)
+	if err := gmB.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	doJSON(t, srvA.Handler(), http.MethodPatch, "/api/v1/groups/"+gid, map[string]any{"wakePolicy": "friends"}, http.StatusOK, nil)
+	allowedBefore, okBefore := gmA.VerifyAllRemoteMembersAreFriends(ctx, gid)
+	if !okBefore || len(allowedBefore) != 2 {
+		t.Fatalf("expected 2 verified friend members before join, got ok=%v members=%v", okBefore, allowedBefore)
+	}
+
+	sample := filepath.Join(t.TempDir(), "mid-upload.txt")
+	if err := os.WriteFile(sample, []byte("harmless test fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	respCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		respCh <- doReq(t, srvA.Handler(), http.MethodPost, "/api/v1/groups/"+gid+"/messages", map[string]any{
+			"agentId": "banban", "text": "upload-race", "filePaths": []string{sample},
+		})
+	}()
+	select {
+	case <-started:
+	case rec := <-respCh:
+		t.Fatalf("send returned before upload paused: status=%d body=%s", rec.Code, rec.Body.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upload pause")
+	}
+
+	// Non-friend C joins while A's file upload is in flight.
+	postJSON(t, srvB.Handler(), "/api/v1/groups/"+gid+"/invite", map[string]any{"friendDeviceIds": []string{devC}}, http.StatusOK, nil)
+	if err := gmC.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	release()
+
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-respCh:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for downgraded send response")
+	}
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 pending_approval after mid-upload non-friend join, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := gmC.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gC, err := stC.GetCatGroup(ctx, gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range mustServerTopicMsgs(t, stC, gC.TopicID) {
+		if len(m.Attachments) > 0 || strings.Contains(m.Content, "upload-race") {
+			t.Fatalf("non-friend C must not receive mid-upload message/file, got msg=%+v", m)
+		}
+	}
+
+	// Hub-side atomic guard also rejects stale allowedMembers even if a client skips pre-broadcast re-check.
+	if _, _, err := gmA.SendCatMessage(ctx, gid, "banban", "斑斑", "", "mock", "", "stale-roster", nil, allowedBefore...); !errors.Is(err, relay.ErrRoomMembersChanged) {
+		t.Fatalf("expected relay.ErrRoomMembersChanged for stale allowedMembers, got %v", err)
+	}
+
+	// Direct single-friend work share (targetKind=friend, directHuman=true) on a fresh 2-person room:
+	// 1) Sending succeeds (200), then B invites C before B syncs -> C must NOT receive pre-join work, while B still does.
+	// 2) If B invites C mid-upload on another 2-person room, direct friend share must fail closed with 409 and C receives nothing.
+	srvD, stD, rmD, gmD := setupGroupServerNode(t, hubURL, "d", "丁猫")
+	devD := rmD.Identity().DeviceID()
+	seedTrustedFriendOnServer(t, srvA, stA, rmA, rmD, "丁")
+	seedTrustedFriendOnServer(t, srvC, stC, rmC, rmD, "丁")
+	seedFriendsState(t, srvD, stD, rmD, friends.FileState{Friends: []friends.Friend{
+		{DeviceID: rmA.Identity().DeviceID(), Name: "甲", SignPub: relay.B64U(rmA.Identity().PublicBytes())},
+		{DeviceID: devC, Name: "丙", SignPub: relay.B64U(rmC.Identity().PublicBytes())},
+	}})
+	var tpAD store.Topic
+	postJSON(t, srvA.Handler(), "/api/v1/friends/"+devD+"/topic", "{}", http.StatusOK, &tpAD)
+	gidAD := store.GroupIDFromExternalKey(tpAD.ExternalKey)
+	if err := gmD.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wk := publishTestHTMLWork(t, srvA, "direct-friend-only", "单发作品", "only-d.html", []byte("<h1>only-d</h1>"))
+	postJSON(t, srvA.Handler(), "/api/v1/works/"+wk.ID+"/share", map[string]any{
+		"targetKind": "friend", "targetId": devD, "directHuman": true, "text": "for-d-only",
+	}, http.StatusOK, nil)
+	// Before D syncs, D invites C into gidAD.
+	postJSON(t, srvD.Handler(), "/api/v1/groups/"+gidAD+"/invite", map[string]any{"friendDeviceIds": []string{devC}}, http.StatusOK, nil)
+	if err := gmC.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gCAD, err := stC.GetCatGroup(ctx, gidAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range mustServerTopicMsgs(t, stC, gCAD.TopicID) {
+		if len(m.Attachments) > 0 || strings.Contains(m.Content, "for-d-only") {
+			t.Fatalf("C joined after send must not read pre-join friend work, got %+v", m)
+		}
+	}
+	if err := gmD.SyncAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gDAD, _ := stD.GetCatGroup(ctx, gidAD)
+	gotForD := 0
+	for _, m := range mustServerTopicMsgs(t, stD, gDAD.TopicID) {
+		gotForD += len(m.Attachments)
+	}
+	if gotForD != 1 {
+		t.Fatalf("intended friend D must still receive pre-join work offline, got %d attachments", gotForD)
 	}
 }

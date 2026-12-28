@@ -93,6 +93,8 @@ const (
 	FriendTopicExternalKeyPrefix = "clowder:friend:"
 	// GroupTopicExternalKeyPrefix namespaces per-group conversation topics.
 	GroupTopicExternalKeyPrefix = "clowder:group:"
+	// DeviceTopicExternalKeyPrefix namespaces same-sovereignty owned-device dispatch topics.
+	DeviceTopicExternalKeyPrefix = "clowder:device:"
 )
 
 type TopicRelationRole string
@@ -215,15 +217,16 @@ type ToolEvent struct {
 
 // Attachment represents a file or image attached to a message.
 type Attachment struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	MimeType string `json:"mimeType"`
-	Size     int64  `json:"size"`
-	Path     string `json:"path,omitempty"`
-	IsImage  bool   `json:"isImage,omitempty"`
-	IsText   bool   `json:"isText,omitempty"`
-	Lines    int    `json:"lines,omitempty"`
-	URL      string `json:"url,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	MimeType  string `json:"mimeType"`
+	Size      int64  `json:"size"`
+	Path      string `json:"path,omitempty"`
+	IsImage   bool   `json:"isImage,omitempty"`
+	IsSticker bool   `json:"isSticker,omitempty"`
+	IsText    bool   `json:"isText,omitempty"`
+	Lines     int    `json:"lines,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 type Message struct {
@@ -290,6 +293,22 @@ func GroupTopicExternalKey(groupID string) string {
 // IsGroupTopicExternalKey reports whether externalKey belongs to a cat-group topic.
 func IsGroupTopicExternalKey(externalKey string) bool {
 	return strings.HasPrefix(strings.TrimSpace(externalKey), GroupTopicExternalKeyPrefix)
+}
+
+// DeviceTopicExternalKey returns the canonical external key for a same-sovereignty owned-device topic.
+func DeviceTopicExternalKey(deviceID string) string {
+	return DeviceTopicExternalKeyPrefix + strings.TrimSpace(deviceID)
+}
+
+// IsDeviceTopicExternalKey reports whether externalKey belongs to an owned-device dispatch topic.
+func IsDeviceTopicExternalKey(externalKey string) bool {
+	return strings.HasPrefix(strings.TrimSpace(externalKey), DeviceTopicExternalKeyPrefix)
+}
+
+// IsExternalPeerTopicKey reports whether externalKey belongs to a cross-machine
+// cat-friend or cat-group topic that receives external peer input.
+func IsExternalPeerTopicKey(externalKey string) bool {
+	return IsFriendTopicExternalKey(externalKey) || IsGroupTopicExternalKey(externalKey)
 }
 
 // GroupIDFromExternalKey extracts the group ID from a group topic's externalKey.

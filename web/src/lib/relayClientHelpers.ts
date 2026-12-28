@@ -13,18 +13,29 @@ import {
   type ClientIdentity,
   type PairedHost,
 } from "./relayCrypto.ts";
+import { isAndroidApp, isAndroidKeepAliveActive } from "./androidBridge.ts";
 import { tr } from "./i18n.ts";
 import type { Locale } from "./api.ts";
+
+export interface PairPayloadOptions {
+  clientName?: string;
+  clientKind?: "mobile" | "desktop";
+  activate?: boolean;
+  localDeviceId?: string;
+}
 
 export interface RelayHostState extends PairedHost {
   online: boolean;
   statusKnown: boolean;
   sessionReady: boolean;
+  via?: "lan" | "relay";
+  latencyMs?: number;
   lastError?: string;
   daemonVersion?: string;
 }
 
 export interface RelayClientSnapshot {
+  relayShell: boolean;
   remoteMode: boolean;
   hosts: RelayHostState[];
   activeHostId: string;
@@ -96,6 +107,8 @@ export interface LiveSession {
   deviceId: string;
   sessionId: string;
   cipher: BrowserSessionCipher;
+  directWs?: WebSocket;
+  via?: "lan" | "relay";
   pendingHttp: Map<string, PendingHTTP>;
   sseStreams: Map<string, ActiveSSE>;
   sendChain: Promise<void>;
@@ -104,6 +117,7 @@ export interface LiveSession {
 
 export interface PendingHandshake {
   deviceId: string;
+  clientId: string;
   sessionId: string;
   clientEphPriv: CryptoKey;
   clientEphPubB64: string;
@@ -384,45 +398,99 @@ export async function encodeTunnelRequestPayload(init?: RequestInit): Promise<{
   return { method, headers, bodyB64 };
 }
 
+export interface ClientVoucher {
+  issuerDeviceId: string;
+  targetDeviceId: string;
+  clientId: string;
+  clientSignPub: string;
+  clientName?: string;
+  clientKind?: string;
+  issuedAt: number;
+  expiresAt: number;
+  sig: string;
+}
+
+export interface HandshakeClientOptions {
+  clientName?: string;
+  clientKind?: "mobile" | "desktop";
+  voucher?: ClientVoucher;
+}
+
+export interface HandshakeSignResult {
+  clientId: string;
+  clientSignPub: string;
+  sig: string;
+}
+
+export type HandshakeInitSigner = (params: {
+  deviceId: string;
+  clientEphPub: string;
+  clientNonce: string;
+}) => Promise<HandshakeSignResult>;
+
+export function webCryptoHandshakeSigner(identity: ClientIdentity): HandshakeInitSigner {
+  return async ({ deviceId, clientEphPub, clientNonce }) => {
+    const t1 = buildHandshakeInitTranscript(deviceId, identity.clientId, clientEphPub, clientNonce);
+    const sig = await signRawECDSA(identity.privateKey, t1);
+    return {
+      clientId: identity.clientId,
+      clientSignPub: identity.signPubB64,
+      sig: b64uEncode(sig),
+    };
+  };
+}
+
 export async function buildHandshakeInitBundle(
-  identity: ClientIdentity,
+  signer: HandshakeInitSigner,
   deviceId: string,
   pairSecret?: Uint8Array,
+  clientOpts?: HandshakeClientOptions,
 ): Promise<{
   sessionId: string;
+  clientId: string;
   ephPriv: CryptoKey;
   ephPubB64: string;
   nonceB64: string;
-  payload: Record<string, string>;
+  payload: Record<string, unknown>;
 }> {
   const sessionId = randomId("s");
   const eph = await generateEphemeralECDH();
   const nonce = new Uint8Array(16);
   crypto.getRandomValues(nonce);
   const nonceB64 = b64uEncode(nonce);
-  const t1 = buildHandshakeInitTranscript(deviceId, identity.clientId, eph.publicRawB64, nonceB64);
-  const sig = await signRawECDSA(identity.privateKey, t1);
-  const payload: Record<string, string> = {
-    clientId: identity.clientId,
-    clientSignPub: identity.signPubB64,
+  const signed = await signer({
+    deviceId,
     clientEphPub: eph.publicRawB64,
     clientNonce: nonceB64,
-    clientName: await resolvePhoneName(),
-    sig: b64uEncode(sig),
+  });
+  const resolvedName = clientOpts?.clientName?.trim() || (await resolvePhoneName());
+  const payload: Record<string, unknown> = {
+    clientId: signed.clientId,
+    clientSignPub: signed.clientSignPub,
+    clientEphPub: eph.publicRawB64,
+    clientNonce: nonceB64,
+    clientName: resolvedName,
+    sig: signed.sig,
   };
+  if (clientOpts?.clientKind) {
+    payload.clientKind = clientOpts.clientKind;
+  }
+  if (clientOpts?.voucher) {
+    payload.voucher = clientOpts.voucher;
+  }
   if (pairSecret && pairSecret.length > 0) {
+    const t1 = buildHandshakeInitTranscript(deviceId, signed.clientId, eph.publicRawB64, nonceB64);
     payload.pairProof = b64uEncode(await computePairProof(pairSecret, t1));
   }
-  return { sessionId, ephPriv: eph.privateKey, ephPubB64: eph.publicRawB64, nonceB64, payload };
+  return { sessionId, clientId: signed.clientId, ephPriv: eph.privateKey, ephPubB64: eph.publicRawB64, nonceB64, payload };
 }
 
 export async function verifyHandshakeRespAndDerive(
-  identity: ClientIdentity,
   hs: PendingHandshake,
   resp: HandshakeResp,
 ): Promise<LiveSession> {
   const t2 = buildHandshakeRespTranscript(
-    hs.deviceId, identity.clientId, hs.clientEphPubB64, hs.clientNonceB64,
+    hs.deviceId, hs.clientId, hs.clientEphPubB64, hs.clientNonceB64,
     resp.daemonEphPub, resp.daemonNonce,
   );
   const ok = await verifyRawECDSA(hs.daemonSignPub, t2, b64uDecode(resp.sig));
@@ -440,13 +508,22 @@ export async function verifyHandshakeRespAndDerive(
   };
 }
 
+export function isNotPairedHandshakeError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg === formatRelayHandshakeError("client not paired") || msg === "client not paired";
+}
+
 export function formatRelayHandshakeError(code?: string): string {
   if (code === "device_offline") return tr("目标电脑当前离线", "Target computer is currently offline");
+  if (code === "client_revoked") return formatRelayDropReason("client_revoked");
   if (code === "client not paired") return tr("配对已失效，请重新扫码配对", "Pairing expired — please scan QR code again");
+  if (code === "client voucher expired") return tr("同主权授权已过期，请重试连接", "Same-owner authorization expired — please retry");
+  if (code === "client voucher already used") return tr("同主权授权已失效，请重试连接", "Same-owner authorization already used — please retry");
   return code || tr("连接失败", "Connection failed");
 }
 
 export function buildRelaySnapshot(params: {
+  relayShell: boolean;
   remoteMode: boolean;
   hosts: Iterable<RelayHostState>;
   activeHostId: string;
@@ -469,6 +546,7 @@ export function buildRelaySnapshot(params: {
     relayState = params.hasEverConnected ? "reconnecting" : "connecting";
   }
   return {
+    relayShell: params.relayShell,
     remoteMode: params.remoteMode,
     hosts,
     activeHostId: params.activeHostId,
@@ -499,14 +577,177 @@ export function formatRelayDropReason(reason?: string): string {
 export function toPairedHostRecord(host: RelayHostState): PairedHost {
   return {
     deviceId: host.deviceId,
+    ownedNode: host.ownedNode,
+    vouchedByHostId: host.vouchedByHostId,
     deviceName: host.deviceName,
     relayUrl: host.relayUrl,
     token: host.token,
     signPubB64: host.signPubB64,
     fingerprint: host.fingerprint,
+    lanAddrs: host.lanAddrs,
     pairedAt: host.pairedAt,
     lastConnectedAt: host.lastConnectedAt,
   };
+}
+
+export function buildHostStateFromPaired(h: PairedHost): RelayHostState {
+  return { ...h, online: false, statusKnown: false, sessionReady: false };
+}
+
+export function buildPendingHostStateFromPairing(
+  parsed: {
+    deviceId: string;
+    deviceName: string;
+    relay: string;
+    token?: string;
+    signPub: string;
+    lanAddrs?: string[];
+  },
+  fingerprint: string,
+  now: string,
+): RelayHostState {
+  return {
+    deviceId: parsed.deviceId,
+    deviceName: parsed.deviceName,
+    relayUrl: parsed.relay,
+    token: parsed.token,
+    signPubB64: parsed.signPub,
+    fingerprint,
+    lanAddrs: parsed.lanAddrs,
+    pairedAt: now,
+    lastConnectedAt: now,
+    online: true,
+    statusKnown: true,
+    sessionReady: false,
+  };
+}
+
+export function readStoredActiveHostId(): string {
+  try {
+    return typeof localStorage !== "undefined" ? (localStorage.getItem(ACTIVE_HOST_STORAGE_KEY) ?? "") : "";
+  } catch {
+    return "";
+  }
+}
+
+export function writeStoredActiveHostId(deviceId: string): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (deviceId) localStorage.setItem(ACTIVE_HOST_STORAGE_KEY, deviceId);
+    else localStorage.removeItem(ACTIVE_HOST_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function detectRelayOrigin(hasHashPayload: boolean): Promise<boolean> {
+  if (isAndroidApp()) return true;
+  if (hasHashPayload || typeof fetch !== "function") return hasHashPayload;
+  try {
+    const res = await fetch("/api/v1/health", { cache: "no-store" });
+    if (res.ok) {
+      const data = (await res.json()) as { mode?: string };
+      return data.mode === "relay";
+    }
+  } catch {
+    // Ignore network errors on boot
+  }
+  return false;
+}
+
+export function shouldAttemptDirectLan(relayShell: boolean): boolean {
+  return !relayShell || isAndroidApp();
+}
+
+export function shouldSkipHiddenIdleProbe(): boolean {
+  return (
+    typeof document !== "undefined" &&
+    document.visibilityState === "hidden" &&
+    !isAndroidKeepAliveActive()
+  );
+}
+
+export function routeDecryptedTunnelFrame(
+  sess: LiveSession,
+  tf: TunnelFrame,
+  pendingPings: Map<string, { resolve: () => void; timer: ReturnType<typeof setTimeout> }>,
+): void {
+  if (tf.t === "pong" && tf.id) {
+    const p = pendingPings.get(tf.id);
+    if (p) {
+      pendingPings.delete(tf.id);
+      p.resolve();
+    }
+  } else if (tf.t === "http_res" && tf.id) {
+    const pending = sess.pendingHttp.get(tf.id);
+    if (!pending) return;
+    sess.pendingHttp.delete(tf.id);
+    clearTimeout(pending.timer);
+    void decodeTunneledHttpResponse(tf).then(
+      (res) => pending.resolve(res),
+      (err) => pending.reject(err instanceof Error ? err : new Error(String(err))),
+    );
+  } else if (tf.t === "sse_chunk" && tf.id && typeof tf.chunk === "string") {
+    const stream = sess.sseStreams.get(tf.id);
+    if (stream) parseSSEChunks(stream, tf.chunk);
+  } else if (tf.t === "sse_close" && tf.id) {
+    const stream = sess.sseStreams.get(tf.id);
+    if (stream) {
+      sess.sseStreams.delete(tf.id);
+      stream.onClose?.();
+    }
+  }
+}
+
+export function dispatchTunneledHttpFrame(
+  sess: LiveSession,
+  path: string,
+  payload: { method: string; headers: Record<string, string>; bodyB64?: string },
+  timeoutMs: number,
+  sendEncrypted: (sess: LiveSession, frame: TunnelFrame) => Promise<void>,
+  onTimeout: (sess: LiveSession) => void,
+): Promise<TunneledResponse> {
+  const reqId = randomId("r");
+  return new Promise<TunneledResponse>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      sess.pendingHttp.delete(reqId);
+      onTimeout(sess);
+      reject(new Error(tr("远程请求超时", "Remote request timed out")));
+    }, timeoutMs);
+    sess.pendingHttp.set(reqId, { resolve, reject, timer });
+    void sendEncrypted(sess, {
+      t: "http_req",
+      id: reqId,
+      method: payload.method,
+      path,
+      headers: payload.headers,
+      bodyB64: payload.bodyB64,
+    }).catch((err) => {
+      clearTimeout(timer);
+      sess.pendingHttp.delete(reqId);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    });
+  });
+}
+
+export function teardownLiveSession(sess: LiveSession, reason: string): void {
+  if (sess.directWs) {
+    try {
+      sess.directWs.close();
+    } catch {
+      // ignore
+    }
+  }
+  const errMsg = formatRelayDropReason(reason);
+  for (const p of sess.pendingHttp.values()) {
+    clearTimeout(p.timer);
+    p.reject(new Error(errMsg));
+  }
+  sess.pendingHttp.clear();
+  for (const s of sess.sseStreams.values()) {
+    s.onClose?.();
+  }
+  sess.sseStreams.clear();
 }
 
 export async function decodeTunneledHttpResponse(tf: TunnelFrame): Promise<TunneledResponse> {
@@ -527,5 +768,24 @@ export async function decodeTunneledHttpResponse(tf: TunnelFrame): Promise<Tunne
     bytes,
     text: () => td.decode(bytes),
     json: <T = unknown>() => JSON.parse(td.decode(bytes)) as T,
+  };
+}
+
+export function parseTunneledMediaResponse(
+  res: TunneledResponse,
+): { blob: Blob; mimeType: string; resized: boolean } {
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  let contentType = "";
+  let resized = false;
+  for (const [k, v] of Object.entries(res.headers)) {
+    const lk = k.toLowerCase();
+    if (lk === "content-type") contentType = v;
+    else if (lk === "x-clowder-resized") resized = v.trim() === "1";
+  }
+  const mimeType = contentType || "application/octet-stream";
+  return {
+    blob: new Blob([res.bytes.slice()], { type: mimeType }),
+    mimeType,
+    resized,
   };
 }

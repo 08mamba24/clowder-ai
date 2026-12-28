@@ -249,6 +249,15 @@ func (e *Engine) RecoverStartupTopics(ctx context.Context, manifest *PlannedRest
 			resumed = append(resumed, tp.ID)
 		}
 	}
+	var keepDeferredMsgIDs []string
+	if manifest != nil {
+		for _, turn := range manifest.Turns {
+			if turn.InterruptedMessageID != "" {
+				keepDeferredMsgIDs = append(keepDeferredMsgIDs, turn.InterruptedMessageID)
+			}
+		}
+	}
+	_ = e.store.DeleteOrphanDeferredApprovals(ctx, keepDeferredMsgIDs)
 	if manifest != nil {
 		e.recoverPlannedRestartTurns(ctx, *manifest, resumed, deferred)
 	}
@@ -532,9 +541,17 @@ func (e *Engine) scheduleEndlessDispatch(
 		return dispatch()
 	}
 
-	e.wg.Add(1)
+	e.mu.Lock()
+	if e.handover.shuttingDown || e.endless.timers[topicID].id != entryID {
+		e.mu.Unlock()
+		cancel()
+		return context.Canceled
+	}
+	e.trackTaskLocked()
+	e.mu.Unlock()
 	go func() {
-		defer e.wg.Done()
+		defer e.finishTask()
+		defer cancel()
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {

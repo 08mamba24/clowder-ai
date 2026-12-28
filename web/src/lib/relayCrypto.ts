@@ -18,15 +18,19 @@ export interface PairingPayload {
   deviceName: string;
   signPub: string;
   pairSecret: string;
+  lanAddrs?: string[];
 }
 
 export interface PairedHost {
+  ownedNode?: boolean;
+  vouchedByHostId?: string;
   deviceId: string;
   deviceName: string;
   relayUrl: string;
   token?: string;
   signPubB64: string;
   fingerprint: string;
+  lanAddrs?: string[];
   pairedAt: string;
   lastConnectedAt?: string;
 }
@@ -343,6 +347,9 @@ export function parsePairingInput(raw: string): PairingPayload | null {
           : tr("我的电脑", "My Computer"),
       signPub: parsed.signPub,
       pairSecret: parsed.pairSecret,
+      lanAddrs: Array.isArray(parsed.lanAddrs)
+        ? parsed.lanAddrs.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+        : undefined,
     };
   } catch {
     return null;
@@ -426,6 +433,22 @@ export async function loadOrCreateClientIdentity(): Promise<ClientIdentity> {
     });
   }
   return created;
+}
+
+export async function clearStoredClientIdentity(): Promise<void> {
+  memIdentity = null;
+  const db = await openVaultDB();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_IDENTITY, "readwrite");
+      tx.objectStore(STORE_IDENTITY).delete("self");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 
 export async function loadPairedHosts(): Promise<PairedHost[]> {

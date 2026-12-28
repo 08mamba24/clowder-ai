@@ -107,7 +107,7 @@ export interface Agent {
   customName?: boolean;
   avatar: string;
   color: string;
-  adapter: "claude" | "codex" | "antigravity" | "pi" | "kimi" | "opencode" | "deepseek" | "grok" | "devin" | "gemini" | "mock" | string;
+  adapter: "claude" | "codex" | "antigravity" | "pi" | "kimi" | "opencode" | "deepseek" | "grok" | "devin" | "gemini" | "copilot" | "cursor" | "qwen" | "codebuddy" | "mock" | string;
   accountId?: string;
   model: string;
   reasoningEffort: string;
@@ -312,6 +312,7 @@ export interface Attachment {
   size: number;
   path?: string;
   isImage?: boolean;
+  isSticker?: boolean;
   isText?: boolean;
   lines?: number;
   url?: string;
@@ -450,6 +451,40 @@ export interface InboxSnapshot {
   attentionTopics: Topic[];
 }
 
+export interface ElevateSessionInfo {
+  topicId: string;
+  grantedBy: string;
+  grantedAt: string;
+  expiresAt: string;
+  remainingSec: number;
+  commandCount: number;
+}
+
+export interface ElevateSessionResponse {
+  supported: boolean;
+  active: boolean;
+  session?: ElevateSessionInfo;
+  sessions?: ElevateSessionInfo[];
+}
+
+export interface ElevateSessionEvent {
+  topicId: string;
+  active: boolean;
+  session?: ElevateSessionInfo;
+}
+
+export interface WindowsElevateExecResult {
+  exitCode: number;
+  stdout?: string;
+  stderr?: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  durationMs: number;
+  sessionGranted?: boolean;
+  sessionReused?: boolean;
+  sessionExpiresAt?: string;
+}
+
 export interface EvolutionPayload {
   targetType: "memory" | "profile" | string;
   targetId: string;
@@ -542,6 +577,7 @@ export interface ModelOption {
 export interface AuthMethodSpec {
   id: string;
   label: string;
+  command?: string;
 }
 
 export interface LoginFlowSnapshot {

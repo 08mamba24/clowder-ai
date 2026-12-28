@@ -1,11 +1,14 @@
 import { Loader2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  Agent,
-  DeliveryMode,
-  DetectedHarness,
-  TopicQueueSnapshot,
+import {
+  stickersApi,
+  type Agent,
+  type DeliveryMode,
+  type DetectedHarness,
+  type LocalSticker,
+  type TopicQueueSnapshot,
 } from "../../lib/api";
+import { backspaceEmoteOrChar } from "../../lib/catEmotes";
 import {
   applyCompletionReplacement,
   detectCompletionTrigger,
@@ -18,6 +21,7 @@ import { isStalePostSendEcho, isUncertainSendError } from "../../lib/mobileSheet
 import type { LightboxOpenRequest } from "../../lib/topicImages";
 import { findCatCafePreset, useUIStyle } from "../../lib/uiStyle";
 import { resolveFormattedAgentRuntime } from "../../ui/AgentAvatar";
+import { EmojiStickerPicker } from "../../ui/EmojiStickerPicker";
 import {
   MobileComposerAttachmentStrip,
   MobileComposerInlineMentions,
@@ -59,7 +63,7 @@ export interface MobileComposerProps {
   onFocusChange: (focused: boolean) => void;
   onToast: (msg: string) => void;
   onOpenLightbox: (img: LightboxOpenRequest) => void;
-  externalFillRequest?: { id: number; text: string } | null;
+  externalFillRequest?: { id: number; text: string; files?: File[] } | null;
 }
 
 interface FailedRecoverDraft {
@@ -482,9 +486,10 @@ function useMobileComposerSyncEffects({
   justEndedTimerRef,
   lastSentGuardRef,
   onDraftChange,
+  onUploadFiles,
   onResetState,
 }: {
-  externalFillRequest?: { id: number; text: string } | null;
+  externalFillRequest?: { id: number; text: string; files?: File[] } | null;
   draftText: string;
   topicId: string;
   draftKey: string;
@@ -495,23 +500,36 @@ function useMobileComposerSyncEffects({
   justEndedTimerRef: React.MutableRefObject<number | null>;
   lastSentGuardRef: React.MutableRefObject<{ raw: string; guardUntil: number }>;
   onDraftChange: ReturnType<typeof useTopicDraft>[1];
+  onUploadFiles: (files: File[]) => void;
   onResetState: () => void;
 }) {
   const lastAppliedFillIdRef = useRef<number | null>(null);
   const onResetRef = useRef(onResetState);
   onResetRef.current = onResetState;
+  const onUploadFilesRef = useRef(onUploadFiles);
+  onUploadFilesRef.current = onUploadFiles;
 
   useEffect(() => {
     if (!externalFillRequest || lastAppliedFillIdRef.current === externalFillRequest.id) return;
     lastAppliedFillIdRef.current = externalFillRequest.id;
-    onDraftChange((prev) => ({ ...prev, text: externalFillRequest.text }));
-    window.setTimeout(() => {
-      const ta = inputRef.current;
-      if (ta) {
-        ta.focus();
-        ta.setSelectionRange(ta.value.length, ta.value.length);
-      }
-    }, 30);
+    if (externalFillRequest.text) {
+      onDraftChange((prev) => ({
+        ...prev,
+        text: prev.text.trim()
+          ? `${prev.text}\n${externalFillRequest.text}`
+          : externalFillRequest.text,
+      }));
+      window.setTimeout(() => {
+        const ta = inputRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+      }, 30);
+    }
+    if (externalFillRequest.files && externalFillRequest.files.length > 0) {
+      onUploadFilesRef.current(externalFillRequest.files);
+    }
   }, [externalFillRequest, onDraftChange, inputRef]);
 
   useEffect(() => {
@@ -543,6 +561,7 @@ function useMobileComposerController(props: MobileComposerProps) {
   } = props;
   const [draft, onDraftChange] = useTopicDraft(draftKey);
   const [activeSheet, setActiveSheet] = useState<"none" | "mention" | "effort" | "stop">("none");
+  const [emojiOpen, setEmojiOpen] = useState(false);
   const [effortTabId, setEffortTabId] = useState("");
   const [selection, setSelection] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
   const [focused, setFocused] = useState(false);
@@ -584,14 +603,16 @@ function useMobileComposerController(props: MobileComposerProps) {
   useMobileComposerSyncEffects({
     externalFillRequest, draftText: draft.text, topicId, draftKey, inputEpoch, inputRef,
     composingRef, justEndedComposeRef, justEndedTimerRef, lastSentGuardRef, onDraftChange,
+    onUploadFiles: attachments.uploadFiles,
     onResetState: () => {
       sendState.setFailedRecoverDraft(null);
       setActiveSheet("none");
+      setEmojiOpen(false);
     },
   });
 
   return {
-    draft, onDraftChange, activeSheet, setActiveSheet, setEffortTabId, setSelection, setFocused,
+    draft, onDraftChange, activeSheet, setActiveSheet, emojiOpen, setEmojiOpen, setEffortTabId, setSelection, setFocused,
     inputEpoch, inputRef, fileInputRef, inputEpochRef, composingRef, justEndedComposeRef,
     justEndedTimerRef, lastSentGuardRef, attachments, routing, mentions, hasUploading, hasContent,
     canSend: !sendState.sending && !hasUploading && !hasErrorAttachment && hasContent,
@@ -644,7 +665,11 @@ export function MobileComposer(props: MobileComposerProps) {
           composingRef={c.composingRef} justEndedComposeRef={c.justEndedComposeRef}
           justEndedTimerRef={c.justEndedTimerRef} lastSentGuardRef={c.lastSentGuardRef}
           hasActiveTrigger={Boolean(c.mentions.effectiveTrigger)} triggerKey={c.mentions.triggerKey}
-          onFocusStateChange={(f) => { c.setFocused(f); onFocusChange(f); }}
+          onFocusStateChange={(f) => {
+            c.setFocused(f);
+            if (f) c.setEmojiOpen(false);
+            onFocusChange(f);
+          }}
           onDraftChange={c.onDraftChange} onSelectionChange={c.setSelection}
           onPaste={c.attachments.handlePaste}
           onDismissTrigger={(k) => c.mentions.setDismissedTriggerKey(k)}
@@ -664,7 +689,16 @@ export function MobileComposer(props: MobileComposerProps) {
             c.setEffortTabId(c.routing.primaryEffortAgent?.id ?? "");
             c.setActiveSheet("effort");
           }}
-          onPickFiles={() => c.fileInputRef.current?.click()} queueAwareBusy={c.queueAwareBusy}
+          onPickFiles={() => c.fileInputRef.current?.click()}
+          emojiOpen={c.emojiOpen}
+          onToggleEmoji={() => {
+            c.setEmojiOpen((prev) => {
+              const next = !prev;
+              if (next) c.inputRef.current?.blur();
+              return next;
+            });
+          }}
+          queueAwareBusy={c.queueAwareBusy}
           hasContent={c.hasContent} canSend={c.canSend} busySpinner={<Loader2 size={14} className="spin" />}
           isSendingOrUploading={c.sending || c.hasUploading}
           activeAgentCount={c.routing.activeAgentItems.length} endlessMode={endlessMode}
@@ -672,6 +706,21 @@ export function MobileComposer(props: MobileComposerProps) {
           onSend={(delivery) => void c.handleSend(delivery)}
         />
       </div>
+      <EmojiStickerPicker
+        variant="mobile"
+        open={c.emojiOpen}
+        onClose={() => c.setEmojiOpen(false)}
+        onInsertToken={(token) => {
+          c.onDraftChange((prev) => ({ ...prev, text: prev.text + token }));
+        }}
+        onBackspace={() => {
+          c.onDraftChange((prev) => ({ ...prev, text: backspaceEmoteOrChar(prev.text) }));
+        }}
+        onSendSticker={async (sticker: LocalSticker) => {
+          const att = await stickersApi.attachSticker(sticker.id, topicId);
+          await props.onSend("", [att.id], c.queueAwareBusy ? "queue" : undefined);
+        }}
+      />
       <MobileComposerSheetsGroup
         activeSheet={c.activeSheet} routing={c.routing} harnesses={harnesses}
         agentEfforts={agentEfforts} endlessMode={endlessMode}

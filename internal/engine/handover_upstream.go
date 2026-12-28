@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/meow-club/clowder-ai-air/internal/handoff"
+	"github.com/meow-club/clowder-ai-air/internal/i18n"
 	"github.com/meow-club/clowder-ai-air/internal/runtime"
 	"github.com/meow-club/clowder-ai-air/internal/store"
 )
@@ -28,7 +29,25 @@ func (e *Engine) AttachUpstreams(ctx context.Context, bridges []handoff.Upstream
 }
 
 func (e *Engine) attachBridge(ctx context.Context, slots []handoff.ActiveSlot, sock string, client *handoff.BridgeClient) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var subCtx context.Context
+	var subCancel context.CancelFunc
+	if client != nil {
+		subCtx, subCancel = context.WithCancel(ctx)
+	}
 	e.mu.Lock()
+	if e.handover.shuttingDown {
+		e.mu.Unlock()
+		if subCancel != nil {
+			subCancel()
+		}
+		if client != nil {
+			client.Close()
+		}
+		return
+	}
 	if e.remoteSlots == nil {
 		e.remoteSlots = map[slotKey][]*remoteSlot{}
 	}
@@ -37,6 +56,7 @@ func (e *Engine) attachBridge(ctx context.Context, slots []handoff.ActiveSlot, s
 		id:     e.handover.nextUpstreamID,
 		sock:   sock,
 		client: client,
+		cancel: subCancel,
 		slots:  map[slotKey]*remoteSlot{},
 	}
 	for _, sl := range slots {
@@ -67,12 +87,14 @@ func (e *Engine) attachBridge(ctx context.Context, slots []handoff.ActiveSlot, s
 		return
 	}
 
-	doneCh, err := client.SubscribeEvents(ctx, func(ev handoff.BridgeEvent) {
+	doneCh, err := client.SubscribeEvents(subCtx, func(ev handoff.BridgeEvent) {
 		e.handleBridgeEvent(up, ev)
 	})
 	if err != nil {
+		canceled := subCtx.Err() != nil
+		subCancel()
 		client.Close()
-		if ctx.Err() != nil {
+		if canceled {
 			e.detachUpstream(up)
 			return
 		}
@@ -83,7 +105,9 @@ func (e *Engine) attachBridge(ctx context.Context, slots []handoff.ActiveSlot, s
 	go func() {
 		defer client.Close()
 		<-doneCh
-		if ctx.Err() != nil {
+		canceled := subCtx.Err() != nil
+		subCancel()
+		if canceled {
 			e.detachUpstream(up)
 			return
 		}
@@ -92,6 +116,11 @@ func (e *Engine) attachBridge(ctx context.Context, slots []handoff.ActiveSlot, s
 }
 
 func (e *Engine) handleBridgeEvent(up *upstreamBridge, ev handoff.BridgeEvent) {
+	if !e.startTask() {
+		return
+	}
+	defer e.finishTask()
+
 	switch ev.Kind {
 	case "sse":
 		if ev.TopicID == "" || ev.EventType == "" {
@@ -145,7 +174,13 @@ func (e *Engine) handleBridgeEvent(up *upstreamBridge, ev handoff.BridgeEvent) {
 		if !e.markDelegateSeen(ev.ReplyMsgID) {
 			return
 		}
-		go e.handleDelegatedPostCompletion(ev.TopicID, ev.SpeakerID, ev.ReplyMsgID)
+		if !e.startTask() {
+			return
+		}
+		go func() {
+			defer e.finishTask()
+			e.handleDelegatedPostCompletion(ev.TopicID, ev.SpeakerID, ev.ReplyMsgID)
+		}()
 	}
 }
 
@@ -192,8 +227,13 @@ func (e *Engine) removeUpstreamSlot(up *upstreamBridge, key slotKey, msgID strin
 		target.closeDone()
 		if msgID != "" && !e.isStopping() {
 			msg, err := e.store.GetMessage(context.Background(), msgID)
-			if err == nil && msg.Status == store.StatusInterrupted && msg.Channel != store.ChannelDM {
-				e.settleWorkingTopicIfIdle(key.topicID)
+			if err == nil {
+				if msg.Status == store.StatusComplete {
+					// Idempotent fallback when draining an older predecessor that predates deferred approvals.
+					e.publishDeferredApprovalsForTurn(context.Background(), key.topicID, key.agentID, msg.ID, []string{msg.ID})
+				} else if msg.Status == store.StatusInterrupted && msg.Channel != store.ChannelDM {
+					e.settleWorkingTopicIfIdle(key.topicID)
+				}
 			}
 		}
 		e.scheduleDrainTopic(key.topicID)
@@ -236,11 +276,17 @@ func (e *Engine) handleDelegatedPostCompletion(topicID, speakerID, replyMsgID st
 		e.maybeNotifySpawnReturnOnError(ctx, topicID, speaker.ID, reply, reply.ErrorText)
 		return
 	}
+	if reply.SenderType != store.SenderAgent {
+		note := i18n.Pick(e.resolvedLocale(ctx), "插话发生在回合收尾，自动续跑回复", "Steer arrived at turn end; continuing in a new turn")
+		_ = e.dispatchTargetsWithPriority(topicID, []string{speaker.ID}, ModeExecute, reply, hasTag(reply.Content, "critique"), "", note, 0, "", map[string]bool{speaker.ID: true})
+		return
+	}
+	suppressReturn := e.publishDeferredApprovalsForTurn(ctx, topicID, speaker.ID, reply.ID, []string{reply.ID}) > 0
 	allAgents, err := e.listResolvedAgents(ctx)
 	if err != nil {
 		return
 	}
-	e.handlePostCompletion(topicID, speaker, reply, allAgents)
+	e.handlePostCompletionWithReturn(topicID, speaker, reply, allAgents, "", suppressReturn)
 }
 
 func (e *Engine) detachUpstream(up *upstreamBridge) {
@@ -248,6 +294,11 @@ func (e *Engine) detachUpstream(up *upstreamBridge) {
 }
 
 func (e *Engine) finishUpstreamDrain(up *upstreamBridge) {
+	if !e.startTask() {
+		e.detachUpstream(up)
+		return
+	}
+	defer e.finishTask()
 	abandonedSlots, abandonedTopics := e.clearUpstream(up)
 	if len(abandonedSlots) == 0 {
 		return
@@ -315,8 +366,13 @@ func (e *Engine) clearUpstream(up *upstreamBridge) (abandonedSlots []store.Inter
 		}
 	}
 	e.handover.upstreams = nextUpstreams
+	cancel := up.cancel
+	up.cancel = nil
 	e.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	for _, rs := range toClose {
 		rs.closeDone()
 	}

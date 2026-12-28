@@ -7,9 +7,9 @@ import type { TopicQueueSnapshot } from "../src/lib/api/topicsTypes.ts";
 import { loadMobileHostAppearance } from "../src/lib/mobileHostAppearance.ts";
 import {
   buildSafeDownloadHref,
-  isLocalGroupFile,
   isRelayTunneledMediaPath,
   isStalePostSendEcho,
+  resolveImageDownloadName,
 } from "../src/lib/mobileSheet.ts";
 import { MobileStartupStream } from "../src/lib/mobileStartupStream.ts";
 import {
@@ -134,7 +134,7 @@ test("SSE-over-slow-HTTP reconciliation preserves newer agents, queue, approvals
   assert.equal(topicsOut[0].status, "idle");
 });
 
-test("mobile relay media URL safety, local group file isolation, and IME post-send echo guard", () => {
+test("mobile relay media URL safety, group file previews, and IME post-send echo guard", () => {
   assert.equal(isRelayTunneledMediaPath("/api/v1/attachments/abc"), true);
   assert.equal(isRelayTunneledMediaPath("blob:https://clowder.example/123"), false);
   assert.equal(isRelayTunneledMediaPath("data:image/png;base64,abc"), false);
@@ -144,9 +144,12 @@ test("mobile relay media URL safety, local group file isolation, and IME post-se
   assert.equal(buildSafeDownloadHref("blob:https://clowder.example/uuid-1"), "blob:https://clowder.example/uuid-1");
   assert.equal(buildSafeDownloadHref("data:image/png;base64,AAAA"), "data:image/png;base64,AAAA");
 
-  assert.equal(isLocalGroupFile("/api/v1/groups/g/files/p?download=1"), true);
-  assert.equal(isLocalGroupFile("/api/v1/topics/t/attachments/p"), false);
-  assert.equal(isLocalGroupFile(undefined), false);
+  const url = "/api/v1/groups/g/files/p";
+  assert.equal(isRelayTunneledMediaPath(url), true);
+  assert.equal(resolveImageDownloadName("original.png", "image/jpeg", true), "original-preview.jpg");
+  assert.equal(resolveImageDownloadName("photo.jpg", "image/jpeg", true), "photo-preview.jpg");
+  assert.equal(resolveImageDownloadName("original.png", "image/png", false), "original.png");
+  assert.equal(resolveImageDownloadName("clip", "image/webp", false), "clip.webp");
 
   // Voice dictation trailing punctuation rebound vs genuine follow-up edits.
   assert.equal(isStalePostSendEcho("手机端发送还是有一个问题。", "手机端发送还是有一个问题", 1400, 1900), true);
@@ -448,4 +451,127 @@ test("mobile composer requests a newline key, omits restrictive accept filter an
   } finally {
     restore();
   }
+});
+
+test("mobile group attachments render image previews and open pathless group documents via preview route", async () => {
+  const restore = createMinimalReactDom().install();
+  try {
+    await withViteSSR(async (vite) => {
+      const { MobileMessageAttachments } = await vite.ssrLoadModule("/src/components/mobile/MobileMessageParts.tsx");
+      const { useMobileFilePreview } = await vite.ssrLoadModule("/src/components/mobile/MobileFilePreviewSheet.tsx");
+      const { api } = await vite.ssrLoadModule("/src/lib/api.ts");
+      const { collectTopicImages, resolveLightboxGallery } = await vite.ssrLoadModule("/src/lib/topicImages.ts");
+      const attachments = [
+        { id: "a.png", name: "a.png", size: 24, isImage: true, mimeType: "image/png", url: "/api/v1/groups/g/files/0" },
+        { id: "b.png", name: "b.png", size: 24, isImage: true, mimeType: "image/png", url: "/api/v1/groups/g/files/1" },
+        { id: "c.pdf", name: "c.pdf", size: 24, isImage: false, mimeType: "application/pdf", url: "/api/v1/groups/g/files/2" },
+        { id: "d.html", name: "auto.html", size: 42, isImage: false, mimeType: "text/html", path: "/host/att/auto.html", url: "/api/v1/groups/g/files/3" },
+      ];
+      const html = renderToStaticMarkup(React.createElement(MobileMessageAttachments, {
+        attachments, onOpenLightbox() {}, onOpenFile() {}, onCopyText() {},
+      }));
+      assert.equal(html.match(/m-user-att-img-btn/g)?.length, 2);
+      assert.match(html, /class="m-user-att-chip"/);
+      assert.doesNotMatch(html, /<button(?=[^>]*m-user-att-chip)[^>]*disabled/);
+      assert.match(html, /c\.pdf/);
+      assert.match(html, /24 B/);
+
+      // Clicking a pathless OR auto-downloaded (path+url) group attachment routes through previewGroupFile, never local getTopicFile.
+      const calls: string[] = [];
+      const origPreview = api.previewGroupFile;
+      api.previewGroupFile = async (gid: string, fid: string) => {
+        calls.push(`${gid}/${fid}`);
+        return { path: "", relPath: "c.pdf", name: "c.pdf", size: 24, isBinary: true, previewKind: "binary" };
+      };
+      const chipClicks: Array<() => void> = [];
+      const collectChipClicks = (node: unknown): void => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) { node.forEach(collectChipClicks); return; }
+        const el = node as { props?: { className?: string; onClick?: () => void; children?: unknown } };
+        if (el.props?.className === "m-user-att-chip" && typeof el.props.onClick === "function") {
+          chipClicks.push(el.props.onClick);
+        }
+        collectChipClicks(el.props?.children);
+      };
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      function Harness() {
+        const { handleOpenFilePreview } = useMobileFilePreview("tp-1", (zh: string) => zh, () => {});
+        chipClicks.length = 0;
+        collectChipClicks(MobileMessageAttachments({
+          attachments,
+          onOpenLightbox() {},
+          onOpenFile: handleOpenFilePreview,
+          onCopyText() {},
+        }));
+        return null;
+      }
+      try {
+        await act(async () => { root.render(React.createElement(Harness)); });
+        assert.equal(chipClicks.length, 2);
+        await act(async () => { chipClicks[0](); chipClicks[1](); });
+        assert.deepEqual(calls, ["g/2", "g/3"]);
+      } finally {
+        api.previewGroupFile = origPreview;
+        await act(async () => { root.unmount(); });
+      }
+
+      const pool = collectTopicImages([makeMessage({ attachments })]);
+      const gallery = resolveLightboxGallery({ src: attachments[1].url }, pool);
+      assert.equal(gallery.items.length, 2);
+      assert.equal(gallery.initialIndex, 1);
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("mobile primary tabs render loading copy instead of false empty states while hostDataLoading is true", async () => {
+  const host = {
+    deviceId: "dev-1",
+    deviceName: "Mac Mini",
+    relayUrl: "wss://relay.example",
+    online: true,
+    statusKnown: true,
+    sessionReady: true,
+    fingerprint: "AA:BB",
+    pairedAt: "2026-01-01T00:00:00Z",
+  };
+  const L = (zh: string) => zh;
+  await withViteSSR(async (vite) => {
+    const [{ MobileChatsTab }, { MobileInboxTab }] = await Promise.all([
+      vite.ssrLoadModule("/src/components/mobile/MobileChatsTab.tsx"),
+      vite.ssrLoadModule("/src/components/mobile/MobileInboxSheet.tsx"),
+    ]);
+    const chatsLoading = renderToStaticMarkup(React.createElement(MobileChatsTab, {
+      activeHost: host, activeTopic: undefined, topics: [], projects: [], agentById: new Map(),
+      hostConnecting: false, hostDataLoading: true, hostConfirmedOffline: false, hostLoadError: "",
+      L, onSelectTopic() {}, onOpenNewTopic() {}, onOpenDevices() {}, onRetryConnection() {},
+    }));
+    assert.match(chatsLoading, /正在加载话题…/);
+    assert.doesNotMatch(chatsLoading, /当前筛选下暂无话题/);
+
+    const chatsEmpty = renderToStaticMarkup(React.createElement(MobileChatsTab, {
+      activeHost: host, activeTopic: undefined, topics: [], projects: [], agentById: new Map(),
+      hostConnecting: false, hostDataLoading: false, hostConfirmedOffline: false, hostLoadError: "",
+      L, onSelectTopic() {}, onOpenNewTopic() {}, onOpenDevices() {}, onRetryConnection() {},
+    }));
+    assert.match(chatsEmpty, /当前筛选下暂无话题/);
+
+    const inboxLoading = renderToStaticMarkup(React.createElement(MobileInboxTab, {
+      hosts: [host], activeHost: host, agents: [], pendingByHost: {}, handledApprovals: [],
+      hostDataLoading: true, L, onSelectTopic() {}, setTopicApprovals() {},
+      refreshAllHostsInbox: async () => {}, showToast() {}, onOpenEvolution() {},
+    }));
+    assert.match(inboxLoading, /正在加载待办…/);
+    assert.doesNotMatch(inboxLoading, /全部待办已清空/);
+
+    const inboxEmpty = renderToStaticMarkup(React.createElement(MobileInboxTab, {
+      hosts: [host], activeHost: host, agents: [], pendingByHost: {}, handledApprovals: [],
+      hostDataLoading: false, L, onSelectTopic() {}, setTopicApprovals() {},
+      refreshAllHostsInbox: async () => {}, showToast() {}, onOpenEvolution() {},
+    }));
+    assert.match(inboxEmpty, /全部待办已清空/);
+  });
 });

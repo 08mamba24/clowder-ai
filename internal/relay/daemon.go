@@ -15,6 +15,7 @@ import (
 )
 
 type remoteTunnelCtxKey struct{}
+type remoteClientIDCtxKey struct{}
 
 // IsRemoteTunnel reports whether an HTTP request arrived via an authenticated E2EE relay tunnel.
 func IsRemoteTunnel(ctx context.Context) bool {
@@ -25,6 +26,17 @@ func IsRemoteTunnel(ctx context.Context) bool {
 // WithRemoteTunnel marks ctx as originating from an authenticated relay tunnel.
 func WithRemoteTunnel(ctx context.Context) context.Context {
 	return context.WithValue(ctx, remoteTunnelCtxKey{}, true)
+}
+
+// RemoteClientID returns the authenticated E2EE client ID attached to a tunneled HTTP request context.
+func RemoteClientID(ctx context.Context) string {
+	v, _ := ctx.Value(remoteClientIDCtxKey{}).(string)
+	return v
+}
+
+// WithRemoteClientID attaches the authenticated E2EE tunnel client ID to ctx.
+func WithRemoteClientID(ctx context.Context, clientID string) context.Context {
+	return context.WithValue(ctx, remoteClientIDCtxKey{}, strings.TrimSpace(clientID))
 }
 
 var (
@@ -58,6 +70,9 @@ type Manager struct {
 	mu                 sync.RWMutex
 	policy             Policy
 	closed             bool
+	direct             map[*websocket.Conn]context.CancelFunc
+	directWG           sync.WaitGroup
+	pairingTimer       *time.Timer
 	running            bool
 	connected          bool
 	lastError          string
@@ -80,12 +95,18 @@ type Manager struct {
 	onRoomEventFn      RoomEventHandler
 	onRoomConnFn       func()
 	peerWatchExtra     map[string][]string
+	prepareLANFn       func()
+	lanAddrsFn         func() []string
+	onNodesChangedFn   func()
 }
 
 type daemonSession struct {
 	sessionID string
 	clientID  string
 	cipher    *SessionCipher
+	conn      *websocket.Conn
+	writeMu   *sync.Mutex
+	isDirect  bool
 	mu        sync.Mutex
 	sseCancel map[string]context.CancelFunc
 	closed    bool
@@ -112,6 +133,7 @@ func NewManager(configPath string, localHandler http.Handler, version string) (*
 		store:        cs,
 		localHandler: localHandler,
 		version:      version,
+		direct:       make(map[*websocket.Conn]context.CancelFunc),
 		sessions:     make(map[string]*daemonSession),
 		peerWaiters:  make(map[string]chan peerReply),
 	}, nil
@@ -152,7 +174,6 @@ func (m *Manager) SetPolicy(p Policy) {
 	prev := m.policy
 	m.policy = p
 	demand := m.demandPeerRelay
-	wasRunning := m.running
 	m.mu.Unlock()
 
 	if prev == p {
@@ -165,17 +186,21 @@ func (m *Manager) SetPolicy(p Policy) {
 	shouldRun := ((!p.DisableRemoteDevices && cfg.Enabled) || demand) && nextURL != ""
 
 	if !shouldRun || prevURL != nextURL || p.DisableRemoteDevices {
+		if p.DisableRemoteDevices {
+			m.disableRemoteAccess()
+		}
 		m.stopLoop()
 	}
 	if shouldRun {
 		m.ensureLoopRunning()
-	} else if wasRunning || prev != p {
+	} else {
 		m.mu.Lock()
 		m.lastError = ""
 		m.connected = false
 		m.mu.Unlock()
 	}
 	m.notifyStatus()
+	m.notifyNodesChanged()
 }
 
 // EffectiveRelayURL returns the active relay base URL respecting the current host policy.
@@ -301,6 +326,9 @@ func (m *Manager) Start() {
 	cfg, _ := m.store.snapshot()
 	m.mu.Lock()
 	m.closed = false
+	m.store.mu.Lock()
+	m.store.closed = false
+	m.store.mu.Unlock()
 	demand := m.demandPeerRelay
 	p := m.policy
 	m.mu.Unlock()
@@ -313,8 +341,13 @@ func (m *Manager) Start() {
 func (m *Manager) Close() {
 	m.mu.Lock()
 	m.closed = true
+	m.store.mu.Lock()
+	m.store.closed = true
+	m.store.mu.Unlock()
 	m.mu.Unlock()
+	m.disableRemoteAccess()
 	m.stopLoop()
+	m.directWG.Wait()
 }
 
 // Status returns the safe public view of relay configuration, connection state, and paired clients.
@@ -331,6 +364,10 @@ func (m *Manager) Status() StatusView {
 	clients := cfg.Clients
 	if clients == nil {
 		clients = []PairedClient{}
+	}
+	nodes := cfg.Nodes
+	if nodes == nil {
+		nodes = []OwnedNode{}
 	}
 	usingCustom := isCustomRelayURLWithPolicy(cfg.RelayURL, p)
 	customURL := ""
@@ -356,6 +393,7 @@ func (m *Manager) Status() StatusView {
 		DeviceName:          cfg.DeviceName,
 		ActiveSessions:      activeSess,
 		Clients:             clients,
+		Nodes:               nodes,
 	}
 }
 
@@ -392,6 +430,9 @@ func (m *Manager) UpdateConfig(enabled *bool, relayURL *string, token *string, d
 	if err != nil {
 		return StatusView{}, err
 	}
+	if !cfg.Enabled {
+		m.disableRemoteAccess()
+	}
 	m.stopLoop()
 	m.mu.RLock()
 	demand := m.demandPeerRelay
@@ -406,57 +447,8 @@ func (m *Manager) UpdateConfig(enabled *bool, relayURL *string, token *string, d
 		m.mu.Unlock()
 		m.notifyStatus()
 	}
+	m.notifyNodesChanged()
 	return m.Status(), nil
-}
-
-// CreatePairing generates a 5-minute single-use QR pairing code.
-func (m *Manager) CreatePairing() (ActivePairing, error) {
-	return m.store.CreatePairingWithPolicy(m.Policy())
-}
-
-// RevokeClient revokes a paired phone and immediately drops any live E2EE sessions from it.
-func (m *Manager) RevokeClient(clientID string) error {
-	if m.Policy().DisableRemoteDevices {
-		return ErrRemoteDevicesDisabled
-	}
-	if err := m.store.RevokeClient(clientID); err != nil {
-		return err
-	}
-	var toDrop []*daemonSession
-	m.mu.Lock()
-	for sid, sess := range m.sessions {
-		if sess.clientID == clientID {
-			toDrop = append(toDrop, sess)
-			delete(m.sessions, sid)
-		}
-	}
-	conn := m.activeConn
-	m.mu.Unlock()
-
-	for _, sess := range toDrop {
-		sess.closeAllSSE()
-		if conn != nil {
-			_ = writeEnvelope(context.Background(), conn, &m.writeMu, Envelope{
-				Op:        "session_close",
-				SessionID: sess.sessionID,
-				Error:     "client_revoked",
-			})
-		}
-	}
-	m.notifyStatus()
-	return nil
-}
-
-// RenameClient renames a paired phone.
-func (m *Manager) RenameClient(clientID, name string) error {
-	if m.Policy().DisableRemoteDevices {
-		return ErrRemoteDevicesDisabled
-	}
-	if err := m.store.RenameClient(clientID, name); err != nil {
-		return err
-	}
-	m.notifyStatus()
-	return nil
 }
 
 func (m *Manager) notifyStatus() {
@@ -499,8 +491,13 @@ func (m *Manager) stopLoop() {
 	m.loopDone = nil
 	m.connCancel = nil
 	m.activeConn = nil
-	sessions := m.sessions
-	m.sessions = make(map[string]*daemonSession)
+	var relaySessions []*daemonSession
+	for sid, s := range m.sessions {
+		if !s.isDirect {
+			relaySessions = append(relaySessions, s)
+			delete(m.sessions, sid)
+		}
+	}
 	m.mu.Unlock()
 
 	if loopCancel != nil {
@@ -512,7 +509,7 @@ func (m *Manager) stopLoop() {
 	if conn != nil {
 		_ = conn.Close(websocket.StatusNormalClosure, "shutdown")
 	}
-	for _, s := range sessions {
+	for _, s := range relaySessions {
 		s.closeAllSSE()
 	}
 	if loopDone != nil {
@@ -583,6 +580,8 @@ func (m *Manager) runSingleConn(parentCtx context.Context, cfg Config, effURL st
 		return false, ErrInvalidRelayURL
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
+	var work sync.WaitGroup
+	defer work.Wait()
 	defer cancel()
 
 	conn, err := m.dialAndRegisterRelay(ctx, cfg, wsURL, isCustom, id)
@@ -607,7 +606,7 @@ func (m *Manager) runSingleConn(parentCtx context.Context, cfg Config, effURL st
 		if err != nil {
 			return true, err
 		}
-		m.dispatchRelayEnvelope(ctx, conn, cfg, id, env)
+		m.dispatchRelayEnvelope(ctx, conn, cfg, id, env, &work)
 	}
 }
 
@@ -685,8 +684,13 @@ func (m *Manager) deactivateRelayConn(conn *websocket.Conn) {
 		m.connCancel = nil
 	}
 	m.connected = false
-	sessions := m.sessions
-	m.sessions = make(map[string]*daemonSession)
+	var relaySessions []*daemonSession
+	for sid, s := range m.sessions {
+		if !s.isDirect {
+			relaySessions = append(relaySessions, s)
+			delete(m.sessions, sid)
+		}
+	}
 	waiters := m.peerWaiters
 	m.peerWaiters = make(map[string]chan peerReply)
 	onStatus := m.onPeerStatusFn
@@ -694,7 +698,7 @@ func (m *Manager) deactivateRelayConn(conn *websocket.Conn) {
 	watchedCopy := m.mergedWatchedPeersLocked()
 	m.mu.Unlock()
 
-	for _, s := range sessions {
+	for _, s := range relaySessions {
 		s.closeAllSSE()
 	}
 	for _, ch := range waiters {
@@ -714,18 +718,18 @@ func (m *Manager) deactivateRelayConn(conn *websocket.Conn) {
 	m.notifyStatus()
 }
 
-func (m *Manager) dispatchRelayEnvelope(ctx context.Context, conn *websocket.Conn, cfg Config, id *IdentityKey, env Envelope) {
+func (m *Manager) dispatchRelayEnvelope(ctx context.Context, conn *websocket.Conn, cfg Config, id *IdentityKey, env Envelope, work *sync.WaitGroup) {
 	switch env.Op {
 	case "hs_init":
 		if !cfg.Enabled {
 			go m.sendSessionError(ctx, conn, env.SessionID, "remote access disabled")
 			return
 		}
-		go m.handleHandshakeInit(ctx, conn, cfg, id, env)
+		work.Go(func() { m.handleHandshakeInitOn(ctx, conn, &m.writeMu, false, id, env) })
 	case "frame":
-		m.handleEncryptedFrame(ctx, conn, env)
+		m.handleEncryptedFrame(ctx, conn, env, work)
 	case "session_close":
-		m.closeSession(env.SessionID)
+		m.closeSession(conn, env.SessionID)
 	case "peer_status":
 		m.mu.RLock()
 		fn := m.onPeerStatusFn
@@ -761,18 +765,20 @@ func (m *Manager) dispatchRelayEnvelope(ctx context.Context, conn *websocket.Con
 	}
 }
 
-func (m *Manager) closeSession(sessionID string) {
+func (m *Manager) closeSession(conn *websocket.Conn, sessionID string) {
 	if sessionID == "" {
 		return
 	}
 	m.mu.Lock()
 	sess := m.sessions[sessionID]
+	if sess == nil || sess.conn != conn {
+		m.mu.Unlock()
+		return
+	}
 	delete(m.sessions, sessionID)
 	m.mu.Unlock()
-	if sess != nil {
-		sess.closeAllSSE()
-		m.notifyStatus()
-	}
+	sess.closeAllSSE()
+	m.notifyStatus()
 }
 
 func (m *Manager) sendSessionError(ctx context.Context, conn *websocket.Conn, sessionID, msg string) {

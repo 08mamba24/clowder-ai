@@ -31,6 +31,7 @@ export interface MobileChatsTabProps {
   projects: Project[];
   agentById: Map<string, Agent>;
   hostConnecting: boolean;
+  hostDataLoading?: boolean;
   hostConfirmedOffline: boolean;
   hostLoadError: string;
   L: (zh: string, en: string) => string;
@@ -38,6 +39,8 @@ export interface MobileChatsTabProps {
   onOpenNewTopic: () => void;
   onOpenDevices: () => void;
   onRetryConnection: () => void;
+  pendingShare?: { id: number; text: string; files: File[] } | null;
+  onClearPendingShare?: () => void;
 }
 
 const GENERAL_PROJECT_ID = "__general__";
@@ -303,6 +306,8 @@ function MobileChatsListBody({
   friendAndGroupTopics,
   msgHits,
   searching,
+  hostConnecting,
+  hostDataLoading,
   activeTopicId,
   agentById,
   L,
@@ -315,6 +320,8 @@ function MobileChatsListBody({
   friendAndGroupTopics: Topic[];
   msgHits: MessageSearchHit[];
   searching: boolean;
+  hostConnecting: boolean;
+  hostDataLoading?: boolean;
   activeTopicId: string | undefined;
   agentById: Map<string, Agent>;
   L: (zh: string, en: string) => string;
@@ -339,6 +346,13 @@ function MobileChatsListBody({
           onSelectHit={(tid, mid, seq) => onSelectTopic(tid, mid, seq)}
         />
       </>
+    );
+  }
+  if (hostDataLoading) {
+    return (
+      <div className="m-bs-empty">
+        {hostConnecting ? L("正在连接电脑…", "Connecting…") : L("正在加载话题…", "Loading topics…")}
+      </div>
     );
   }
   if (filteredTopics.length === 0) {
@@ -389,6 +403,7 @@ export function MobileChatsTab({
   projects,
   agentById,
   hostConnecting,
+  hostDataLoading,
   hostConfirmedOffline,
   hostLoadError,
   L,
@@ -396,6 +411,8 @@ export function MobileChatsTab({
   onOpenNewTopic,
   onOpenDevices,
   onRetryConnection,
+  pendingShare,
+  onClearPendingShare,
 }: MobileChatsTabProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [quickFilter, setQuickFilter] = useState<TopicQuickFilter>("all");
@@ -520,6 +537,28 @@ export function MobileChatsTab({
             onRetryConnection={onRetryConnection}
           />
 
+          {pendingShare && (
+            <div className="m-conn-bar">
+              <span className="m-dot is-on" />
+              <span className="m-conn-bar-txt">
+                {pendingShare.files.length > 0
+                  ? L(
+                      `待填入分享（${pendingShare.files.length} 个附件）· 点下方任意话题带入`,
+                      `Shared (${pendingShare.files.length} files) · tap any topic to insert`,
+                    )
+                  : L(
+                      "待填入分享文字 · 点下方任意话题带入",
+                      "Shared text ready · tap any topic to insert",
+                    )}
+              </span>
+              {onClearPendingShare && (
+                <button type="button" className="m-conn-bar-btn" onClick={onClearPendingShare}>
+                  <span>{L("取消", "Cancel")}</span>
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="m-page-scroll">
             <MobileChatsListBody
               trimmedQuery={trimmedQuery}
@@ -529,6 +568,8 @@ export function MobileChatsTab({
               friendAndGroupTopics={friendAndGroupTopics}
               msgHits={msgHits}
               searching={searching}
+              hostConnecting={hostConnecting}
+              hostDataLoading={hostDataLoading}
               activeTopicId={activeTopic?.id}
               agentById={agentById}
               L={L}

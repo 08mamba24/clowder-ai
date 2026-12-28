@@ -37,9 +37,12 @@ func (s *Server) decideEvolutionApprovalCreate(ctx context.Context, tp store.Top
 		if errors.Is(err, store.ErrNotFound) {
 			return engine.ApprovalCreateCard, evolutionReject(http.StatusConflict, "evolution_target_missing", "提案目标已不存在")
 		}
+		if errors.Is(err, errCompanionNotConfigured) {
+			return engine.ApprovalCreateCard, evolutionReject(http.StatusInternalServerError, "companion_unconfigured", err.Error())
+		}
 		return engine.ApprovalCreateCard, evolutionReject(http.StatusBadRequest, "evolution_target_invalid", err.Error())
 	}
-	if store.IsFriendTopicExternalKey(tp.ExternalKey) || store.IsGroupTopicExternalKey(tp.ExternalKey) {
+	if store.IsExternalPeerTopicKey(tp.ExternalKey) {
 		return engine.ApprovalCreateCard, evolutionReject(http.StatusForbidden, "evolution_evidence_untrusted", "好友或群聊话题不参与自动进化，已跳过")
 	}
 	organizeIDs, since, organizeActive := s.evolutionBackgroundOrganizeScope(tp, record)
@@ -68,7 +71,7 @@ func (s *Server) evolutionBackgroundOrganizeScope(tp store.Topic, record *store.
 	if tp.ExternalKey != store.CompanionTopicExternalKey || strings.TrimSpace(record.SourceMessageID) != "" {
 		return nil, time.Time{}, false
 	}
-	if mgr := s.companionMgr(); mgr != nil {
+	if mgr := s.loadedCompanionMgr(); mgr != nil {
 		if ids, wm, active := mgr.ActiveOrganizeScope(); active {
 			return ids, wm, true
 		}
@@ -145,7 +148,8 @@ func (s *Server) evolutionSourceTurnClean(ctx context.Context, cache map[string]
 		return false
 	}
 	if (msg.Channel != "" && msg.Channel != store.ChannelPublic) || msg.EventMeta != nil || msg.ScheduleMeta != nil ||
-		msg.SenderType == store.SenderEvent || msg.SenderType == store.SenderSchedule {
+		msg.SenderType == store.SenderEvent || msg.SenderType == store.SenderSchedule ||
+		store.IsProactiveCompanionMessage(msg) {
 		return false
 	}
 	return s.evolutionTriggerChainClean(ctx, cache, msg)
@@ -165,7 +169,7 @@ func (s *Server) evolutionMessageTrusted(ctx context.Context, cache map[string]s
 		return false
 	}
 	tp, ok := s.evolutionTopicCached(ctx, cache, msg.TopicID)
-	if !ok || store.IsFriendTopicExternalKey(tp.ExternalKey) || store.IsGroupTopicExternalKey(tp.ExternalKey) {
+	if !ok || store.IsExternalPeerTopicKey(tp.ExternalKey) {
 		return false
 	}
 	if organizeActive && !organizeIDs[msg.ID] {
@@ -202,10 +206,11 @@ func (s *Server) evolutionTriggerChainClean(ctx context.Context, cache map[strin
 		if !ok {
 			return false
 		}
-		if store.IsFriendTopicExternalKey(tp.ExternalKey) || store.IsGroupTopicExternalKey(tp.ExternalKey) {
+		if store.IsExternalPeerTopicKey(tp.ExternalKey) {
 			return false
 		}
-		if anc.EventMeta != nil || anc.ScheduleMeta != nil || anc.SenderType == store.SenderEvent || anc.SenderType == store.SenderSchedule {
+		if anc.EventMeta != nil || anc.ScheduleMeta != nil || anc.SenderType == store.SenderEvent || anc.SenderType == store.SenderSchedule ||
+			store.IsProactiveCompanionMessage(anc) {
 			return false
 		}
 		curID = strings.TrimSpace(anc.TriggerMessageID)

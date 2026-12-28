@@ -335,6 +335,9 @@ func (m *GroupManager) doHubJSON(ctx context.Context, hubURL, method, reqPath st
 		if msg == "" {
 			msg = resp.Status
 		}
+		if resp.StatusCode == http.StatusConflict && strings.Contains(msg, relay.ErrRoomMembersChanged.Error()) {
+			return fmt.Errorf("%w: %s", relay.ErrRoomMembersChanged, msg)
+		}
 		return fmt.Errorf("群服错误 (%d): %s", resp.StatusCode, msg)
 	}
 	if len(raw) > maxHubResponseBytes {
@@ -685,7 +688,12 @@ func (m *GroupManager) UpdateGroupSettings(ctx context.Context, groupID string, 
 		catsChanged = true
 	}
 	if wakePolicy != nil {
-		g.WakePolicy = *wakePolicy
+		switch *wakePolicy {
+		case store.GroupWakeAll, store.GroupWakeFriends, store.GroupWakeConfirm:
+			g.WakePolicy = *wakePolicy
+		default:
+			return GroupView{}, fmt.Errorf("无效的群唤醒策略 %q", *wakePolicy)
+		}
 	}
 	updated, err := m.store.UpsertCatGroup(ctx, g)
 	if err != nil {

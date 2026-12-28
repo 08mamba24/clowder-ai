@@ -6,9 +6,8 @@
   height: 100dvh;
   display: flex;
   flex-direction: column;
-  background: var(--paper);
+  background: var(--canvas);
   color: var(--ink);
-  padding-top: env(safe-area-inset-top, 0px);
   overflow: hidden;
   overscroll-behavior: none;
   -webkit-tap-highlight-color: transparent;
@@ -23,8 +22,8 @@
 
 /* Quiet Borderless Paper Header */
 .m-header {
-  min-height: 52px;
-  padding: 6px 10px 6px 8px;
+  min-height: calc(52px + var(--safe-top, 0px));
+  padding: calc(6px + var(--safe-top, 0px)) 10px 6px 8px;
   border-bottom: 1px solid var(--hairline);
   background: var(--paper);
   display: flex;
@@ -238,6 +237,8 @@
 .m-msg-agent.is-jump-highlight,
 .m-msg-sys-wrap.is-jump-highlight,
 .m-msg-event.is-jump-highlight,
+.m-msg-row.is-jump-highlight,
+.m-msg-group-human.is-jump-highlight,
 .m-msg-user-wrap.is-jump-highlight {
   border-radius: 10px;
   animation: msg-jump-flash 1.6s ease-out;
@@ -282,7 +283,7 @@
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 
 .m-load-more-wrap {
@@ -377,6 +378,8 @@
 
 /* Empty Center State */
 .m-empty-center {
+  flex: 1;
+  min-height: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -421,8 +424,9 @@
 
 /* Thumb-Zone Quick Strip */
 .m-bottom {
+  margin-top: auto;
   background: var(--paper);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: var(--safe-bottom, 0px);
   flex-shrink: 0;
 }
 
