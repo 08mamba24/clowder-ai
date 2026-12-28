@@ -171,6 +171,7 @@ func TestHandoffAppendQueueDoesNotInferGuestFromAction(t *testing.T) {
 		runReq <- req
 		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "追加完成"})
 	})
+	eng.SetCLIEnv("http://127.0.0.1:3030", "clowder", "")
 	eng.SetMainTopicResolver(func(string) string { return "" })
 	topic := mustTopicTitle(t, st, "追加 handoff 恢复")
 	topic.LeadAgentID = "claude"
