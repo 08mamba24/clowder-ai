@@ -137,7 +137,7 @@ func TestHandoffFallbackIsMarkedGuest(t *testing.T) {
 		Action: &store.ActionIntent{Action: "handoff", Targets: []string{"codex"}, Goal: "只读验收"},
 		Status: store.StatusComplete,
 	}
-	if err := eng.dispatchHandoffToTarget(topic.ID, "codex", reply, "只读验收", "", ModeExecute, "", nil, 1); err != nil {
+	if err := eng.dispatchHandoffToTarget(topic.ID, "codex", reply, "只读验收", "", ModeExecute, "", nil, "", 1); err != nil {
 		t.Fatalf("handoff fallback dispatch: %v", err)
 	}
 	eng.Wait()
@@ -181,7 +181,7 @@ func TestHandoffAppendQueueDoesNotInferGuestFromAction(t *testing.T) {
 	eng.slots[slotKey{topicID: topic.ID, agentID: "codex"}] = &agentSlot{busy: true}
 	eng.mu.Unlock()
 	dispatch := &store.ActionDispatch{Target: "codex", Goal: "追加", Effort: "high"}
-	if err := eng.dispatchHandoffToTarget(topic.ID, "codex", trigger, "追加", "", ModeExecute, "", dispatch, 1); err != nil {
+	if err := eng.dispatchHandoffToTarget(topic.ID, "codex", trigger, "追加", "", ModeExecute, "", dispatch, "", 1); err != nil {
 		t.Fatalf("queue append handoff: %v", err)
 	}
 	qs, err := st.GetTopicQueueState(ctx, topic.ID)
@@ -318,4 +318,245 @@ func TestGuestDispatchToolsRejectedLeadAndSlotAllowed(t *testing.T) {
 	eng.mu.Lock()
 	delete(eng.slots, slotKey{topicID: topic.ID, agentID: "codex"})
 	eng.mu.Unlock()
+}
+
+func TestDeferredHandoffRecoveryReappliesHomeRoute(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	runReq := make(chan runtime.RunRequest, 1)
+	eng, st := setupTestEngine(t, func(_ context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		runReq <- req
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "home route recovered"})
+	})
+	t.Cleanup(eng.stopDeferredOutboxTimers)
+	eng.SetCLIEnv("http://127.0.0.1:3030", "clowder", "")
+	source := mustTopic(t, st, store.Topic{Title: "顺延来源", LeadAgentID: "claude"})
+	home := mustTopic(t, st, store.Topic{Title: "Codex 主话题", LeadAgentID: "codex"})
+	eng.SetMainTopicResolver(func(agentID string) string {
+		if agentID == "codex" {
+			return home.ID
+		}
+		return ""
+	})
+	exhausted := true
+	eng.SetAgentReadinessResolver(func(_ context.Context, agents []store.Agent) []store.Agent {
+		out := append([]store.Agent(nil), agents...)
+		if exhausted {
+			for i := range out {
+				if out[i].ID == "codex" {
+					out[i].QuotaExhausted = true
+					out[i].QuotaExhaustedReason = "额度已耗尽"
+				}
+			}
+		}
+		return out
+	})
+	speaker, err := st.GetAgent(ctx, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := st.ListAgents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := store.Message{
+		TopicID: source.ID, SenderType: store.SenderAgent, AgentID: speaker.ID,
+		Content: "恢复后回主话题", Status: store.StatusComplete,
+		Action: &store.ActionIntent{Action: "handoff", Targets: []string{"codex"}, Goal: "回主话题"},
+	}
+	reply, err = st.CreateMessage(ctx, reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.handlePostCompletionWithReturn(source.ID, speaker, reply, agents, "", false)
+	entries := eng.ListDeferredOutbox(ctx)
+	if len(entries) != 1 || entries[0].Kind != DeferredKindHandoff || entries[0].TopicID != source.ID {
+		t.Fatalf("expected one deferred handoff from source topic, got %+v", entries)
+	}
+	exhausted = false
+	eng.FlushDeferredOutboxForAgent(ctx, "codex")
+	select {
+	case req := <-runReq:
+		if req.Env["CLOWDER_TOPIC_ID"] != home.ID {
+			t.Fatalf("recovered handoff ran outside target home topic: env=%v", req.Env)
+		}
+		if req.Env["CLOWDER_GUEST"] != "" {
+			t.Fatalf("normal home route must not be guest: env=%v", req.Env)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recovered home-routed handoff")
+	}
+	eng.Wait()
+	if got := len(eng.ListDeferredOutbox(ctx)); got != 0 {
+		t.Fatalf("delivered handoff remained deferred: %d", got)
+	}
+}
+
+func TestDeferredParallelHandoffRecoveryReappliesHomeRoute(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	runReq := make(chan runtime.RunRequest, 1)
+	eng, st := setupTestEngine(t, func(_ context.Context, req runtime.RunRequest, emit func(runtime.Event)) {
+		runReq <- req
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "parallel home route recovered"})
+	})
+	t.Cleanup(eng.stopDeferredOutboxTimers)
+	eng.SetCLIEnv("http://127.0.0.1:3030", "clowder", "")
+	source := mustTopic(t, st, store.Topic{Title: "并行顺延来源", LeadAgentID: "claude"})
+	home := mustTopic(t, st, store.Topic{Title: "Codex 并行主话题", LeadAgentID: "codex"})
+	eng.SetMainTopicResolver(func(agentID string) string {
+		if agentID == "codex" {
+			return home.ID
+		}
+		return ""
+	})
+	eng.SetAgentReadinessResolver(func(_ context.Context, agents []store.Agent) []store.Agent {
+		out := append([]store.Agent(nil), agents...)
+		for i := range out {
+			if out[i].ID == "codex" {
+				out[i].QuotaExhausted = true
+				out[i].QuotaExhaustedReason = "额度已耗尽"
+			}
+		}
+		return out
+	})
+	speaker, err := st.GetAgent(ctx, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := st.ListAgents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := store.Message{
+		TopicID: source.ID, SenderType: store.SenderAgent, AgentID: speaker.ID,
+		Content: "并行恢复后回主话题", Status: store.StatusComplete,
+		Action: &store.ActionIntent{Action: "parallel", Targets: []string{"codex"}, ThenNotify: "human"},
+	}
+	reply, err = st.CreateMessage(ctx, reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.handlePostCompletionWithReturn(source.ID, speaker, reply, agents, "", false)
+	if entries := eng.ListDeferredOutbox(ctx); len(entries) != 1 || entries[0].Kind != DeferredKindHandoff {
+		t.Fatalf("expected one deferred parallel handoff, got %+v", entries)
+	}
+	eng.SetAgentReadinessResolver(nil)
+	eng.FlushDeferredOutboxForAgent(ctx, "codex")
+	select {
+	case req := <-runReq:
+		if req.Env["CLOWDER_TOPIC_ID"] != home.ID || req.Env["CLOWDER_GUEST"] != "" {
+			t.Fatalf("parallel recovery lost home route or guest state: env=%v", req.Env)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recovered parallel home-routed handoff")
+	}
+	eng.Wait()
+}
+
+func TestExhaustedHandoffWithoutHomeIsRejectedBeforeDeferral(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	eng, st := setupTestEngine(t, func(_ context.Context, _ runtime.RunRequest, emit func(runtime.Event)) {
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "must not run"})
+	})
+	t.Cleanup(eng.stopDeferredOutboxTimers)
+	eng.SetMainTopicResolver(func(string) string { return "" })
+	source := mustTopic(t, st, store.Topic{Title: "无 lead 顺延来源"})
+	eng.SetAgentReadinessResolver(func(_ context.Context, agents []store.Agent) []store.Agent {
+		out := append([]store.Agent(nil), agents...)
+		for i := range out {
+			if out[i].ID == "codex" {
+				out[i].QuotaExhausted = true
+				out[i].QuotaExhaustedReason = "额度已耗尽"
+			}
+		}
+		return out
+	})
+	speaker, err := st.GetAgent(ctx, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := st.ListAgents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := store.Message{
+		TopicID: source.ID, SenderType: store.SenderAgent, AgentID: speaker.ID,
+		Content: "无主话题不应顺延", Status: store.StatusComplete,
+		Action: &store.ActionIntent{Action: "handoff", Targets: []string{"codex"}},
+	}
+	eng.handlePostCompletionWithReturn(source.ID, speaker, reply, agents, "", false)
+	if entries := eng.ListDeferredOutbox(ctx); len(entries) != 0 {
+		t.Fatalf("unresolvable exhausted handoff must not enter deferred outbox: %+v", entries)
+	}
+	msgs, err := st.ListMessages(ctx, source.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, msg := range msgs {
+		if msg.SenderType == store.SenderSystem && strings.Contains(msg.Content, "无法解析") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected observable rejection notice, messages=%+v", msgs)
+	}
+}
+
+func TestMixedParallelHandoffThenNotifyOnlySameTopicTarget(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	eng, st := setupTestEngine(t, func(_ context.Context, _ runtime.RunRequest, emit func(runtime.Event)) {
+		emit(runtime.Event{Kind: runtime.EventTextDelta, Text: "queued"})
+	})
+	source := mustTopic(t, st, store.Topic{Title: "混合路由来源", LeadAgentID: "claude"})
+	home := mustTopic(t, st, store.Topic{Title: "Codex 混合主话题", LeadAgentID: "codex"})
+	eng.SetMainTopicResolver(func(agentID string) string {
+		if agentID == "codex" {
+			return home.ID
+		}
+		return ""
+	})
+	if _, err := st.SetTopicQueuePaused(ctx, source.ID, true, "test source pause"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetTopicQueuePaused(ctx, home.ID, true, "test home pause"); err != nil {
+		t.Fatal(err)
+	}
+	speaker, err := st.GetAgent(ctx, "gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents, err := st.ListAgents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := store.Message{
+		TopicID: source.ID, SenderType: store.SenderAgent, AgentID: speaker.ID,
+		Content: "混合并行", Status: store.StatusComplete,
+		Action: &store.ActionIntent{
+			Action: "parallel", Targets: []string{"claude", "codex"}, ThenNotify: "gemini",
+		},
+	}
+	eng.handlePostCompletionWithReturn(source.ID, speaker, reply, agents, "", false)
+	sourceQueue, err := st.GetTopicQueueState(ctx, source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeQueue, err := st.GetTopicQueueState(ctx, home.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sourceQueue.Items) != 1 || len(homeQueue.Items) != 1 {
+		t.Fatalf("expected one queued target per routed topic, source=%+v home=%+v", sourceQueue.Items, homeQueue.Items)
+	}
+	if sourceQueue.Items[0].ThenNotify != "gemini" {
+		t.Fatalf("same-topic target must carry the sole coordinator return: %+v", sourceQueue.Items[0])
+	}
+	if homeQueue.Items[0].ThenNotify != "" {
+		t.Fatalf("cross-topic target must not carry coordinator return: %+v", homeQueue.Items[0])
+	}
 }

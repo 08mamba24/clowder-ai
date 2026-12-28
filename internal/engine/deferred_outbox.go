@@ -559,6 +559,9 @@ func (e *Engine) processDeferredOutboxEntry(ctx context.Context, id string, forc
 			e.requeueDeferredOutbox(ctx, taken, time.Now().UTC().Add(time.Minute))
 			return
 		}
+		if taken.Kind == DeferredKindHandoff {
+			e.reportDeliveryFailure(taken.TopicID, fmt.Sprintf("恢复交接 @%s 失败", taken.TargetAgentID), err, taken.FromAgentID)
+		}
 		applog.Warn("engine", "quota_outbox.deliver_failed", "id", id, "kind", string(taken.Kind), "topic", applog.ShortID(taken.TopicID), "target", taken.TargetAgentID, "err", err)
 		return
 	}
@@ -646,19 +649,21 @@ func (e *Engine) deliverDeferredOutboxEntry(ctx context.Context, entry DeferredO
 		if len(dispatches) == 0 && (entry.HandoffGoal != "" || entry.HandoffEffort != "") {
 			dispatches = []store.ActionDispatch{{Target: entry.TargetAgentID, Goal: entry.HandoffGoal, Effort: entry.HandoffEffort}}
 		}
-		return e.dispatchTargetsWithDispatches(
+		var dispatch *store.ActionDispatch
+		if len(dispatches) == 1 {
+			dispatch = &dispatches[0]
+		}
+		return e.dispatchHandoffToTarget(
 			entry.TopicID,
-			[]string{entry.TargetAgentID},
-			mode,
+			entry.TargetAgentID,
 			trigger,
-			false,
 			entry.HandoffGoal,
 			entry.HandoffEffort,
+			mode,
+			entry.ThenNotify,
+			dispatch,
 			entry.RoutingNote,
 			entry.HopDepth,
-			entry.ThenNotify,
-			nil,
-			dispatches,
 		)
 	case DeferredKindSpawn:
 		trigger, err := e.resolveDeferredTriggerMessage(ctx, entry)
